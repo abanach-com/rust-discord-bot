@@ -77,8 +77,8 @@ operating the timer.
 Enable `rustybot-vps-hourly@<mount-instance>.timer` once both updater
 programs exist. The PoB updater receives the writable PoB directory. The
 knowledge updater receives the writable PoEDB and PoE data directories.
-Both programs run as UID/GID 10001. A failure from either leaves the job in
-a failed state.
+Both programs run with UID/GID 10001 and an empty supplementary group list.
+The job exits with an error if either updater fails.
 
 ## Local validation
 

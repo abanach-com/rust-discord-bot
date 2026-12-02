@@ -6,11 +6,9 @@ After=%i.mount network-online.target
 
 [Service]
 Type=oneshot
-User=10001
-Group=10001
 WorkingDirectory=/opt/rustybot
 EnvironmentFile=/etc/rustybot/vps.env
 ExecStartPre=/bin/bash deploy/require-data-mount.sh %f
-ExecStart=/bin/bash deploy/update-assets.sh %f
+ExecStart=/usr/bin/setpriv --reuid=10001 --regid=10001 --clear-groups /bin/bash deploy/update-assets.sh %f
 TimeoutStartSec=45min
 NoNewPrivileges=true
