@@ -513,7 +513,7 @@ mod tests {
         use crate::lua::{LuaAction, LuaExecutionContext, LuaLimits};
 
         let scripts = LuaEngine::load(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"),
             LuaLimits {
                 memory_bytes: 8 * 1024 * 1024,
                 instruction_limit: 250_000,
