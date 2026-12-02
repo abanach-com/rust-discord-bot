@@ -162,20 +162,21 @@ async fn setup_source(source: &mut MySqlConnection) -> Result<()> {
 async fn inspect_deferred_sources(source: &mut MySqlConnection) -> Result<bool> {
     let mut has_deferred = false;
     for dataset in DEFERRED_SOURCES {
-        let engine = source_engine(source, dataset.table).await?;
-        if engine.is_none() && dataset.optional {
-            println!("{}: table absent in source", dataset.table);
-            continue;
-        }
+        // MariaDB can hide an existing table from this account's metadata.
+        let Some(engine) = source_engine(source, dataset.table).await? else {
+            bail!("{}: source table visibility is unverifiable", dataset.table);
+        };
         ensure!(
-            engine.as_deref() == Some("InnoDB"),
+            engine == "InnoDB",
             "{}: source table must use InnoDB",
             dataset.table
         );
         let count: i64 = sqlx::query_scalar(dataset.count)
             .fetch_one(&mut *source)
             .await
-            .map_err(|_| anyhow::anyhow!("{}: could not count deferred rows", dataset.table))?;
+            .map_err(|_| {
+                anyhow::anyhow!("{}: deferred row count is unverifiable", dataset.table)
+            })?;
         if count > 0 {
             println!(
                 "{}: {count} rows deferred ({})",
@@ -195,7 +196,7 @@ async fn source_engine(source: &mut MySqlConnection, table: &str) -> Result<Opti
     .bind(table)
     .fetch_optional(source)
     .await
-    .map_err(|_| anyhow::anyhow!("{table}: could not inspect source table engine"))
+    .map_err(|_| anyhow::anyhow!("{table}: source table metadata is unverifiable"))
 }
 
 async fn setup_target(target: &mut PgConnection, mode: Mode) -> Result<()> {

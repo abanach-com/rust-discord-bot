@@ -139,7 +139,6 @@ pub(crate) struct DeferredSource {
     pub table: &'static str,
     pub count: &'static str,
     pub reason: &'static str,
-    pub optional: bool,
 }
 
 pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
@@ -147,19 +146,16 @@ pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
         table: "scheduled_tasks",
         count: "SELECT COUNT(*) FROM scheduled_tasks WHERE completed_at IS NULL AND failed_at IS NULL",
         reason: "pending jobs need guild and subject attribution",
-        optional: false,
     },
     DeferredSource {
         table: "pob_poe_oauth_tokens",
         count: "SELECT COUNT(*) FROM pob_poe_oauth_tokens",
         reason: "global encrypted credentials need an approved destination scope",
-        optional: true,
     },
     DeferredSource {
         table: "tickets",
         count: "SELECT COUNT(*) FROM tickets WHERE transcript_path IS NOT NULL AND CHAR_LENGTH(transcript_path) > 0",
         reason: "transcript references need a safe file importer and ticket mapping",
-        optional: false,
     },
 ];
 

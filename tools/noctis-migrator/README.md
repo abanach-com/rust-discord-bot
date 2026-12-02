@@ -29,8 +29,13 @@ requires a reviewed mapping of legacy enablement into the existing
 
 `--dry-run` reports counts when it finds pending tasks, PoB credential rows or
 nonempty ticket transcript references without reading their payloads,
-ciphertext or paths into the CLI. If the optional PoB table is absent it
-reports that separately. `--apply` and `--verify` fail when these checks
+ciphertext or paths into the CLI. The source account must be able to
+see each deferred table and run its aggregate count query. The PoB check
+only executes COUNT(*).
+MariaDB can hide a table from the account's metadata. A missing metadata
+entry leaves the source unverifiable. All modes then fail before
+connecting to PostgreSQL, including `--dry-run` with an incomplete
+validation result. `--apply` and `--verify` also fail when the checks
 find deferred rows. The migration does not activate the job staging
 table. Dashboard sessions and raw gateway events are skipped.
 
@@ -41,6 +46,15 @@ erasure and a privacy projection for the authenticated dashboard export.
 It omits credential values, raw JSON payloads, free-form content and unrelated
 users' IDs. Webhook erasure removes the creator attribution while preserving
 the guild's webhook.
+
+## Cutover and erasure
+
+Rehearse on isolated copies. Use a dedicated PostgreSQL import role
+for historical writes and keep its write access only through final
+verification. Before exposing the target's data erasure workflow,
+finish and stop all historical imports, then revoke the importer's
+ability to write to that database. A replay after erasure can recreate
+deleted records.
 
 ## Run locally
 
@@ -86,8 +100,10 @@ Start disposable MariaDB and PostgreSQL instances with a database named
 `m03_fixture` on each. Set `NOCTIS_FIXTURE_MYSQL_URL` and
 `NOCTIS_FIXTURE_POSTGRES_URL` to those database URLs with a numeric
 loopback host and explicit port. Test accounts need permission to create
-new fixture databases on those instances. The test creates a fresh database
-on each instance. Stopping the disposable instances removes the test data.
+fixture databases. The MariaDB fixture account also creates a test reader
+with access to scheduled tasks and no PoB access. The test creates a fresh
+database on each instance. Stopping the disposable instances removes the
+test data and reader account.
 
 ```sh
 cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --include-ignored

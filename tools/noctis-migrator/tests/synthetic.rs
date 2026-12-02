@@ -67,16 +67,17 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     }
 
     let key = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
-    let run = |arg| {
+    let run_with_urls = |arg: &str, source: &str, target: &str| {
         Command::new(env!("CARGO_BIN_EXE_noctis-migrator"))
             .arg(arg)
-            .env("SOURCE_MYSQL_URL", &source_url)
-            .env("TARGET_DATABASE_URL", &target_url)
+            .env("SOURCE_MYSQL_URL", source)
+            .env("TARGET_DATABASE_URL", target)
             .env("INTEGRATION_CREDENTIAL_KEY", &key)
             .env("INTEGRATION_CREDENTIAL_ACTIVE_KEY_ID", "v1")
             .output()
             .expect("run CLI with synthetic fixture configuration")
     };
+    let run = |arg| run_with_urls(arg, &source_url, &target_url);
 
     let dry_run = success(run("--dry-run"));
     assert!(dry_run.contains("member_xp_snapshots: 1001 rows validated"));
@@ -106,6 +107,38 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         "UPDATE tickets SET transcript_path = NULL",
     ] {
         sqlx::query(statement).execute(&mut source).await.unwrap();
+    }
+
+    let empty = success(run("--dry-run"));
+    assert!(empty.contains("member_xp_snapshots: 1001 rows validated"));
+    assert!(!empty.contains("rows deferred"));
+
+    let reader = format!("m03_reader_{}", Uuid::new_v4().simple());
+    for statement in [
+        format!("CREATE USER '{reader}'@'%'"),
+        format!("GRANT SELECT ON {db}.scheduled_tasks TO '{reader}'@'%'"),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut source)
+            .await
+            .unwrap();
+    }
+    let (_, source_endpoint) = source_base.rsplit_once('@').expect("fixture endpoint");
+    let restricted_source = format!("mysql://{reader}@{source_endpoint}/{db}");
+    // If target connectivity is attempted first, it fails with a connection error.
+    let unavailable_target = "postgres://fixture@127.0.0.1:1/m03_fixture";
+    for mode in ["--apply", "--verify", "--dry-run"] {
+        let rejected = run_with_urls(mode, &restricted_source, unavailable_target);
+        assert!(!rejected.status.success());
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        let report = String::from_utf8_lossy(&rejected.stdout);
+        assert!(
+            error.contains("pob_poe_oauth_tokens: source table visibility is unverifiable"),
+            "{mode}: {error}"
+        );
+        assert!(!report.contains("absent"));
+        assert!(!report.contains("validated"));
+        assert_log_excludes_values(&error, &key);
     }
 
     assert!(!run("--verify").status.success());
