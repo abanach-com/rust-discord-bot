@@ -19,6 +19,7 @@ pub struct PrivacyDataset {
     pub subject_fields: &'static [&'static str],
     pub action: PrivacyAction,
     pub is_exportable: bool,
+    /// Dot-separated field path in the privacy export response.
     pub export_key: Option<&'static str>,
     pub description: &'static str,
     #[serde(skip)]
@@ -43,9 +44,8 @@ macro_rules! noctis_dataset {
             storage_table: $table,
             subject_fields: &[$($delete,)* $($clear,)*],
             action: noctis_action(&[$($delete),*]),
-            // The HTTP export contract is wired separately from the storage projection.
-            is_exportable: false,
-            export_key: None,
+            is_exportable: true,
+            export_key: Some(concat!("noctis.", $table)),
             description: concat!($name, " imported from Noctis"),
             noctis: Some(NoctisPrivacy {
                 delete_fields: &[$($delete),*],
