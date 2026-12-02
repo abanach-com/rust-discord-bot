@@ -17,9 +17,11 @@
 
 ---
 
-## 2. Complete 162-Table Disposition & Target Mapping
+## 2. Source inventory and proposed destinations
 
-### A. Core Discord Guilds, Users, Settings & Policy (16 tables)
+A read-only check of the source MariaDB catalog on 2026-12-02 found 162 base tables. The groups below describe intended destinations. An implemented import needs matching source columns, a destination consumer, and verification of counts and values on a consistent snapshot. Recheck the catalog and any empty-table decisions after the final write freeze.
+
+### A. Core Discord Guilds, Users, Settings & Policy
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
 | --- | --- | --- | --- |
 | `guilds` | Low | `guilds` (new `0070`) or `guild_module_settings` | Migrate active guild metadata (`guild_id` as `TEXT`, `command_prefix`, `locale`) |
@@ -33,7 +35,7 @@
 | `command_cooldowns`, `command_cooldown_rules`, `command_permissions` | Low | `command_policy_rules`, `command_policy_revisions` | Normalize `subject_kind`/`resource_kind`/`effect` to lowercase per `CommandPolicyRule::normalize()` |
 | `slash_command_registry`, `interaction_logs` | Low | Native `src/discord/commands.rs` + `audit_events` | Skip stale cache; migrate recent audit summary only if needed |
 
-### B. Logging, Moderation, Gatekeeper, Tickets & Archive (24 tables)
+### B. Logging, Moderation, Gatekeeper, Tickets & Archive
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
 | --- | --- | --- | --- |
 | `logging_settings`, `logging_channel_state`, `logging_guild_state`, `logging_member_state`, `logging_role_state` | ~350 | New `logging_settings`, `logging_*_state` (`0071`) | Essential for ProBot-compatible diff embeds without re-baselining from zero |
@@ -47,14 +49,14 @@
 | `reaction_roles`, `reaction_role_messages` | Empty | `reaction_role_bindings` | Validate non-privileged roles on import |
 | `gatekeeper_events`, `verification_events`, `error_history`, `privacy_erasure_log` | Empty | `audit_events` / `privacy_erasure_log` | Preserve erasure log for compliance |
 
-### C. TempVoice & Voice Affinity (12 tables)
+### C. TempVoice & Voice Affinity
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
 | --- | --- | --- | --- |
 | `temp_voice_creators`, `temp_voice_channels`, `temp_voice_user_profiles` | ~47 | New `temp_voice_*` tables (`0072`) | **High priority:** preserves live creator channel & 35 user channel name/status presets |
 | `temp_voice_interface_messages`, `temp_voice_permissions`, `temp_voice_staff_roles`, `temp_voice_action_policies`, `temp_voice_action_overrides`, `temp_voice_text_chats`, `temp_voice_events`, `temp_voice_acl_reconciliation` | ~13 | New `temp_voice_*` tables (`0072`) | Full TempVoice state & ACL parity |
 | `voice_state_cache`, `voice_affinity` | ~1.8k | `voice_state_cache`, `voice_affinity` (`0072`) | Preserves 1,770 pair voice-together affinity scores used by Daily Blessing & analytics |
 
-### D. Leveling, Economy, Community & Scheduler (25 tables)
+### D. Leveling, Economy, Community & Scheduler
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
 | --- | --- | --- | --- |
 | `member_xp`, `leveling_settings`, `level_rewards`, `xp_events` | ~720 | `member_progress` + `member_xp_details` + `level_rewards` + `xp_events` | Preserve exact `text_xp`, `voice_xp`, `level`, `message_count`, `voice_seconds`, and 7 active role reward tiers |
@@ -64,10 +66,12 @@
 | `daily_blessing_config`, `daily_blessing_messages`, `daily_blessing_recipients` | ~661 | New `daily_blessing_*` tables (`0073`) | **High priority:** migrates 571 curated messages, 89 recipient histories, and 21:37 schedule |
 | `lfg_requests`, `lfg_claims` | ~3 | New `carry_lfg_requests`, `carry_lfg_claims` (`0073`) | Migrate active carry/LFG posts |
 | `community_games`, `community_member_profiles`, `community_game_members`, `community_applications`, `community_events`, `community_event_signups`, `community_squads`, `community_squad_members`, `community_staff_shifts` | ~9+ | `community_*` (`0073`) or bridge to `scheduled_events`/`recruitment_applications` | Preserve all 9 configured games & community hub records |
-| `custom_commands`, `polls`, `poll_options`, `poll_votes`, `giveaways`, `giveaway_entries`, `reminders`, `social_feeds`, `starboard_*`, `thread_registry`, `welcome_settings`, `welcome_recruitment_messages`, `kv_store`, `managed_roles`, `webhook_registry` | ~75+ | Existing `rusty-discord-bot` tables + `custom_commands` + `welcome_recruitment_messages` | **Encrypt `webhook_registry.token` with `CredentialCrypto`**; preserve the 75 PoE/HS recruitment prompt records |
+| `custom_commands`, `polls`, `poll_options`, `poll_votes`, `giveaways`, `giveaway_entries`, `reminders`, `social_feeds`, `thread_registry`, `welcome_settings`, `welcome_recruitment_messages`, `kv_store`, `managed_roles`, `webhook_registry` | ~75+ | Existing `rusty-discord-bot` tables + `custom_commands` + `welcome_recruitment_messages` | **Encrypt `webhook_registry.token` with `CredentialCrypto`**; preserve the 75 PoE/HS recruitment prompt records |
+| `starboard_settings`, `starboard_entries`, `starboard_messages`, `starboard_reactions` | Empty at inventory | Guild module settings and `starboard_entries` for representable state | Recheck all four counts. If populated, reconcile guild settings, source and destination message IDs, reaction identities and scores. The target entry requires a destination message ID. Preserve unpublished entries separately until they have a mapping. |
+| `music_queues`, `music_tracks` | Empty at inventory | Songbird manages the runtime queue in memory | Recheck both counts. If either is populated, reconcile queue order, playback settings and track disposition before switching. Validate track sources against the existing music policy before any replay. |
 | `scheduled_tasks` | ~101k (~19 MB) | `scheduled_jobs` | **Prune completed/failed history:** migrate ONLY `completed_at IS NULL AND failed_at IS NULL` pending tasks! |
 
-### E. Path of Exile, PoB, PoE2 Crafting & Member Links (27 tables)
+### E. Path of Exile, PoB, PoE2 Crafting & Member Links
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
 | --- | --- | --- | --- |
 | `member_links` | Empty | `linked_accounts` / `game_account_links` | Unified identity parity |
@@ -75,7 +79,7 @@
 | `pob_builds`, `pob_build_versions`, `pob_proposals`, `pob_comments`, `pob_reactions`, `pob_storage_usage`, `pob_user_files`, `pob_poe_oauth_tokens` | ~20+ | New `pob_*` tables (`0074`) | **Re-encrypt `pob_poe_oauth_tokens` under `CredentialCrypto`**, never log/export raw tokens |
 | `poe2_affixes`, `poe2_affix_tiers`, `poe2_build`, `poe2_build_asset`, `poe2_currencies`, `poe2_economy_currency`, `poe2_economy_meta`, `poe2_meta_build`, `poe2_meta_history`, `poe2_meta_league`, `poe2_mods`, `poe2_mod_exclusions`, `poe2_omens`, `poe2_recipes`, `poe2_trade_stats` | ~23,000+ | New `poe2_*` tables (`0075`) | Batch-import all reference crafting/meta/economy tables; validate `DOUBLE PRECISION` finiteness |
 
-### F. aRPG Timeline, Steam & Network Monitors (12 tables)
+### F. aRPG Timeline, Steam & Network Monitors
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
 | --- | --- | --- | --- |
 | `arpg_games`, `arpg_seasons`, `arpg_news`, `arpg_streams` | ~170+ | New `arpg_*` tables (`0076`) | Preserve game catalog + 137 seasons |
@@ -83,7 +87,7 @@
 | `arpg_steam_discord_monitors`, `arpg_steam_league_memory`, `arpg_steam_player_aggregates`, `arpg_steam_player_records`, `arpg_steam_player_samples` | ~45,650 | New `arpg_steam_*` tables (`0076`) | Preserve live Discord monitor configs (`panel_message_id`, `channel_id`) & 45k samples |
 | `arpg_api_clients`, `arpg_api_tokens` | Empty | New `arpg_api_*` tables (`0076`) | Only hashed credentials (`secret_hash`, `token_hash`) |
 
-### G. CMS, Knowledge Wiki & Dashboard Sessions (15 tables)
+### G. CMS, Knowledge Wiki & Dashboard Sessions
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
 | --- | --- | --- | --- |
 | `cms_site_settings`, `cms_game_pages`, `cms_posts`, `cms_post_revisions`, `cms_taxonomies`, `cms_posts_taxonomies`, `cms_menus`, `cms_menu_items`, `cms_media`, `cms_bot_settings`, `cms_audit`, `discord_cms_templates`, `discord_cms_interaction_logs` | ~10+ | New `cms_*` & `discord_cms_*` tables (`0077`) | Preserve site branding, game landing config, posts, and templates |

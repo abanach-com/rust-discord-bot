@@ -79,4 +79,3 @@ Strict GitHub hygiene rules for all migration work:
 1. Never commit or push `.env`, `config.lua`, SQL dumps, tokens, passwords, private keys, VPS hostnames/IPs, production Discord IDs (guild/channel/role/user), or user PII.
 2. Run `python3 scripts/check-no-secrets.py` alongside the Required checks before committing or opening any pull request.
 3. All user-scoped migrated tables must be registered in `src/privacy/mod.rs` (`PRIVACY_DATASETS`) and maintain `MemoryStore` / `PostgresStore` parity.
-
