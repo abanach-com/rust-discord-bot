@@ -9,6 +9,8 @@ use axum::{
 };
 use sha2::{Digest, Sha256};
 
+const PORTAL_HTML: &str = include_str!("../../web/static/portal.html");
+const PORTAL_JS: &str = include_str!("../../web/static/portal.js");
 const INDEX_HTML: &str = include_str!("../../web/static/index.html");
 const STYLES_CSS: &str = include_str!("../../web/static/styles.css");
 const APP_JS: &str = include_str!("../../web/static/app.js");
@@ -27,6 +29,8 @@ const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
   <circle cx="74" cy="26" r="6" fill="#57F287"/>
 </svg>"##;
 
+static PORTAL_ETAG: LazyLock<String> = LazyLock::new(|| compute_etag(PORTAL_HTML.as_bytes()));
+static PORTAL_JS_ETAG: LazyLock<String> = LazyLock::new(|| compute_etag(PORTAL_JS.as_bytes()));
 static INDEX_ETAG: LazyLock<String> = LazyLock::new(|| compute_etag(INDEX_HTML.as_bytes()));
 static STYLES_ETAG: LazyLock<String> = LazyLock::new(|| compute_etag(STYLES_CSS.as_bytes()));
 static APP_JS_ETAG: LazyLock<String> = LazyLock::new(|| compute_etag(APP_JS.as_bytes()));
@@ -37,6 +41,31 @@ fn compute_etag(bytes: &[u8]) -> String {
     hasher.update(bytes);
     let hash = hex::encode(hasher.finalize());
     format!("\"{}\"", &hash[..16])
+}
+
+pub async fn portal(headers: HeaderMap) -> Response {
+    let mut response = serve_static(
+        &headers,
+        PORTAL_HTML,
+        "text/html; charset=utf-8",
+        &PORTAL_ETAG,
+        "no-cache, must-revalidate",
+    );
+    response.headers_mut().insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"),
+    );
+    response
+}
+
+pub async fn portal_javascript(headers: HeaderMap) -> Response {
+    serve_static(
+        &headers,
+        PORTAL_JS,
+        "text/javascript; charset=utf-8",
+        &PORTAL_JS_ETAG,
+        "public, max-age=300",
+    )
 }
 
 pub async fn index(headers: HeaderMap) -> Response {

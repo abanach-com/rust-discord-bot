@@ -3,6 +3,7 @@ use jiff::SignedDuration;
 pub mod auth;
 pub mod features;
 pub mod integrations;
+mod noctis;
 pub mod routes;
 pub mod static_files;
 
@@ -283,6 +284,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/favicon.svg", get(static_files::favicon))
         .route("/assets/styles.css", get(static_files::styles))
         .route("/assets/app.js", get(static_files::javascript))
+        .merge(noctis::router())
         .route("/healthz", get(routes::health_live))
         .route("/health/live", get(routes::health_live))
         .route("/readyz", get(routes::health_ready))
