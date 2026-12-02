@@ -64,9 +64,10 @@ DATABASE_URL = re.compile(
 )
 VERSION_TEXT = re.compile(r"""\b(?:version|release)[ \t:=\x60"']+$""", re.IGNORECASE)
 IPV4 = re.compile(r"(?<![\w.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\w]|\.\w)")
+# Keep IPv6 candidates on token boundaries in dotted addresses and workflow commands.
 IPV6 = re.compile(
-    r"(?<![\w:])(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F:]*(?:\.[0-9]{1,3}){0,3}"
-    r"(?![\w:]|\.\w|\{)"
+    r"(?<![\w:.])(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F:]*(?:\.[0-9]{1,3}){0,3}"
+    r"(?![\w:]|\.\w|-[A-Za-z]|\{)"
 )
 DOCUMENTATION_NETWORKS = tuple(map(ipaddress.ip_network, (
     "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32",
