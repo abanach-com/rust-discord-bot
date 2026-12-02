@@ -1588,6 +1588,7 @@ mod tests {
             panic!("expected one authorized host action");
         };
         assert_eq!(channel, "62");
+        assert!(content.ends_with("<@71>"));
         assert!(content.starts_with("**PoE 2 · WTS**"));
         assert!(content.contains("\\@everyone Synthetic"));
 

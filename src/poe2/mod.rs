@@ -361,7 +361,7 @@ impl CraftPool {
                 combined += target as f64 / total as f64;
             }
         }
-        let probability = combined / f64::from(eligible_sides.max(1));
+        let probability = combined / eligible_sides.max(1) as f64;
         let expected_cost = cost / probability;
         Ok(RollOdds {
             eligible_sides,
@@ -431,22 +431,43 @@ pub async fn reference_page(
         offset >= 0 && (1..=MAX_REFERENCES).contains(&limit),
         "invalid reference page"
     );
-    let (table, order) = match reference {
-        Reference::Mods => ("poe2_mods", "legacy_id"),
-        Reference::Affixes => ("poe2_affixes", "legacy_id"),
-        Reference::Tiers => ("poe2_affix_tiers", "legacy_id"),
-        Reference::Exclusions => ("poe2_mod_exclusions", "first_mod_id, second_mod_id"),
-        Reference::Omens => ("poe2_omens", "legacy_id"),
-        Reference::TradeStats => ("poe2_trade_stats", "legacy_id"),
-        Reference::Recipes => ("poe2_recipes", "legacy_id"),
-        Reference::Currencies => ("poe2_currencies", "legacy_id"),
-        Reference::MetaLeagues => ("poe2_meta_league", "league"),
-        Reference::MetaBuilds => ("poe2_meta_build", "legacy_id"),
-        Reference::MetaHistory => ("poe2_meta_history", "build_id, sampled_at"),
+
+    let query = match reference {
+        Reference::Mods => {
+            "SELECT to_jsonb(row) FROM poe2_mods AS row ORDER BY legacy_id LIMIT $1 OFFSET $2"
+        }
+        Reference::Affixes => {
+            "SELECT to_jsonb(row) FROM poe2_affixes AS row ORDER BY legacy_id LIMIT $1 OFFSET $2"
+        }
+        Reference::Tiers => {
+            "SELECT to_jsonb(row) FROM poe2_affix_tiers AS row ORDER BY legacy_id LIMIT $1 OFFSET $2"
+        }
+        Reference::Exclusions => {
+            "SELECT to_jsonb(row) FROM poe2_mod_exclusions AS row ORDER BY first_mod_id, second_mod_id LIMIT $1 OFFSET $2"
+        }
+        Reference::Omens => {
+            "SELECT to_jsonb(row) FROM poe2_omens AS row ORDER BY legacy_id LIMIT $1 OFFSET $2"
+        }
+        Reference::TradeStats => {
+            "SELECT to_jsonb(row) FROM poe2_trade_stats AS row ORDER BY legacy_id LIMIT $1 OFFSET $2"
+        }
+        Reference::Recipes => {
+            "SELECT to_jsonb(row) FROM poe2_recipes AS row ORDER BY legacy_id LIMIT $1 OFFSET $2"
+        }
+        Reference::Currencies => {
+            "SELECT to_jsonb(row) FROM poe2_currencies AS row ORDER BY legacy_id LIMIT $1 OFFSET $2"
+        }
+        Reference::MetaLeagues => {
+            "SELECT to_jsonb(row) FROM poe2_meta_league AS row ORDER BY league LIMIT $1 OFFSET $2"
+        }
+        Reference::MetaBuilds => {
+            "SELECT to_jsonb(row) FROM poe2_meta_build AS row ORDER BY legacy_id LIMIT $1 OFFSET $2"
+        }
+        Reference::MetaHistory => {
+            "SELECT to_jsonb(row) FROM poe2_meta_history AS row ORDER BY build_id, sampled_at LIMIT $1 OFFSET $2"
+        }
     };
-    let query =
-        format!("SELECT to_jsonb(row) FROM {table} AS row ORDER BY {order} LIMIT $1 OFFSET $2");
-    Ok(sqlx::query_scalar(&query)
+    Ok(sqlx::query_scalar(query)
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)

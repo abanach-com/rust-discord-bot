@@ -75,6 +75,10 @@ return {
         end
         local game_name = game == "poe1" and "PoE 1" or "PoE 2"
         local offer = ("**%s · %s**\n%s | %s"):format(game_name, action:upper(), item, price)
+        local author = ctx.user_id
+        if type(author) == "string" and #author <= 20 and author:match("^[1-9][0-9]*$") then
+            offer = offer .. ("\n<@%s>"):format(author)
+        end
         local channel = (ctx.config or {}).trade_channel_id
         if channel and channel ~= "" then
             return { { type = "send_message", channel_id = channel, content = offer } }
