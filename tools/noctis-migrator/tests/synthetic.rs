@@ -9,7 +9,7 @@ use rusty_discord_bot::{
     storage::{PostgresStore, Storage, run_safe_migrations},
 };
 use sqlx::{
-    AssertSqlSafe, Connection, MySqlConnection, PgPool, mysql::MySqlConnectOptions,
+    AssertSqlSafe, ConnectOptions, Connection, MySqlConnection, PgPool, mysql::MySqlConnectOptions,
     postgres::PgConnectOptions,
 };
 use uuid::Uuid;
@@ -48,7 +48,12 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     let source_url = format!("{source_base}/{db}");
     let target_url = format!("{target_base}/{db}");
-    let mut source = MySqlConnection::connect(&source_url)
+    let source_options = source_url
+        .parse::<MySqlConnectOptions>()
+        .expect("parse synthetic MariaDB database URL")
+        .disable_statement_logging();
+    let mut source = source_options
+        .connect()
         .await
         .expect("connect to synthetic MariaDB database");
     let target = PgPool::connect(&target_url)
@@ -130,13 +135,20 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         "fixture reader needs a literal client host"
     );
     let reader = format!("m03_reader_{}", Uuid::new_v4().simple());
+    let reader_password = Uuid::new_v4().simple().to_string();
+    let restricted_source = source_options
+        .username(&reader)
+        .password(&reader_password)
+        .to_url_lossy();
     let reader_account = format!("'{reader}'@'{reader_host}'");
-    sqlx::query(AssertSqlSafe(format!("CREATE USER {reader_account}")))
+    let create_reader = format!("CREATE USER {reader_account} IDENTIFIED BY '{reader_password}'");
+    let created = sqlx::query(AssertSqlSafe(create_reader))
         .execute(&mut source)
-        .await
-        .expect("create the fixture reader for the client host");
-    let (_, source_endpoint) = source_base.rsplit_once('@').expect("fixture endpoint");
-    let restricted_source = format!("mysql://{reader}@{source_endpoint}/{db}");
+        .await;
+    assert!(
+        created.is_ok(),
+        "create the fixture reader for the client host"
+    );
     // If target connectivity is attempted first, it fails with a connection error.
     let unavailable_target = "postgres://fixture@127.0.0.1:1/m03_fixture";
     let probes = sqlx::query(AssertSqlSafe(format!(
@@ -148,7 +160,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         ["--apply", "--verify", "--dry-run"].map(|mode| {
             (
                 mode,
-                run_with_urls(mode, &restricted_source, unavailable_target),
+                run_with_urls(mode, restricted_source.as_str(), unavailable_target),
             )
         })
     });
@@ -161,6 +173,10 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         assert!(!rejected.status.success());
         let error = String::from_utf8_lossy(&rejected.stderr);
         let report = String::from_utf8_lossy(&rejected.stdout);
+        assert!(
+            !error.contains(&reader_password) && !report.contains(&reader_password),
+            "{mode} printed the fixture password"
+        );
         assert!(
             error.contains("pob_poe_oauth_tokens: source table visibility is unverifiable"),
             "{mode}: {error}"
