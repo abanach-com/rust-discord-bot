@@ -1,9 +1,11 @@
 pub mod afk;
 pub mod birthdays;
+mod command_groups;
 pub mod economy;
 mod engine;
 pub mod events;
 mod giveaway;
+pub(crate) mod host_actions;
 pub mod install_xml;
 mod model;
 mod moderation_cases;
@@ -22,6 +24,9 @@ pub use economy::EconomyOperation;
 pub use engine::{LuaEngine, LuaEngineError, LuaLimits};
 pub use events::EventVoiceQueueOperation;
 pub use giveaway::GiveawayOperation;
+pub use host_actions::{
+    LogCategory, LogEmbed, LogField, ModmailOperation, TempVoiceOperation, VoiceOverwriteTarget,
+};
 pub use install_xml::{InstallManifest, InstallModuleEntry, InstallXmlError};
 pub use model::{
     LuaAction, LuaCommandDefinition, LuaCommandOption, LuaEventContext, LuaExecutionContext,

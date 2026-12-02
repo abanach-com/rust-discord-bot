@@ -27,7 +27,7 @@ pub const HOST_COMMAND_COUNT: usize = HOST_COMMAND_NAMES.len();
 pub const MAX_LUA_COMMANDS: usize = MAX_CHAT_INPUT_COMMANDS_PER_SCOPE - HOST_COMMAND_COUNT;
 
 pub async fn register(ctx: &Context, state: &AppState) -> Result<usize> {
-    let definitions = state.scripts.command_definitions().await;
+    let definitions = state.scripts.slash_command_definitions().await;
     let scope = if state.config.discord_dev_guild_id.is_some() {
         RegistrationScope::Guild
     } else {
@@ -86,6 +86,21 @@ pub fn build_policy_command(scope: RegistrationScope) -> CreateCommand {
     let mut command = CreateCommand::new("policy")
         .description("Inspect or reset command policy rules")
         .default_member_permissions(Permissions::ADMINISTRATOR)
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "prefix",
+                "Configure the ! command bridge",
+            )
+            .add_sub_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Boolean,
+                    "enabled",
+                    "Enable the ! command bridge",
+                )
+                .required(true),
+            ),
+        )
         .add_option(
             CreateCommandOption::new(
                 CommandOptionType::SubCommand,

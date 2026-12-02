@@ -16,6 +16,7 @@ use thiserror::Error;
 use tokio::sync::{RwLock, Semaphore};
 
 use super::{
+    command_groups::CommandGroups,
     install_xml::{InstallManifest, InstallModuleEntry},
     model::{
         LuaAction, LuaCommandOption, LuaEventContext, LuaExecutionContext, LuaModuleManifest,
@@ -24,9 +25,7 @@ use super::{
 };
 
 const MAX_ACTIONS_PER_EXECUTION: usize = 25;
-pub const MAX_CHAT_INPUT_COMMANDS: usize = 100;
-pub const HOST_COMMAND_COUNT: usize = 5;
-pub const MAX_LUA_COMMANDS: usize = MAX_CHAT_INPUT_COMMANDS - HOST_COMMAND_COUNT;
+use crate::discord::commands::MAX_LUA_COMMANDS;
 const MAX_OPTIONS_PER_LEVEL: usize = 25;
 const MAX_DISCOVERY_DEPTH: usize = 16;
 const MAX_DISCOVERY_FILES: usize = 512;
@@ -57,6 +56,7 @@ pub struct LuaEngine {
 struct Registry {
     modules: BTreeMap<String, Arc<LoadedModule>>,
     command_to_module: HashMap<String, String>,
+    command_groups: CommandGroups,
     event_to_modules: HashMap<String, Vec<String>>,
     installer_manifest: Option<InstallManifest>,
     default_configs: HashMap<String, serde_json::Value>,
@@ -226,6 +226,57 @@ impl LuaEngine {
             .values()
             .flat_map(|module| module.manifest.commands.clone())
             .collect()
+    }
+
+    pub(crate) async fn slash_command_definitions(&self) -> Vec<super::LuaCommandDefinition> {
+        self.registry
+            .read()
+            .await
+            .command_groups
+            .definitions
+            .clone()
+    }
+
+    pub(crate) async fn command_route(
+        &self,
+        root: &str,
+        subcommand: Option<&str>,
+        prefix: bool,
+    ) -> Option<(String, super::LuaCommandDefinition)> {
+        let registry = self.registry.read().await;
+        let grouped = subcommand.and_then(|leaf| registry.command_groups.resolve(root, leaf));
+        let name = grouped.unwrap_or_else(|| {
+            if prefix {
+                registry.command_groups.prefix_name(root)
+            } else {
+                root
+            }
+        });
+        let module_id = registry.command_to_module.get(name)?;
+        let definition = registry
+            .modules
+            .get(module_id)?
+            .manifest
+            .commands
+            .iter()
+            .find(|command| command.name == name)?;
+        if grouped.is_none() {
+            if definition.slash_group.is_some() {
+                if !prefix || subcommand.is_some() {
+                    return None;
+                }
+            } else if registry.command_groups.is_group(root)
+                && !subcommand
+                    .is_some_and(|leaf| definition.options.iter().any(|option| option.name == leaf))
+            {
+                return None;
+            }
+        }
+        Some((module_id.clone(), definition.clone()))
+    }
+
+    pub(crate) async fn is_slash_group(&self, root: &str) -> bool {
+        self.registry.read().await.command_groups.is_group(root)
     }
 
     pub async fn module_for_command(&self, command: &str) -> Option<String> {
@@ -867,15 +918,17 @@ fn build_registry(scripts_dir: &Path, limits: LuaLimits) -> Result<Registry, Lua
             message: "no .lua modules were found".to_owned(),
         });
     }
-    if registry.command_to_module.len() > MAX_LUA_COMMANDS {
-        return Err(LuaEngineError::InvalidModule {
-            script: scripts_dir.display().to_string(),
-            message: format!(
-                "the project defines {} Lua commands, exceeding limit of {MAX_LUA_COMMANDS} (Discord allows max {MAX_CHAT_INPUT_COMMANDS} commands, {HOST_COMMAND_COUNT} reserved by host)",
-                registry.command_to_module.len()
-            ),
-        });
-    }
+    registry.command_groups = CommandGroups::build(
+        registry
+            .modules
+            .values()
+            .flat_map(|module| &module.manifest.commands),
+        MAX_LUA_COMMANDS,
+    )
+    .map_err(|message| LuaEngineError::InvalidModule {
+        script: scripts_dir.display().to_string(),
+        message,
+    })?;
 
     Ok(registry)
 }
@@ -1349,7 +1402,7 @@ fn sandboxed_lua(limits: LuaLimits) -> mlua::Result<Lua> {
     api.set("api_version", 1)?;
     api.set(
         "escape_mentions",
-        lua.create_function(|_, input: String| Ok(input.replace('@', "@\u{200B}")))?,
+        lua.create_function(|_, input: String| Ok(super::host_actions::escape_mentions(&input)))?,
     )?;
     api.set(
         "truncate",
@@ -1546,6 +1599,21 @@ fn validate_manifest(
 
     for command in &manifest.commands {
         validate_identifier(&command.name, 32, "command name", display_name)?;
+        if let Some(group) = &command.slash_group {
+            validate_identifier(group, 32, "slash group", display_name)?;
+        }
+        if let Some(leaf) = &command.slash_subcommand {
+            validate_identifier(leaf, 32, "slash subcommand", display_name)?;
+        }
+        if command.prefix_aliases.len() > MAX_OPTIONS_PER_LEVEL {
+            return invalid(
+                display_name,
+                "a command cannot define more than 25 prefix aliases",
+            );
+        }
+        for alias in &command.prefix_aliases {
+            validate_identifier(alias, 32, "prefix alias", display_name)?;
+        }
         let description_length = command.description.chars().count();
         if !(1..=100).contains(&description_length) {
             return invalid(
