@@ -64,3 +64,19 @@ Every PR must state:
 - how to explain the change in a technical interview
 
 Do not merge generated changes that the repository owner cannot review and explain.
+
+## Noctis Migration & Multi-Agent Governance
+
+Before executing Noctis VPS migration tasks, read:
+
+- `docs/NOCTIS_MIGRATION_BLUEPRINT.md`
+- `docs/NOCTIS_DB_MIGRATION_MAP.md`
+- `docs/TEAM_AND_TASKS.md`
+- `tasks/`
+
+Strict GitHub hygiene rules for all migration work:
+
+1. Never commit or push `.env`, `config.lua`, SQL dumps, tokens, passwords, private keys, VPS hostnames/IPs, production Discord IDs (guild/channel/role/user), or user PII.
+2. Run `python3 scripts/check-no-secrets.py` alongside the Required checks before committing or opening any pull request.
+3. All user-scoped migrated tables must be registered in `src/privacy/mod.rs` (`PRIVACY_DATASETS`) and maintain `MemoryStore` / `PostgresStore` parity.
+
