@@ -101,9 +101,10 @@ Start disposable MariaDB and PostgreSQL instances with a database named
 `NOCTIS_FIXTURE_POSTGRES_URL` to those database URLs with a numeric
 loopback host and explicit port. Test accounts need permission to create
 fixture databases. The MariaDB fixture account also creates a test reader
-with access to scheduled tasks and no PoB access. The test creates a fresh
-database on each instance. Stopping the disposable instances removes the
-test data and reader account.
+with access to scheduled tasks and no PoB access, scoped to the client host
+reported by MariaDB. The test drops the reader after the visibility probes and
+creates a fresh database on each instance. Stopping the disposable instances
+discards the fixture databases.
 
 ```sh
 cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --include-ignored

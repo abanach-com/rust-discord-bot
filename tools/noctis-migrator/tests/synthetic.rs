@@ -1,5 +1,6 @@
 use std::{
     env,
+    net::IpAddr,
     process::{Command, Output},
 };
 
@@ -75,9 +76,11 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
             .env("INTEGRATION_CREDENTIAL_KEY", &key)
             .env("INTEGRATION_CREDENTIAL_ACTIVE_KEY_ID", "v1")
             .output()
+    };
+    let run = |arg| {
+        run_with_urls(arg, &source_url, &target_url)
             .expect("run CLI with synthetic fixture configuration")
     };
-    let run = |arg| run_with_urls(arg, &source_url, &target_url);
 
     let dry_run = success(run("--dry-run"));
     assert!(dry_run.contains("member_xp_snapshots: 1001 rows validated"));
@@ -113,22 +116,48 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert!(empty.contains("member_xp_snapshots: 1001 rows validated"));
     assert!(!empty.contains("rows deferred"));
 
+    // The server can see a bridge address instead of the loopback in the URL.
+    let reader_host: String = sqlx::query_scalar("SELECT SUBSTRING_INDEX(USER(), '@', -1)")
+        .fetch_one(&mut source)
+        .await
+        .expect("read the client host from the fixture session");
+    assert!(
+        reader_host.parse::<IpAddr>().is_ok()
+            || (!reader_host.is_empty()
+                && reader_host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))),
+        "fixture reader needs a literal client host"
+    );
     let reader = format!("m03_reader_{}", Uuid::new_v4().simple());
-    for statement in [
-        format!("CREATE USER '{reader}'@'%'"),
-        format!("GRANT SELECT ON {db}.scheduled_tasks TO '{reader}'@'%'"),
-    ] {
-        sqlx::query(AssertSqlSafe(statement))
-            .execute(&mut source)
-            .await
-            .unwrap();
-    }
+    let reader_account = format!("'{reader}'@'{reader_host}'");
+    sqlx::query(AssertSqlSafe(format!("CREATE USER {reader_account}")))
+        .execute(&mut source)
+        .await
+        .expect("create the fixture reader for the client host");
     let (_, source_endpoint) = source_base.rsplit_once('@').expect("fixture endpoint");
     let restricted_source = format!("mysql://{reader}@{source_endpoint}/{db}");
     // If target connectivity is attempted first, it fails with a connection error.
     let unavailable_target = "postgres://fixture@127.0.0.1:1/m03_fixture";
-    for mode in ["--apply", "--verify", "--dry-run"] {
-        let rejected = run_with_urls(mode, &restricted_source, unavailable_target);
+    let probes = sqlx::query(AssertSqlSafe(format!(
+        "GRANT SELECT ON {db}.scheduled_tasks TO {reader_account}"
+    )))
+    .execute(&mut source)
+    .await
+    .map(|_| {
+        ["--apply", "--verify", "--dry-run"].map(|mode| {
+            (
+                mode,
+                run_with_urls(mode, &restricted_source, unavailable_target),
+            )
+        })
+    });
+    sqlx::query(AssertSqlSafe(format!("DROP USER {reader_account}")))
+        .execute(&mut source)
+        .await
+        .expect("drop the fixture reader for the client host");
+    for (mode, rejected) in probes.expect("grant the fixture reader scheduled task access") {
+        let rejected = rejected.expect("run CLI with the fixture reader");
         assert!(!rejected.status.success());
         let error = String::from_utf8_lossy(&rejected.stderr);
         let report = String::from_utf8_lossy(&rejected.stdout);
@@ -292,6 +321,7 @@ async fn count(pool: &PgPool, table: &str) -> i64 {
         .unwrap()
 }
 
+#[track_caller]
 fn success(output: Output) -> String {
     assert!(
         output.status.success(),
