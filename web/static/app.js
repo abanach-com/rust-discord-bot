@@ -632,8 +632,9 @@ function buildSchemaForm(container, manifest, config, onUpdate, fieldErrors) {
       switchLabel.append(checkbox, track);
       field.append(switchLabel);
     } else if (manifest.id === "progression" && key === "role_rewards" && prop.type === "array"
-      && prop.items?.type === "object" && Array.isArray(currentValue)
-      && currentValue.every((item) => item && typeof item === "object" && !Array.isArray(item))) {
+      && prop.items?.type === "object"
+      && (currentValue === undefined || (Array.isArray(currentValue)
+        && currentValue.every((item) => item && typeof item === "object" && !Array.isArray(item))))) {
       const arrayContainer = document.createElement("div");
       arrayContainer.className = "object-array-container";
       arrayContainer.style.display = "grid";
@@ -766,7 +767,7 @@ function buildSchemaForm(container, manifest, config, onUpdate, fieldErrors) {
       const isArray = prop.type === "array";
       const emptyValue = isArray ? [] : {};
       const defaultValue = isArray && !Array.isArray(prop.default) ? emptyValue : prop.default;
-      editor.value = JSON.stringify(config[key] ?? defaultValue ?? emptyValue, null, 2);
+      editor.value = JSON.stringify(Object.hasOwn(config, key) ? config[key] : defaultValue ?? emptyValue, null, 2);
       const errorMessage = `${titleText}: ${isArray ? "wpisz poprawną tablicę JSON." : "wpisz poprawny obiekt JSON."}`;
       editor.addEventListener("input", () => {
         let value;
