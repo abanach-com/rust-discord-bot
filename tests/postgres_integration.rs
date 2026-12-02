@@ -21,6 +21,8 @@ use rusty_discord_bot::{
     },
 };
 use serde_json::json;
+use sqlx::{Postgres, migrate::MigrateDatabase};
+use url::Url;
 use uuid::Uuid;
 
 fn get_database_url() -> Option<String> {
@@ -447,7 +449,23 @@ async fn test_postgres_integration_suite() {
         return;
     };
 
-    println!("Running PostgreSQL integration tests (DATABASE_URL configured)");
+    let mut url = Url::parse(&database_url).expect("parse PostgreSQL test URL");
+    let database = format!("postgres_integration_{}", Uuid::new_v4().simple());
+    url.set_path(&format!("/{database}"));
+    // SQLx applies dbname query options after the URL path.
+    url.query_pairs_mut().append_pair("dbname", &database);
+    Postgres::create_database(url.as_str())
+        .await
+        .expect("create isolated integration test database");
+
+    let result = tokio::spawn(exercise_postgres_integration_suite(url.to_string())).await;
+    let cleanup = Postgres::force_drop_database(url.as_str()).await;
+    result.expect("PostgreSQL integration suite failed");
+    cleanup.expect("drop isolated integration test database");
+}
+
+async fn exercise_postgres_integration_suite(database_url: String) {
+    println!("Running PostgreSQL integration tests in an isolated database");
 
     // 1. Verify migrations and storage connectivity
     let store = PostgresStore::connect(&database_url)
