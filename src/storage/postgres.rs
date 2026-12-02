@@ -858,6 +858,20 @@ impl PostgresStore {
 
         write_profile(&mut transaction, &profile).await?;
 
+        if super::community_progression::enabled()
+            && std::env::var("DISCORD_DEV_GUILD_ID")
+                .ok()
+                .is_none_or(|dev_guild| dev_guild == guild_id)
+        {
+            super::community_progression::record_text_award(
+                &mut transaction,
+                guild_id,
+                user_id,
+                awarded,
+            )
+            .await?;
+        }
+
         transaction.commit().await?;
 
         Ok(XpAward {
