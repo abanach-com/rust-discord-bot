@@ -183,9 +183,9 @@ impl PrefixArguments<'_> {
             Self::NoctisReminder(input) => {
                 ensure!(
                     matches!(definitions, [when, message, mention]
-                        if when.name == "when" && when.kind == LuaOptionKind::String
-                            && message.name == "message" && message.kind == LuaOptionKind::String
-                            && mention.name == "mention" && mention.kind == LuaOptionKind::Boolean),
+                        if when.name == "when" && matches!(when.kind, LuaOptionKind::String)
+                            && message.name == "message" && matches!(message.kind, LuaOptionKind::String)
+                            && mention.name == "mention" && matches!(mention.kind, LuaOptionKind::Boolean)),
                     "unsupported reminder options"
                 );
                 let words = tokenize(input)?;
