@@ -81,7 +81,7 @@ async fn test_web_state(
 }
 
 #[tokio::test]
-async fn test_noctis_privacy_export_postgres_projects_archive_metadata() {
+async fn test_noctis_privacy_export_postgres_projects_archive_and_webhook_metadata() {
     let Some(database_url) = std::env::var("DATABASE_URL")
         .ok()
         .filter(|url| !url.is_empty())
@@ -101,8 +101,12 @@ async fn test_noctis_privacy_export_postgres_projects_archive_metadata() {
         panic!("expected PostgreSQL storage");
     };
     let guild_id = Uuid::new_v4().as_u64_pair().0.to_string();
+    let other_guild_id = Uuid::new_v4().as_u64_pair().0.to_string();
+    let webhook_id = Uuid::new_v4().as_u64_pair().0.to_string();
+    let other_webhook_id = Uuid::new_v4().as_u64_pair().0.to_string();
     let user_id = "123";
     let session_id = Uuid::new_v4().to_string();
+    let csrf_token = Uuid::new_v4().to_string();
     state
         .app
         .sessions
@@ -121,7 +125,7 @@ async fn test_noctis_privacy_export_postgres_projects_archive_metadata() {
                 owner: true,
                 permissions: "8".to_owned(),
             }],
-            Uuid::new_v4().to_string(),
+            csrf_token.clone(),
             Timestamp::now() + SignedDuration::from_hours(1),
             None,
         )
@@ -139,32 +143,68 @@ async fn test_noctis_privacy_export_postgres_projects_archive_metadata() {
     .await
     .unwrap();
 
+    state
+        .app
+        .storage
+        .upsert_member_xp_snapshot(
+            &guild_id,
+            user_id,
+            MemberXpSnapshot {
+                snapshot_date: "2025-01-02".parse().unwrap(),
+                text_xp: 17,
+                voice_xp: 9,
+                level: Some(2),
+                message_count: 7,
+                voice_seconds: 45,
+            },
+        )
+        .await
+        .unwrap();
+    // Historical Noctis snapshots carry cumulative counters without a level.
+    sqlx::query(
+        "INSERT INTO member_xp_snapshots (guild_id, user_id, snapshot_date, text_xp)
+         VALUES ($1, $2, DATE '2025-01-03', 19)",
+    )
+    .bind(&guild_id)
+    .bind(user_id)
+    .execute(storage.pool())
+    .await
+    .unwrap();
+
+    let fixture_envelope = format!("enc:v1:fixture:{}:{}", "12".repeat(12), "34".repeat(16));
+    for (webhook_guild, id) in [
+        (&guild_id, &webhook_id),
+        (&other_guild_id, &other_webhook_id),
+    ] {
+        sqlx::query(
+            "INSERT INTO webhook_registry
+                 (guild_id, webhook_id, channel_id, token, name, created_by_user_id, created_at)
+             VALUES ($1, $2, '789', $3, 'Private fixture webhook name', $4, '2025-01-02T03:04:05Z')",
+        )
+        .bind(webhook_guild)
+        .bind(id)
+        .bind(&fixture_envelope)
+        .bind(user_id)
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    }
+
     let router = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let response = reqwest::Client::new()
-        .post(format!(
-            "http://{addr}/api/guilds/{guild_id}/privacy/export"
-        ))
-        .header(COOKIE, format!("rusty_discord_bot_session={session_id}"))
-        .json(&json!({"user_id": user_id}))
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/api/guilds/{guild_id}/privacy");
+    let cookie = format!("rusty_discord_bot_session={session_id}");
+    let body = json!({"user_id": user_id});
+    let response = client
+        .post(format!("{url}/export"))
+        .header(COOKIE, &cookie)
+        .json(&body)
         .send()
-        .await;
-
-    sqlx::query("DELETE FROM archived_messages WHERE guild_id = $1 AND message_id = '456'")
-        .bind(&guild_id)
-        .execute(storage.pool())
         .await
         .unwrap();
-    state
-        .app
-        .sessions
-        .delete_session(&session_id)
-        .await
-        .unwrap();
-
-    let response = response.unwrap();
     assert_eq!(response.status(), 200);
     let data: serde_json::Value = response.json().await.unwrap();
     let messages = data["noctis"]["archived_messages"].as_array().unwrap();
@@ -175,6 +215,77 @@ async fn test_noctis_privacy_export_postgres_projects_archive_metadata() {
     assert!(messages[0].get("content").is_none());
     assert!(messages[0].get("author_user_id").is_none());
     assert!(messages[0].get("guild_id").is_none());
+
+    let snapshots = data["noctis"]["member_xp_snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0]["snapshot_date"], "2025-01-02");
+    assert_eq!(snapshots[0]["level"], 2);
+    assert_eq!(snapshots[1]["snapshot_date"], "2025-01-03");
+    assert_eq!(snapshots[1]["text_xp"], 19);
+    assert_eq!(snapshots[1].get("level"), Some(&serde_json::Value::Null));
+
+    let webhooks = data["noctis"]["webhook_registry"].as_array().unwrap();
+    assert_eq!(webhooks.len(), 1);
+    let webhook = webhooks[0].as_object().unwrap();
+    assert_eq!(webhook.len(), 4);
+    assert_eq!(webhook["webhook_id"], webhook_id);
+    assert_eq!(webhook["channel_id"], "789");
+    assert!(webhook["created_at"].is_string());
+    assert!(webhook["updated_at"].is_string());
+
+    let erased = client
+        .post(format!("{url}/delete"))
+        .header(COOKIE, &cookie)
+        .header("X-CSRF-Token", &csrf_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(erased.status(), 200);
+
+    for (webhook_guild, id, expected_creator) in [
+        (&guild_id, &webhook_id, None),
+        (&other_guild_id, &other_webhook_id, Some(user_id)),
+    ] {
+        let (creator, token, channel, name): (Option<String>, String, String, String) =
+            sqlx::query_as(
+                "SELECT created_by_user_id, token, channel_id, name FROM webhook_registry
+                 WHERE guild_id = $1 AND webhook_id = $2",
+            )
+            .bind(webhook_guild)
+            .bind(id)
+            .fetch_one(storage.pool())
+            .await
+            .expect("webhook survives privacy erasure");
+        assert_eq!(creator.as_deref(), expected_creator);
+        assert_eq!(token, fixture_envelope);
+        assert_eq!(channel, "789");
+        assert_eq!(name, "Private fixture webhook name");
+    }
+
+    let response = client
+        .post(format!("{url}/export"))
+        .header(COOKIE, &cookie)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let after_erasure: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(after_erasure["noctis"]["webhook_registry"], json!([]));
+
+    sqlx::query("DELETE FROM webhook_registry WHERE webhook_id IN ($1, $2)")
+        .bind(&webhook_id)
+        .bind(&other_webhook_id)
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    state
+        .app
+        .sessions
+        .delete_session(&session_id)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -449,10 +560,11 @@ async fn test_security_privacy_workflow_suite() {
         .unwrap();
 
     // Seed independent snapshots for the requested subject, another user, and another guild.
-    for (snapshot_guild, snapshot_user, text_xp) in [
-        (guild_id, user_id, 17),
-        (guild_id, "888888888", 27),
-        ("200", user_id, 37),
+    for (snapshot_guild, snapshot_user, snapshot_date, text_xp, level) in [
+        (guild_id, user_id, "2025-01-02", 17, Some(2)),
+        (guild_id, user_id, "2025-01-03", 19, None),
+        (guild_id, "888888888", "2025-01-02", 27, Some(2)),
+        ("200", user_id, "2025-01-02", 37, Some(2)),
     ] {
         state
             .app
@@ -461,10 +573,10 @@ async fn test_security_privacy_workflow_suite() {
                 snapshot_guild,
                 snapshot_user,
                 MemberXpSnapshot {
-                    snapshot_date: "2025-01-02".parse().unwrap(),
+                    snapshot_date: snapshot_date.parse().unwrap(),
                     text_xp,
                     voice_xp: 9,
-                    level: 2,
+                    level,
                     message_count: 7,
                     voice_seconds: 45,
                 },
@@ -530,6 +642,13 @@ async fn test_security_privacy_workflow_suite() {
             "text_xp": 17,
             "voice_xp": 9,
             "level": 2,
+            "message_count": 7,
+            "voice_seconds": 45,
+        }, {
+            "snapshot_date": "2025-01-03",
+            "text_xp": 19,
+            "voice_xp": 9,
+            "level": null,
             "message_count": 7,
             "voice_seconds": 45,
         }])

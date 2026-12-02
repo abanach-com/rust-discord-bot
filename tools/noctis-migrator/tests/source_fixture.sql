@@ -1,86 +1,128 @@
+-- Synthetic rows for the source contract. The fixture has no production data.
 CREATE TABLE guilds (
     guild_id BIGINT UNSIGNED PRIMARY KEY,
-    name VARCHAR(100) NOT NULL,
-    command_prefix VARCHAR(8) NOT NULL,
-    locale VARCHAR(16) NOT NULL
+    name VARCHAR(128) NULL,
+    locale VARCHAR(16) NOT NULL DEFAULT 'en-US',
+    command_prefix VARCHAR(16) NULL,
+    premium_tier TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
 CREATE TABLE member_xp (
     guild_id BIGINT UNSIGNED NOT NULL,
     user_id BIGINT UNSIGNED NOT NULL,
-    text_xp BIGINT UNSIGNED NOT NULL,
-    voice_xp BIGINT UNSIGNED NOT NULL,
-    level INT UNSIGNED NOT NULL,
-    message_count BIGINT UNSIGNED NOT NULL,
-    voice_seconds BIGINT UNSIGNED NOT NULL,
-    PRIMARY KEY (guild_id, user_id)
+    text_xp BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    voice_xp BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    level INT UNSIGNED NOT NULL DEFAULT 0,
+    message_count BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    voice_seconds BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    last_xp_at TIMESTAMP NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, user_id),
+    FOREIGN KEY (guild_id) REFERENCES guilds (guild_id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
 CREATE TABLE member_xp_snapshots (
     guild_id BIGINT UNSIGNED NOT NULL,
-    user_id BIGINT UNSIGNED NOT NULL,
     snapshot_date DATE NOT NULL,
-    text_xp BIGINT UNSIGNED NOT NULL,
-    voice_xp BIGINT UNSIGNED NOT NULL,
-    level INT UNSIGNED NOT NULL,
-    message_count BIGINT UNSIGNED NOT NULL,
-    voice_seconds BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    text_xp BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    voice_xp BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    message_count BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    voice_seconds BIGINT UNSIGNED NOT NULL DEFAULT 0,
     PRIMARY KEY (guild_id, snapshot_date, user_id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE scheduled_tasks (
-    id BIGINT UNSIGNED PRIMARY KEY,
-    guild_id BIGINT UNSIGNED NOT NULL,
-    user_id BIGINT UNSIGNED NOT NULL,
-    job_kind VARCHAR(32) NOT NULL,
-    run_at DATETIME(6) NOT NULL,
-    completed_at DATETIME(6),
-    failed_at DATETIME(6),
-    payload LONGTEXT NOT NULL,
-    attempts INT UNSIGNED NOT NULL
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    task_type VARCHAR(64) NOT NULL,
+    payload MEDIUMTEXT NOT NULL,
+    run_at TIMESTAMP NOT NULL,
+    claimed_at TIMESTAMP NULL,
+    completed_at TIMESTAMP NULL,
+    attempt_count INT UNSIGNED NOT NULL DEFAULT 0,
+    max_attempts INT UNSIGNED NOT NULL DEFAULT 5,
+    locked_by VARCHAR(128) NULL,
+    last_error TEXT NULL,
+    failed_at TIMESTAMP NULL
 ) ENGINE=InnoDB;
 
 CREATE TABLE discord_gateway_events (
-    id BIGINT UNSIGNED PRIMARY KEY,
-    event_at DATETIME NOT NULL
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    event_name VARCHAR(96) NOT NULL,
+    guild_id BIGINT UNSIGNED NULL,
+    channel_id BIGINT UNSIGNED NULL,
+    user_id BIGINT UNSIGNED NULL,
+    message_id BIGINT UNSIGNED NULL,
+    payload MEDIUMTEXT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
 CREATE TABLE webhook_registry (
+    webhook_id BIGINT UNSIGNED PRIMARY KEY,
     guild_id BIGINT UNSIGNED NOT NULL,
-    webhook_id BIGINT UNSIGNED NOT NULL,
     channel_id BIGINT UNSIGNED NOT NULL,
-    token BLOB NOT NULL,
-    PRIMARY KEY (guild_id, webhook_id)
+    name VARCHAR(128) NOT NULL,
+    token TEXT NOT NULL,
+    created_by BIGINT UNSIGNED NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
 CREATE TABLE pob_poe_oauth_tokens (
-    guild_id BIGINT UNSIGNED NOT NULL,
-    user_id BIGINT UNSIGNED NOT NULL,
-    access_token BLOB NOT NULL,
-    refresh_token BLOB,
-    expires_at DATETIME(6),
-    PRIMARY KEY (guild_id, user_id)
+    user_id BIGINT UNSIGNED PRIMARY KEY,
+    access_token_enc MEDIUMBLOB NOT NULL,
+    refresh_token_enc MEDIUMBLOB NOT NULL,
+    expires_at TIMESTAMP NOT NULL,
+    scope VARCHAR(255) NOT NULL DEFAULT '',
+    ggg_account VARCHAR(255) NOT NULL DEFAULT '',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
-INSERT INTO guilds VALUES (18446744073709551615, 'Synthetic guild', '!', 'en');
-INSERT INTO member_xp VALUES (18446744073709551615, 18446744073709551614, 17, 3, 2, 9, 60);
+CREATE TABLE tickets (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    guild_id BIGINT UNSIGNED NOT NULL,
+    panel_id BIGINT UNSIGNED NULL,
+    channel_id BIGINT UNSIGNED NOT NULL,
+    opener_id BIGINT UNSIGNED NOT NULL,
+    claimed_by BIGINT UNSIGNED NULL,
+    status ENUM('open', 'claimed', 'closed', 'archived') NOT NULL DEFAULT 'open',
+    subject VARCHAR(256) NULL,
+    transcript_path VARCHAR(512) NULL,
+    opened_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    closed_at TIMESTAMP NULL,
+    FOREIGN KEY (guild_id) REFERENCES guilds (guild_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+SET time_zone = '+00:00';
+
+INSERT INTO guilds (guild_id, premium_tier, created_at, updated_at)
+VALUES (18446744073709551615, 2, '2025-01-01 10:11:12', '2025-01-02 12:34:56');
+INSERT INTO member_xp (guild_id, user_id, text_xp, voice_xp, level, message_count, voice_seconds, last_xp_at, updated_at)
+VALUES (18446744073709551615, 18446744073709551614, 17, 3, 2, 9, 60, '2025-01-02 12:34:56', '2025-01-03 12:34:56');
 
 INSERT INTO member_xp_snapshots
-SELECT 18446744073709551615, 18446744073709551614,
-       DATE_ADD('2022-01-01', INTERVAL seq DAY), seq, 2, 1, 3, 40
+    (guild_id, snapshot_date, user_id, text_xp, voice_xp, message_count, voice_seconds)
+SELECT 18446744073709551615, DATE_ADD('2022-01-01', INTERVAL seq DAY),
+       18446744073709551614, seq, 2, 3, 40
 FROM seq_0_to_1000;
 
-INSERT INTO scheduled_tasks VALUES
-    (1, 18446744073709551615, 18446744073709551614, 'reminder',
-       '2025-01-02 12:34:56.123456', NULL, NULL, '{"message":"Synthetic reminder"}', 0),
-    (2, 18446744073709551615, 18446744073709551614, 'other',
-       '2025-01-02 12:34:56', '2025-01-02 13:00:00', NULL, 'ignored content', 1),
-    (3, 18446744073709551615, 18446744073709551614, 'other',
-       '2025-01-02 12:34:56', NULL, '2025-01-02 13:00:00', 'ignored content', 3);
+INSERT INTO scheduled_tasks (id, task_type, payload, run_at, completed_at, failed_at, attempt_count) VALUES
+    (1, 'send_message', '{"channel_id":"18446744073709551612","content":"fixture-notification"}',
+       '2025-01-02 12:34:56', NULL, NULL, 0),
+    (2, 'audit_cleanup', 'ignored content',
+       '2025-01-02 12:34:56', '2025-01-02 13:00:00', NULL, 1),
+    (3, 'tempvoice_cleanup', 'ignored content',
+       '2025-01-02 12:34:56', NULL, '2025-01-02 13:00:00', 3);
 
-INSERT INTO discord_gateway_events VALUES (1, '2000-01-01 10:00:00');
-INSERT INTO webhook_registry VALUES
-    (18446744073709551615, 18446744073709551613, 18446744073709551612, 'fixture-webhook');
-INSERT INTO pob_poe_oauth_tokens VALUES
-    (18446744073709551615, 18446744073709551614, 'fixture-access', 'fixture-refresh',
-       '2025-01-02 12:34:56.654321');
+INSERT INTO discord_gateway_events (event_name, created_at)
+VALUES ('SYNTHETIC_EVENT', '2000-01-01 10:00:00');
+INSERT INTO webhook_registry (webhook_id, guild_id, channel_id, name, token, created_by)
+VALUES (18446744073709551613, 18446744073709551615, 18446744073709551612,
+        'Fixture webhook name', 'fixture-webhook', 18446744073709551614);
+INSERT INTO pob_poe_oauth_tokens (user_id, access_token_enc, refresh_token_enc, expires_at)
+VALUES (18446744073709551614, REPEAT('A', 32), REPEAT('B', 32), '2025-01-02 12:34:56');
+INSERT INTO tickets (guild_id, channel_id, opener_id, status, transcript_path)
+VALUES (18446744073709551615, 18446744073709551612, 18446744073709551614, 'closed', 'fixture-reference');

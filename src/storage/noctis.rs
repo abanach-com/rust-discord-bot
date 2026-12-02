@@ -15,7 +15,7 @@ pub struct MemberXpSnapshot {
     pub snapshot_date: Date,
     pub text_xp: i64,
     pub voice_xp: i64,
-    pub level: i32,
+    pub level: Option<i32>,
     pub message_count: i64,
     pub voice_seconds: i64,
 }
@@ -34,7 +34,7 @@ impl Storage {
         anyhow::ensure!(
             snapshot.text_xp >= 0
                 && snapshot.voice_xp >= 0
-                && snapshot.level >= 0
+                && snapshot.level.is_none_or(|level| level >= 0)
                 && snapshot.message_count >= 0
                 && snapshot.voice_seconds >= 0,
             "XP snapshot counters must be nonnegative"
@@ -207,7 +207,7 @@ mod tests {
             snapshot_date: "2025-01-02".parse().unwrap(),
             text_xp: 7,
             voice_xp: 2,
-            level: 1,
+            level: None,
             message_count: 3,
             voice_seconds: 45,
         };

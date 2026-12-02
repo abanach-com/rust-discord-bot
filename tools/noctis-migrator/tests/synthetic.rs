@@ -7,7 +7,6 @@ use rusty_discord_bot::{
     integrations::credentials::CredentialCrypto,
     storage::{PostgresStore, Storage, run_safe_migrations},
 };
-use serde_json::Value;
 use sqlx::{
     AssertSqlSafe, Connection, MySqlConnection, PgPool, mysql::MySqlConnectOptions,
     postgres::PgConnectOptions,
@@ -81,23 +80,68 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     let dry_run = success(run("--dry-run"));
     assert!(dry_run.contains("member_xp_snapshots: 1001 rows validated"));
+    for table in ["scheduled_tasks", "pob_poe_oauth_tokens", "tickets"] {
+        assert!(dry_run.contains(&format!("{table}: 1 rows deferred")));
+    }
+    assert_log_excludes_values(&dry_run, &key);
+
+    for mode in ["--apply", "--verify"] {
+        let blocked = run(mode);
+        assert!(!blocked.status.success());
+        let error = String::from_utf8_lossy(&blocked.stderr);
+        assert!(error.contains("source contains deferred rows"));
+        assert_log_excludes_values(&error, &key);
+        assert_log_excludes_values(&String::from_utf8_lossy(&blocked.stdout), &key);
+    }
     assert_eq!(count(&target, "guilds").await, 0);
     assert_eq!(count(&target, "noctis_etl_runs").await, 0);
-    assert_log_excludes_values(&dry_run, &key);
-    assert!(!run("--verify").status.success());
+    assert_eq!(count(&target, "scheduled_jobs").await, 0);
+    assert_eq!(count(&target, "ticket_transcripts").await, 0);
+    assert_eq!(count(&target, "pob_poe_oauth_tokens").await, 0);
 
+    // Resolve only the synthetic pending rows before testing a complete supported import.
+    for statement in [
+        "UPDATE scheduled_tasks SET completed_at = '2025-01-02 13:00:00' WHERE id = 1",
+        "DELETE FROM pob_poe_oauth_tokens",
+        "UPDATE tickets SET transcript_path = NULL",
+    ] {
+        sqlx::query(statement).execute(&mut source).await.unwrap();
+    }
+
+    assert!(!run("--verify").status.success());
     let apply = success(run("--apply"));
     assert!(apply.contains("member_xp_snapshots: 1001 rows imported and verified"));
     assert_log_excludes_values(&apply, &key);
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     assert_eq!(count(&target, "member_xp_details").await, 1);
-    let progress: (i64, i32, i64) =
-        sqlx::query_as("SELECT xp, level, messages FROM member_progress")
+
+    let guild_id = u64::MAX.to_string();
+    let user_id = (u64::MAX - 1).to_string();
+    let hook_id = (u64::MAX - 2).to_string();
+    let guild: (Option<String>, Option<String>, String, Option<i16>, bool) = sqlx::query_as(
+        "SELECT name, command_prefix, locale, premium_tier,
+                created_at = '2025-01-01T10:11:12Z'::timestamptz FROM guilds WHERE guild_id = $1",
+    )
+    .bind(&guild_id)
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(guild, (None, None, "en-US".to_owned(), Some(2), true));
+
+    let progress: (i64, i32, i64, bool) = sqlx::query_as(
+        "SELECT xp, level, messages, last_xp_at = '2025-01-02T12:34:56Z'::timestamptz FROM member_progress",
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(progress, (20, 2, 9, true));
+    let snapshots_without_level: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM member_xp_snapshots WHERE level IS NULL")
             .fetch_one(&target)
             .await
             .unwrap();
-    assert_eq!(progress, (20, 2, 9));
-    assert_eq!(count(&target, "noctis_pending_jobs").await, 1);
+    assert_eq!(snapshots_without_level, 1001);
+    assert_eq!(count(&target, "noctis_pending_jobs").await, 0);
     assert_eq!(count(&target, "scheduled_jobs").await, 0);
     let gateway_table: bool =
         sqlx::query_scalar("SELECT to_regclass('public.discord_gateway_events') IS NOT NULL")
@@ -106,13 +150,13 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
             .unwrap();
     assert!(!gateway_table);
 
-    let guild_id = u64::MAX.to_string();
-    let user_id = (u64::MAX - 1).to_string();
-    let hook_id = (u64::MAX - 2).to_string();
-    let encrypted: String = sqlx::query_scalar("SELECT token FROM webhook_registry")
-        .fetch_one(&target)
-        .await
-        .unwrap();
+    let (encrypted, creator, name): (String, String, String) =
+        sqlx::query_as("SELECT token, created_by_user_id, name FROM webhook_registry")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert_eq!(creator, user_id);
+    assert_eq!(name, "Fixture webhook name");
     assert!(CredentialCrypto::is_encrypted(&encrypted));
     let crypto = CredentialCrypto::from_hex_key("v1", &key).unwrap();
     assert_eq!(
@@ -120,25 +164,6 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
             .decrypt_field(&guild_id, "webhook_registry", &hook_id, "token", &encrypted)
             .unwrap(),
         "fixture-webhook"
-    );
-    let postgres_access: String =
-        sqlx::query_scalar("SELECT access_token FROM pob_poe_oauth_tokens")
-            .fetch_one(&target)
-            .await
-            .unwrap();
-    assert!(CredentialCrypto::is_encrypted(&postgres_access));
-    assert_ne!(postgres_access, "fixture-access");
-    assert_eq!(
-        crypto
-            .decrypt_field(
-                &guild_id,
-                "pob_poe_oauth_tokens",
-                &user_id,
-                "access_token",
-                &postgres_access
-            )
-            .unwrap(),
-        "fixture-access"
     );
 
     success(run("--apply"));
@@ -163,20 +188,20 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         .execute(&mut source)
         .await
         .unwrap();
-    sqlx::query("UPDATE pob_poe_oauth_tokens SET access_token = ''")
+    sqlx::query("UPDATE webhook_registry SET token = ''")
         .execute(&mut source)
         .await
         .unwrap();
     let rejected = run("--apply");
     assert!(!rejected.status.success());
     let error = String::from_utf8_lossy(&rejected.stderr);
-    assert!(error.contains("invalid field access_token"));
+    assert!(error.contains("invalid field token"));
     assert_log_excludes_values(&error, &key);
-    let found: String = sqlx::query_scalar("SELECT name FROM guilds")
+    let found: Option<String> = sqlx::query_scalar("SELECT name FROM guilds")
         .fetch_one(&target)
         .await
         .unwrap();
-    assert_eq!(found, "Synthetic guild");
+    assert_eq!(found, None);
 
     let store = Storage::Postgres(PostgresStore::new(target.clone()));
     let export = store
@@ -188,11 +213,9 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         export["member_xp_snapshots"][0]["snapshot_date"],
         "2022-01-01"
     );
-    assert_eq!(export["pob_poe_oauth_tokens"].len(), 1);
-    assert_eq!(
-        export["pob_poe_oauth_tokens"][0].get("access_token"),
-        None::<&Value>
-    );
+    assert!(export["member_xp_snapshots"][0]["level"].is_null());
+    assert_eq!(export["webhook_registry"].len(), 1);
+    assert!(export["webhook_registry"][0].get("token").is_none());
     assert!(
         store
             .export_noctis_user_data("999999999999999999", &user_id)
@@ -200,16 +223,21 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
             .unwrap()["member_xp_snapshots"]
             .is_empty()
     );
+
     let erased = store
         .erase_guild_user_data(&guild_id, &user_id)
         .await
         .unwrap();
     assert!(erased.progression_erased);
-    assert_eq!(erased.related_records_erased, 1004);
+    assert_eq!(erased.related_records_erased, 1003);
     assert_eq!(count(&target, "member_xp_snapshots").await, 0);
-    assert_eq!(count(&target, "noctis_pending_jobs").await, 0);
-    assert_eq!(count(&target, "pob_poe_oauth_tokens").await, 0);
-    assert_eq!(count(&target, "webhook_registry").await, 1);
+    let (remaining_token, creator): (String, Option<String>) =
+        sqlx::query_as("SELECT token, created_by_user_id FROM webhook_registry")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert_eq!(remaining_token, encrypted);
+    assert_eq!(creator, None);
 }
 
 fn local_fixture_url(variable: &str, scheme: &str) -> String {
@@ -244,9 +272,9 @@ fn assert_log_excludes_values(log: &str, key: &str) {
     for value in [
         key,
         "fixture-webhook",
-        "fixture-access",
-        "fixture-refresh",
-        "Synthetic guild",
+        "fixture-reference",
+        "fixture-notification",
+        "Synthetic changed",
     ] {
         assert!(!log.contains(value), "log contains private fixture values");
     }
