@@ -2066,6 +2066,13 @@ pub async fn export_user_privacy_data(
         None
     };
 
+    let noctis = state
+        .app
+        .storage
+        .export_noctis_user_data(&guild_id, user_id)
+        .await
+        .map_err(|e| ApiError::internal(format!("Noctis privacy export failed: {e}")))?;
+
     Ok(Json(json!({
         "user_id": user_id,
         "guild_id": guild_id,
@@ -2076,6 +2083,7 @@ pub async fn export_user_privacy_data(
         "birthday": birthday,
         "reaction_roles": reaction_roles,
         "afk": afk,
+        "noctis": noctis,
     })))
 }
 
