@@ -213,6 +213,14 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         ["webhook_id", "channel_id", "created_at", "updated_at"]
     ),
     noctis_dataset!(
+        "welcome_recruitment_messages",
+        "Welcome recruitment prompts",
+        "onboarding",
+        ["user_id"],
+        [],
+        ["channel_id", "message_id", "created_at", "updated_at"]
+    ),
+    noctis_dataset!(
         "logging_member_state",
         "Member logging snapshots",
         "logging",

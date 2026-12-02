@@ -8,6 +8,7 @@ use rusty_discord_bot::{
     integrations::credentials::CredentialCrypto,
     storage::{PostgresStore, Storage, run_safe_migrations},
 };
+use serde_json::Value;
 use sqlx::{
     AssertSqlSafe, Connection, MySqlConnection, PgPool, mysql::MySqlConnectOptions,
     postgres::PgConnectOptions,
@@ -66,6 +67,18 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
             .await
             .unwrap();
     }
+    // Unmapped tables must still be visible to the reader. Only the test cases
+    // exercise their data, so empty stand-ins suffice for the coverage guard.
+    for line in include_str!("../source-coverage.csv").lines().skip(1) {
+        let (table, _) = line.split_once(',').unwrap();
+        let statement = format!(
+            "CREATE TABLE IF NOT EXISTS `{table}` ( fixture_id INT PRIMARY KEY ) ENGINE=InnoDB"
+        );
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut source)
+            .await
+            .unwrap();
+    }
 
     let key = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
     let run_with_urls = |arg: &str, source: &str, target: &str| {
@@ -107,7 +120,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     for statement in [
         "UPDATE scheduled_tasks SET completed_at = '2025-01-02 13:00:00' WHERE id = 1",
         "DELETE FROM pob_poe_oauth_tokens",
-        "UPDATE tickets SET transcript_path = NULL",
+        "DELETE FROM tickets",
     ] {
         sqlx::query(statement).execute(&mut source).await.unwrap();
     }
@@ -115,6 +128,35 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     let empty = success(run("--dry-run"));
     assert!(empty.contains("member_xp_snapshots: 1001 rows validated"));
     assert!(!empty.contains("rows deferred"));
+
+    sqlx::query("INSERT INTO autoroles (fixture_id) VALUES (1)")
+        .execute(&mut source)
+        .await
+        .unwrap();
+    for arg in ["--apply", "--verify"] {
+        let blocked = run(arg);
+        assert!(!blocked.status.success());
+        assert!(
+            String::from_utf8_lossy(&blocked.stdout)
+                .contains("autoroles: deferred table contains rows")
+        );
+    }
+    assert_eq!(count(&target, "guilds").await, 0);
+    sqlx::query("DELETE FROM autoroles")
+        .execute(&mut source)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE new_source_table (id INT) ENGINE=InnoDB")
+        .execute(&mut source)
+        .await
+        .unwrap();
+    let blocked = run("--apply");
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stdout).contains("1 unreviewed source tables"));
+    sqlx::query("DROP TABLE new_source_table")
+        .execute(&mut source)
+        .await
+        .unwrap();
 
     // The server can see a bridge address instead of the loopback in the URL.
     let reader_host: String = sqlx::query_scalar("SELECT SUBSTRING_INDEX(USER(), '@', -1)")
@@ -173,6 +215,8 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert!(!run("--verify").status.success());
     let apply = success(run("--apply"));
     assert!(apply.contains("member_xp_snapshots: 1001 rows imported and verified"));
+    assert!(apply.contains("1013 destination rows written"));
+    assert_eq!(count(&target, "noctis_etl_runs").await, 13);
     assert_log_excludes_values(&apply, &key);
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     assert_eq!(count(&target, "member_xp_details").await, 1);
@@ -212,6 +256,47 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
             .unwrap();
     assert!(!gateway_table);
 
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT remove_previous FROM level_rewards WHERE level = 7",)
+            .fetch_one(&target)
+            .await
+            .unwrap()
+    );
+    let affinity: (String, i64, bool) = sqlx::query_as(
+        "SELECT first_user_id, shared_seconds, updated_at IS NULL FROM voice_affinity",
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(affinity, (user_id.clone(), 321, true));
+    let last_posted: (bool, String, String) = sqlx::query_as(
+        "SELECT local_time = '21:37:00'::time, timezone, settings->>'last_post_on'
+         FROM daily_blessing_config",
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(
+        last_posted,
+        (true, "Europe/Warsaw".into(), "2025-01-02".into())
+    );
+    let game: (i64, Value, bool) = sqlx::query_as(
+        "SELECT legacy_id, settings->'tags', created_at = '2025-01-02 12:34:56.123456+00'
+         FROM arpg_games WHERE game_key = 'fixture-game'",
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(game, (41, serde_json::json!(["test"]), true));
+    let season_and_sample: (bool, i64) = sqlx::query_as(
+        "SELECT s.starts_at = '2025-01-02 12:34:56.000002+00', p.player_count
+         FROM arpg_seasons s JOIN arpg_steam_player_samples p USING (game_key)",
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(season_and_sample, (true, 738));
+
     let (encrypted, creator, name): (String, String, String) =
         sqlx::query_as("SELECT token, created_by_user_id, name FROM webhook_registry")
             .fetch_one(&target)
@@ -228,7 +313,9 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         "fixture-webhook"
     );
 
-    success(run("--apply"));
+    let repeat = success(run("--apply"));
+    assert!(repeat.contains("0 destination rows written"));
+    assert_eq!(count(&target, "noctis_etl_runs").await, 26);
     success(run("--verify"));
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     let again: String = sqlx::query_scalar("SELECT token FROM webhook_registry")
@@ -278,6 +365,9 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert!(export["member_xp_snapshots"][0]["level"].is_null());
     assert_eq!(export["webhook_registry"].len(), 1);
     assert!(export["webhook_registry"][0].get("token").is_none());
+    assert_eq!(export["voice_affinity"].len(), 1);
+    assert!(export["voice_affinity"][0].get("second_user_id").is_none());
+    assert_eq!(export["welcome_recruitment_messages"].len(), 1);
     assert!(
         store
             .export_noctis_user_data("999999999999999999", &user_id)
@@ -285,14 +375,40 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
             .unwrap()["member_xp_snapshots"]
             .is_empty()
     );
+    let other_guild = "999999999999999999";
+    sqlx::query(
+        "INSERT INTO welcome_recruitment_messages (guild_id, user_id, message_id, channel_id)
+         VALUES ($1, $2, '999999999999999997', '999999999999999998')",
+    )
+    .bind(other_guild)
+    .bind(&user_id)
+    .execute(&target)
+    .await
+    .unwrap();
 
     let erased = store
         .erase_guild_user_data(&guild_id, &user_id)
         .await
         .unwrap();
     assert!(erased.progression_erased);
-    assert_eq!(erased.related_records_erased, 1003);
+    assert_eq!(erased.related_records_erased, 1005);
     assert_eq!(count(&target, "member_xp_snapshots").await, 0);
+    assert_eq!(count(&target, "voice_affinity").await, 0);
+    assert!(
+        store
+            .export_noctis_user_data(&guild_id, &user_id)
+            .await
+            .unwrap()["welcome_recruitment_messages"]
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .export_noctis_user_data(other_guild, &user_id)
+            .await
+            .unwrap()["welcome_recruitment_messages"]
+            .len(),
+        1
+    );
     let (remaining_token, creator): (String, Option<String>) =
         sqlx::query_as("SELECT token, created_by_user_id FROM webhook_registry")
             .fetch_one(&target)

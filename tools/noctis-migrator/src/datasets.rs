@@ -11,13 +11,17 @@ enum Kind {
     OptionalSnowflake,
     Text,
     OptionalText,
+    Boolean,
     Bigint,
+    OptionalBigint,
     Integer,
     OptionalInteger,
     TinyUnsigned,
     Date,
+    Time,
     Timestamp,
     OptionalTimestamp,
+    JsonObject,
     Credential,
 }
 use Kind::*;
@@ -133,6 +137,168 @@ pub(crate) const DATASETS: &[Dataset] = &[
             ("updated_at", Timestamp),
         ],
     },
+    Dataset {
+        source: "audit_log_cursor",
+        target: "audit_log_cursor",
+        query: "SELECT CAST(guild_id AS CHAR) AS guild_id,
+                       CAST(last_entry_id AS CHAR) AS entry_id, CAST(updated_at AS CHAR) AS updated_at
+                FROM audit_log_cursor ORDER BY guild_id LIMIT ? OFFSET ?",
+        keys: &["guild_id"],
+        fields: &[("guild_id", Snowflake), ("entry_id", Snowflake), ("updated_at", Timestamp)],
+    },
+    Dataset {
+        source: "level_rewards",
+        target: "level_rewards",
+        query: "SELECT CAST(guild_id AS CHAR) AS guild_id, CAST(level AS CHAR) AS level,
+                       CAST(role_id AS CHAR) AS role_id, CAST(remove_previous AS CHAR) AS remove_previous
+                FROM level_rewards ORDER BY guild_id, level, role_id LIMIT ? OFFSET ?",
+        keys: &["guild_id", "level", "role_id"],
+        fields: &[
+            ("guild_id", Snowflake),
+            ("level", Integer),
+            ("role_id", Snowflake),
+            ("remove_previous", Boolean),
+        ],
+    },
+    Dataset {
+        source: "voice_affinity",
+        target: "voice_affinity",
+        query: "SELECT CAST(guild_id AS CHAR) AS guild_id,
+                       LEAST(CAST(user_a AS CHAR CHARACTER SET ascii) COLLATE ascii_bin,
+                             CAST(user_b AS CHAR CHARACTER SET ascii) COLLATE ascii_bin) AS first_user_id,
+                       GREATEST(CAST(user_a AS CHAR CHARACTER SET ascii) COLLATE ascii_bin,
+                                CAST(user_b AS CHAR CHARACTER SET ascii) COLLATE ascii_bin) AS second_user_id,
+                       CAST(seconds AS CHAR) AS shared_seconds,
+                       CAST(last_together_at AS CHAR) AS updated_at
+                FROM voice_affinity ORDER BY guild_id, first_user_id, second_user_id, user_a
+                LIMIT ? OFFSET ?",
+        keys: &["guild_id", "first_user_id", "second_user_id"],
+        fields: &[
+            ("guild_id", Snowflake),
+            ("first_user_id", Snowflake),
+            ("second_user_id", Snowflake),
+            ("shared_seconds", Bigint),
+            ("updated_at", OptionalTimestamp),
+        ],
+    },
+    Dataset {
+        source: "welcome_recruitment_messages",
+        target: "welcome_recruitment_messages",
+        query: "SELECT CAST(guild_id AS CHAR) AS guild_id, CAST(channel_id AS CHAR) AS channel_id,
+                       CAST(message_id AS CHAR) AS message_id, CAST(user_id AS CHAR) AS user_id,
+                       CAST(created_at AS CHAR) AS created_at, CAST(created_at AS CHAR) AS updated_at
+                FROM welcome_recruitment_messages ORDER BY guild_id, message_id, channel_id, user_id
+                LIMIT ? OFFSET ?",
+        keys: &["guild_id", "message_id"],
+        fields: &[
+            ("guild_id", Snowflake),
+            ("channel_id", Snowflake),
+            ("message_id", Snowflake),
+            ("user_id", Snowflake),
+            ("created_at", Timestamp),
+            ("updated_at", Timestamp),
+        ],
+    },
+    Dataset {
+        source: "daily_blessing_config",
+        target: "daily_blessing_config",
+        query: "SELECT CAST(guild_id AS CHAR) AS guild_id,
+                       CAST(NULLIF(channel_id, 0) AS CHAR) AS channel_id,
+                       CASE WHEN post_hour < 24 AND post_minute < 60
+                            THEN CONCAT(LPAD(post_hour, 2, '0'), ':', LPAD(post_minute, 2, '0'), ':00')
+                       END AS local_time,
+                       'Europe/Warsaw' AS timezone, CAST(enabled AS CHAR) AS enabled,
+                       CASE WHEN last_post_on IS NULL THEN JSON_OBJECT()
+                            ELSE JSON_OBJECT('last_post_on', CAST(last_post_on AS CHAR))
+                       END AS settings,
+                       CAST(updated_at AS CHAR) AS updated_at
+                FROM daily_blessing_config ORDER BY guild_id LIMIT ? OFFSET ?",
+        keys: &["guild_id"],
+        fields: &[
+            ("guild_id", Snowflake),
+            ("channel_id", OptionalSnowflake),
+            ("local_time", Time),
+            ("timezone", Text),
+            ("enabled", Boolean),
+            ("settings", JsonObject),
+            ("updated_at", Timestamp),
+        ],
+    },
+    Dataset {
+        source: "arpg_games",
+        target: "arpg_games",
+        query: "SELECT slug AS game_key, name, CAST(id AS CHAR) AS legacy_id,
+                       CAST(steam_app_id AS CHAR) AS steam_app_id,
+                       CASE WHEN JSON_VALID(categories_json) AND JSON_VALID(tags_json) THEN
+                           JSON_OBJECT('short_name', short_name, 'season_keyword', season_keyword,
+                                       'description', description,
+                                       'categories', JSON_EXTRACT(categories_json, '$'),
+                                       'tags', JSON_EXTRACT(tags_json, '$'),
+                                       'official_url', official_url, 'logo_url', logo_url,
+                                       'banner_url', banner_url, 'accent_color', accent_color,
+                                       'steam_player_count', steam_player_count,
+                                       'steam_players_updated_at', steam_players_updated_at,
+                                       'is_official', is_official, 'is_dormant', is_dormant,
+                                       'is_coming_soon', is_coming_soon, 'featured', featured,
+                                       'sort_order', sort_order)
+                       END AS settings,
+                       CAST(created_at AS CHAR) AS created_at, CAST(updated_at AS CHAR) AS updated_at
+                FROM arpg_games ORDER BY slug LIMIT ? OFFSET ?",
+        keys: &["game_key"],
+        fields: &[
+            ("game_key", Text),
+            ("name", Text),
+            ("legacy_id", Bigint),
+            ("steam_app_id", OptionalBigint),
+            ("settings", JsonObject),
+            ("created_at", Timestamp),
+            ("updated_at", Timestamp),
+        ],
+    },
+    Dataset {
+        source: "arpg_seasons",
+        target: "arpg_seasons",
+        query: "SELECT CAST(s.id AS CHAR) AS legacy_id, g.slug AS game_key, s.name,
+                       CAST(s.starts_at AS CHAR) AS starts_at, CAST(s.ends_at AS CHAR) AS ends_at,
+                       JSON_OBJECT('description', s.description, 'start_confirmed', s.start_confirmed,
+                                   'end_confirmed', s.end_confirmed, 'time_unknown', s.time_unknown,
+                                   'start_override_text', s.start_override_text,
+                                   'end_override_text', s.end_override_text,
+                                   'additional_text', s.additional_text, 'source_url', s.source_url,
+                                   'source_kind', s.source_kind, 'source_name', s.source_name,
+                                   'source_checked_at', s.source_checked_at,
+                                   'patch_notes_url', s.patch_notes_url, 'is_side_event', s.is_side_event
+                       ) AS details, CAST(s.created_at AS CHAR) AS created_at,
+                       CAST(s.updated_at AS CHAR) AS updated_at
+                FROM arpg_seasons s LEFT JOIN arpg_games g ON g.id = s.game_id
+                ORDER BY s.id LIMIT ? OFFSET ?",
+        keys: &["legacy_id"],
+        fields: &[
+            ("legacy_id", Bigint),
+            ("game_key", Text),
+            ("name", Text),
+            ("starts_at", OptionalTimestamp),
+            ("ends_at", OptionalTimestamp),
+            ("details", JsonObject),
+            ("created_at", Timestamp),
+            ("updated_at", Timestamp),
+        ],
+    },
+    Dataset {
+        source: "arpg_steam_player_samples",
+        target: "arpg_steam_player_samples",
+        query: "SELECT g.slug AS game_key, CAST(s.sampled_at AS CHAR) AS sampled_at,
+                       CAST(s.player_count AS CHAR) AS player_count, CAST(s.created_at AS CHAR) AS created_at
+                FROM arpg_steam_player_samples s LEFT JOIN arpg_games g ON g.id = s.game_id
+                ORDER BY s.game_id, s.sampled_at LIMIT ? OFFSET ?",
+        keys: &["game_key", "sampled_at"],
+        fields: &[
+            ("game_key", Text),
+            ("sampled_at", Timestamp),
+            ("player_count", Bigint),
+            ("created_at", Timestamp),
+        ],
+    },
 ];
 
 pub(crate) struct DeferredSource {
@@ -176,6 +342,12 @@ impl Dataset {
             };
             let value = normalize_source(value, kind).map_err(|_| bad_field(name))?;
             record.insert(name.to_owned(), value);
+        }
+        if self.target == "voice_affinity" {
+            ensure!(
+                record["first_user_id"] != record["second_user_id"],
+                "self-affinity pair"
+            );
         }
         Ok(record)
     }
@@ -299,7 +471,7 @@ fn bad_field(field: &str) -> anyhow::Error {
 fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
     let optional = matches!(
         kind,
-        OptionalText | OptionalSnowflake | OptionalInteger | OptionalTimestamp
+        OptionalText | OptionalSnowflake | OptionalInteger | OptionalBigint | OptionalTimestamp
     );
     let Some(value) = value else {
         ensure!(optional, "required field is missing");
@@ -316,7 +488,8 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             );
             Ok(Value::String(value))
         }
-        Bigint => {
+        Boolean => Ok(Value::Bool(value.parse::<i8>()? != 0)),
+        Bigint | OptionalBigint => {
             let number: i64 = value.parse()?;
             ensure!(number >= 0, "negative counter");
             Ok(Value::from(number))
@@ -329,6 +502,9 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
         TinyUnsigned => Ok(Value::from(value.parse::<u8>()?)),
         Date => Ok(Value::String(
             value.parse::<jiff::civil::Date>()?.to_string(),
+        )),
+        Time => Ok(Value::String(
+            value.parse::<jiff::civil::Time>()?.to_string(),
         )),
         Timestamp | OptionalTimestamp => {
             if optional && value.starts_with("0000-00-00") {
@@ -343,6 +519,11 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
                 "unsupported source credential"
             );
             Ok(Value::String(value))
+        }
+        JsonObject => {
+            let json: Value = serde_json::from_str(&value)?;
+            ensure!(json.is_object(), "invalid JSON object");
+            Ok(json)
         }
         Text | OptionalText => Ok(Value::String(value)),
     }

@@ -1,6 +1,6 @@
 mod datasets;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::process::ExitCode;
 
@@ -17,6 +17,7 @@ use uuid::Uuid;
 use datasets::{DATASETS, DEFERRED_SOURCES, Dataset, Record};
 
 const BATCH_SIZE: i64 = 1_000;
+const SOURCE_COVERAGE: &str = include_str!("../source-coverage.csv");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -89,9 +90,10 @@ async fn run(mode: Mode) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("MariaDB connection failed"))?;
     setup_source(&mut source).await?;
     let has_deferred = inspect_deferred_sources(&mut source).await?;
+    let incomplete_catalog = inspect_source_coverage(&mut source).await?;
     ensure!(
-        mode == Mode::DryRun || !has_deferred,
-        "source contains deferred rows; run --dry-run to review the import limits"
+        mode == Mode::DryRun || !(has_deferred || incomplete_catalog),
+        "source contains deferred rows or an unverified catalog; run --dry-run to review the import limits"
     );
 
     let mut target = target_options
@@ -105,11 +107,13 @@ async fn run(mode: Mode) -> Result<()> {
     setup_target(&mut tx, mode).await?;
 
     let mut results = Vec::new();
+    let mut written = 0;
     for &dataset in DATASETS {
-        let rows = process_dataset(&mut source, &mut tx, dataset, mode, &crypto)
+        let (rows, changed) = process_dataset(&mut source, &mut tx, dataset, mode, &crypto)
             .await
             .with_context(|| format!("{} -> {}", dataset.source, dataset.target))?;
         results.push((dataset.target, rows));
+        written += changed;
     }
 
     if mode == Mode::Apply {
@@ -137,6 +141,9 @@ async fn run(mode: Mode) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("PostgreSQL commit failed"))?;
     for (name, count) in results {
         println!("{name}: {count} rows {}", mode.result_label());
+    }
+    if mode == Mode::Apply {
+        println!("{written} destination rows written (excluding the run audit)");
     }
     Ok(())
 }
@@ -188,6 +195,69 @@ async fn inspect_deferred_sources(source: &mut MySqlConnection) -> Result<bool> 
     Ok(has_deferred)
 }
 
+async fn inspect_source_coverage(source: &mut MySqlConnection) -> Result<bool> {
+    let mut actual: BTreeMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT TABLE_NAME, COALESCE(ENGINE, '') FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'",
+    )
+    .fetch_all(&mut *source)
+    .await
+    .map_err(|_| anyhow::anyhow!("source catalog is unverifiable"))?
+    .into_iter()
+    .collect();
+    let mapped: BTreeSet<_> = DATASETS.iter().map(|dataset| dataset.source).collect();
+    let mut gap = false;
+    for line in SOURCE_COVERAGE.lines().skip(1) {
+        let mut fields = line.splitn(3, ',');
+        let table = fields
+            .next()
+            .context("missing table in coverage inventory")?;
+        let status = fields
+            .next()
+            .context("missing status in coverage inventory")?;
+        ensure!(
+            !table.is_empty()
+                && table
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "invalid table in coverage inventory"
+        );
+        ensure!(
+            mapped.contains(table) == (status == "import"),
+            "{table}: source coverage does not match the import mapping"
+        );
+        let Some(engine) = actual.remove(table) else {
+            println!("{table}: expected source table is missing or not visible");
+            gap = true;
+            continue;
+        };
+        match status {
+            // These have their own mapping, are explicitly excluded, or are counted
+            // with a filter that removes terminal history.
+            "import" | "excluded" | "filtered" => {}
+            "deferred" if table == "pob_poe_oauth_tokens" => {}
+            "deferred" => {
+                ensure!(engine == "InnoDB", "{table}: source table must use InnoDB");
+                let query = format!("SELECT EXISTS (SELECT 1 FROM `{table}`)");
+                let occupied: bool = sqlx::query_scalar(AssertSqlSafe(query))
+                    .fetch_one(&mut *source)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("{table}: source rows are unverifiable"))?;
+                if occupied {
+                    println!("{table}: deferred table contains rows");
+                    gap = true;
+                }
+            }
+            _ => bail!("{table}: invalid status in coverage inventory"),
+        }
+    }
+    if !actual.is_empty() {
+        println!("{} unreviewed source tables", actual.len());
+        gap = true;
+    }
+    Ok(gap)
+}
+
 async fn source_engine(source: &mut MySqlConnection, table: &str) -> Result<Option<String>> {
     sqlx::query_scalar(
         "SELECT COALESCE(ENGINE, '') FROM information_schema.TABLES
@@ -218,14 +288,14 @@ async fn setup_target(target: &mut PgConnection, mode: Mode) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("could not set PostgreSQL session timezone"))?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public._sqlx_migrations WHERE version BETWEEN 70 AND 78 AND success",
+        "SELECT count(*) FROM public._sqlx_migrations WHERE version BETWEEN 70 AND 79 AND success",
     )
     .fetch_one(&mut *target)
     .await
     .map_err(|_| anyhow::anyhow!("could not read PostgreSQL migration history"))?;
     ensure!(
-        count == 9,
-        "apply SQLx migrations 0070 through 0078 before running ETL"
+        count == 10,
+        "apply SQLx migrations 0070 through 0079 before running ETL"
     );
     Ok(())
 }
@@ -236,7 +306,7 @@ async fn process_dataset(
     dataset: Dataset,
     mode: Mode,
     crypto: &CredentialCrypto,
-) -> Result<i64> {
+) -> Result<(i64, u64)> {
     let select = dataset.select_sql();
     let upsert = dataset.upsert_sql();
     for statement in [&select, &upsert] {
@@ -254,6 +324,7 @@ async fn process_dataset(
     );
 
     let mut seen = 0;
+    let mut written = 0;
     let mut previous_key = None;
     let mut source_hash = Sha256::new();
     let mut target_hash = Sha256::new();
@@ -301,11 +372,12 @@ async fn process_dataset(
                 }
             }
             if !changed.is_empty() {
-                sqlx::query(AssertSqlSafe(upsert.as_str()))
+                let result = sqlx::query(AssertSqlSafe(upsert.as_str()))
                     .bind(Value::Array(changed))
                     .execute(&mut *target)
                     .await
                     .map_err(|_| anyhow::anyhow!("target batch upsert failed"))?;
+                written += result.rows_affected();
                 target_rows = load_target(target, dataset, &select, &keys, crypto).await?;
             }
         }
@@ -330,7 +402,7 @@ async fn process_dataset(
             "table checksum mismatch"
         );
     }
-    Ok(seen)
+    Ok((seen, written))
 }
 
 async fn load_target(

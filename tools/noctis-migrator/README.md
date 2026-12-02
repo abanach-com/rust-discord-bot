@@ -1,10 +1,19 @@
 # Noctis migrator
 
-This ETL slice imports guild metadata, current and historical XP, and
-webhook credentials into an isolated PostgreSQL target. The mappings
-use legacy repository schema definitions and the local snapshot's write
-paths. Compare the deployed schema and its active datasets against this
-contract before any cutover.
+This ETL slice imports 12 MariaDB tables into 13 PostgreSQL destinations.
+The [source coverage matrix](source-coverage.csv) lists every base table
+from the deployed MariaDB catalog observed on 2026-12-02 and identifies
+the destination or outstanding mapping. Read-only catalog and aggregate
+checks found 162 InnoDB tables, including 84 containing rows. Of those,
+11 have import mappings, 3 are explicitly excluded, 1 needs a pending-job
+mapping, and 69 have deferred data. Empty deferred tables are checked
+again at runtime. Apply remains blocked while any deferred data exists.
+
+The local source snapshot declares 84 table names across its schema and
+migrations. Of those, 83 exist on the deployed schema and
+`temp_voice_staff_roles_next` is a migration intermediate. Another 79
+tables appear only in the deployed catalog. Use the deployed catalog for
+the import gate.
 
 | MariaDB input | PostgreSQL destination | Verified source evidence |
 | --- | --- | --- |
@@ -12,8 +21,13 @@ contract before any cutover.
 | `member_xp` | `member_xp_details`, `member_progress` | Both legacy `schema.sql` files and the leveling writers. The composite guild/user key and nullable last XP timestamp are preserved. |
 | `member_xp_snapshots` | `member_xp_snapshots` | Legacy migration `050_member_xp_snapshots.sql` and the daily scheduler insert. Snapshots have a guild/date/user key and carry cumulative counters. Historical level is null. |
 | `webhook_registry` | `webhook_registry` | Both legacy `schema.sql` files, migration `006_collaboration_tools.sql` and the webhook module insert. The webhook ID is unique and creator attribution can be null. |
+| `audit_log_cursor`, `level_rewards` | Same names | The audit snowflake remains textual. All tier keys and the previous-role removal flag are preserved. |
+| `voice_affinity` | `voice_affinity` | The target key uses bytewise text sorting. Pair counters and nullable last-meeting times are preserved. |
+| `welcome_recruitment_messages` | `welcome_recruitment_messages` | The source user/channel identity is preserved and the subject is covered by guild-scoped export and erasure. |
+| `daily_blessing_config` | `daily_blessing_config` | The Warsaw schedule and last local posting date match the M-05 duplicate-post guard. |
+| `arpg_games`, `arpg_seasons`, `arpg_steam_player_samples` | Same names | Source game IDs resolve to stable slugs. Source metadata and microsecond timestamps are preserved. |
 
-PostgreSQL migration 0078 preserves the confirmed metadata and nullability
+PostgreSQL migrations 0078–0079 preserve source metadata and nullability
 while retaining the checksums of migrations 0070–0077. Imported guild
 prefix metadata does not enable command routing. Enabling M-02 routing
 requires a reviewed mapping of legacy enablement into the existing
@@ -29,20 +43,20 @@ requires a reviewed mapping of legacy enablement into the existing
 
 `--dry-run` reports counts when it finds pending tasks, PoB credential rows or
 nonempty ticket transcript references without reading their payloads,
-ciphertext or paths into the CLI. The source account must be able to
-see each deferred table and run its aggregate count query. The PoB check
-only executes COUNT(*).
-MariaDB can hide a table from the account's metadata. A missing metadata
-entry leaves the source unverifiable. All modes then fail before
-connecting to PostgreSQL, including `--dry-run` with an incomplete
-validation result. `--apply` and `--verify` also fail when the checks
-find deferred rows. The migration does not activate the job staging
-table. Dashboard sessions and raw gateway events are skipped.
+ciphertext or paths into the CLI. The source account must have database-wide
+SELECT on the reviewed schema. The coverage guard checks for missing or
+hidden expected tables, unreviewed additions, and data in deferred tables.
+Apply and verify refuse incomplete coverage. Dry-run reports known gaps
+and validates the mapped rows it can read. Unverifiable reads of pending
+jobs, PoB credential counts or ticket transcript counts stop all modes
+before opening the PostgreSQL connection. Gateway events, dashboard
+sessions, legacy schema history and command registrations are excluded.
 
-The legacy checkout and local snapshot cover part of the production
-schema history. Other domains covered by migrations 0070–0077 still
-need source mappings. The application storage API provides guild-scoped
-erasure and a privacy projection for the authenticated dashboard export.
+Other domains covered by migrations 0070–0079 still need source mappings,
+including global blessing content/counters, logging payloads, active
+TempVoice state, archive media, PoB builds and aRPG delivery deduplication
+state. The storage API provides guild-scoped erasure and a privacy
+projection for dashboard integration.
 It omits credential values, raw JSON payloads, free-form content and unrelated
 users' IDs. Webhook erasure removes the creator attribution while preserving
 the guild's webhook.
@@ -58,7 +72,7 @@ deleted records.
 
 ## Run locally
 
-Apply the application's SQLx migrations through 0078 to an isolated
+Apply the application's SQLx migrations through 0079 to an isolated
 PostgreSQL database first. Set these environment variables for the CLI
 process.
 
@@ -82,7 +96,8 @@ cargo run --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --verify
   transaction guarded by an advisory lock. Upserts preserve natural keys
   and skip unchanged rows, including existing credential ciphertext.
   Row counts and per-table SHA-256 sums of normalized data must match before
-  it commits. The successful run records dataset names and row counts.
+  it commits. A successful run records dataset names and row counts, and
+  reports the number of row writes to destination datasets.
 - `--verify` reads both databases and compares the same counts and checksums
   without writes. The target must contain exactly the expected rows in
   the mapped tables. The importer refuses extra rows and leaves them intact.
@@ -109,3 +124,11 @@ discards the fixture databases.
 ```sh
 cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --include-ignored
 ```
+
+In the MariaDB 11.8.10 and PostgreSQL 18.6 rehearsal, the first application
+wrote 1,013 rows across 13 destinations. The second application wrote zero
+destination rows and retained the encrypted webhook value. Verification
+matched the counts and checksums for all 13 destinations and rejected a
+deliberately modified target row. The test also checks that deferred and
+unreviewed data prevent writes, that errors omit private fixture values,
+and that guild-scoped export and erasure protect other guilds' records.
