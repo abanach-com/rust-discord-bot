@@ -8,17 +8,18 @@ pub(crate) type Record = Map<String, Value>;
 #[derive(Clone, Copy)]
 enum Kind {
     Snowflake,
+    OptionalSnowflake,
     Text,
+    OptionalText,
     Bigint,
     Integer,
+    OptionalInteger,
+    TinyUnsigned,
     Date,
     Timestamp,
     OptionalTimestamp,
-    Reminder,
     Credential,
-    OptionalCredential,
 }
-
 use Kind::*;
 
 #[derive(Clone, Copy)]
@@ -34,14 +35,19 @@ pub(crate) const DATASETS: &[Dataset] = &[
     Dataset {
         source: "guilds",
         target: "guilds",
-        query: "SELECT CAST(guild_id AS CHAR) AS guild_id, name, command_prefix, locale
+        query: "SELECT CAST(guild_id AS CHAR) AS guild_id, name, command_prefix, locale,
+                       CAST(premium_tier AS CHAR) AS premium_tier,
+                       CAST(created_at AS CHAR) AS created_at, CAST(updated_at AS CHAR) AS updated_at
                 FROM guilds ORDER BY guild_id LIMIT ? OFFSET ?",
         keys: &["guild_id"],
         fields: &[
             ("guild_id", Snowflake),
-            ("name", Text),
-            ("command_prefix", Text),
+            ("name", OptionalText),
+            ("command_prefix", OptionalText),
             ("locale", Text),
+            ("premium_tier", TinyUnsigned),
+            ("created_at", Timestamp),
+            ("updated_at", Timestamp),
         ],
     },
     Dataset {
@@ -50,7 +56,8 @@ pub(crate) const DATASETS: &[Dataset] = &[
         query: "SELECT CAST(guild_id AS CHAR) AS guild_id, CAST(user_id AS CHAR) AS user_id,
                        CAST(text_xp AS CHAR) AS text_xp, CAST(voice_xp AS CHAR) AS voice_xp,
                        CAST(level AS CHAR) AS level, CAST(message_count AS CHAR) AS message_count,
-                       CAST(voice_seconds AS CHAR) AS voice_seconds
+                       CAST(voice_seconds AS CHAR) AS voice_seconds,
+                       CAST(last_xp_at AS CHAR) AS last_xp_at, CAST(updated_at AS CHAR) AS updated_at
                 FROM member_xp ORDER BY guild_id, user_id LIMIT ? OFFSET ?",
         keys: &["guild_id", "user_id"],
         fields: &[
@@ -61,6 +68,8 @@ pub(crate) const DATASETS: &[Dataset] = &[
             ("level", Integer),
             ("message_count", Bigint),
             ("voice_seconds", Bigint),
+            ("last_xp_at", OptionalTimestamp),
+            ("updated_at", Timestamp),
         ],
     },
     Dataset {
@@ -68,7 +77,8 @@ pub(crate) const DATASETS: &[Dataset] = &[
         target: "member_progress",
         query: "SELECT CAST(guild_id AS CHAR) AS guild_id, CAST(user_id AS CHAR) AS user_id,
                        CAST(CAST(text_xp AS DECIMAL(20,0)) + voice_xp AS CHAR) AS xp,
-                       CAST(level AS CHAR) AS level, CAST(message_count AS CHAR) AS messages
+                       CAST(level AS CHAR) AS level, CAST(message_count AS CHAR) AS messages,
+                       CAST(last_xp_at AS CHAR) AS last_xp_at, CAST(updated_at AS CHAR) AS updated_at
                 FROM member_xp ORDER BY guild_id, user_id LIMIT ? OFFSET ?",
         keys: &["guild_id", "user_id"],
         fields: &[
@@ -77,6 +87,8 @@ pub(crate) const DATASETS: &[Dataset] = &[
             ("xp", Bigint),
             ("level", Integer),
             ("messages", Bigint),
+            ("last_xp_at", OptionalTimestamp),
+            ("updated_at", Timestamp),
         ],
     },
     Dataset {
@@ -86,7 +98,7 @@ pub(crate) const DATASETS: &[Dataset] = &[
             "SELECT CAST(guild_id AS CHAR) AS guild_id, CAST(user_id AS CHAR) AS user_id,
                        CAST(snapshot_date AS CHAR) AS snapshot_date,
                        CAST(text_xp AS CHAR) AS text_xp, CAST(voice_xp AS CHAR) AS voice_xp,
-                       CAST(level AS CHAR) AS level, CAST(message_count AS CHAR) AS message_count,
+                       CAST(NULL AS CHAR) AS level, CAST(message_count AS CHAR) AS message_count,
                        CAST(voice_seconds AS CHAR) AS voice_seconds
                 FROM member_xp_snapshots ORDER BY guild_id, snapshot_date, user_id LIMIT ? OFFSET ?",
         keys: &["guild_id", "snapshot_date", "user_id"],
@@ -96,60 +108,58 @@ pub(crate) const DATASETS: &[Dataset] = &[
             ("snapshot_date", Date),
             ("text_xp", Bigint),
             ("voice_xp", Bigint),
-            ("level", Integer),
+            ("level", OptionalInteger),
             ("message_count", Bigint),
             ("voice_seconds", Bigint),
-        ],
-    },
-    Dataset {
-        source: "scheduled_tasks",
-        target: "noctis_pending_jobs",
-        query: "SELECT CAST(id AS CHAR) AS legacy_id, CAST(guild_id AS CHAR) AS guild_id,
-                       CAST(user_id AS CHAR) AS user_id, job_kind, CAST(run_at AS CHAR) AS run_at,
-                       payload, CAST(attempts AS CHAR) AS attempts
-                FROM scheduled_tasks WHERE completed_at IS NULL AND failed_at IS NULL
-                ORDER BY id LIMIT ? OFFSET ?",
-        keys: &["legacy_id"],
-        fields: &[
-            ("legacy_id", Bigint),
-            ("guild_id", Snowflake),
-            ("user_id", Snowflake),
-            ("job_kind", Text),
-            ("run_at", Timestamp),
-            ("payload", Reminder),
-            ("attempts", Integer),
         ],
     },
     Dataset {
         source: "webhook_registry",
         target: "webhook_registry",
         query: "SELECT CAST(guild_id AS CHAR) AS guild_id, CAST(webhook_id AS CHAR) AS webhook_id,
-                       CAST(channel_id AS CHAR) AS channel_id, CAST(token AS BINARY) AS token
+                       CAST(channel_id AS CHAR) AS channel_id, name, CAST(token AS BINARY) AS token,
+                       CAST(created_by AS CHAR) AS created_by_user_id,
+                       CAST(created_at AS CHAR) AS created_at, CAST(updated_at AS CHAR) AS updated_at
                 FROM webhook_registry ORDER BY guild_id, webhook_id LIMIT ? OFFSET ?",
         keys: &["guild_id", "webhook_id"],
         fields: &[
             ("guild_id", Snowflake),
             ("webhook_id", Snowflake),
             ("channel_id", Snowflake),
+            ("name", Text),
             ("token", Credential),
+            ("created_by_user_id", OptionalSnowflake),
+            ("created_at", Timestamp),
+            ("updated_at", Timestamp),
         ],
     },
-    Dataset {
-        source: "pob_poe_oauth_tokens",
-        target: "pob_poe_oauth_tokens",
-        query: "SELECT CAST(guild_id AS CHAR) AS guild_id, CAST(user_id AS CHAR) AS user_id,
-                       CAST(access_token AS BINARY) AS access_token,
-                       CAST(refresh_token AS BINARY) AS refresh_token,
-                       CAST(expires_at AS CHAR) AS expires_at
-                FROM pob_poe_oauth_tokens ORDER BY guild_id, user_id LIMIT ? OFFSET ?",
-        keys: &["guild_id", "user_id"],
-        fields: &[
-            ("guild_id", Snowflake),
-            ("user_id", Snowflake),
-            ("access_token", Credential),
-            ("refresh_token", OptionalCredential),
-            ("expires_at", OptionalTimestamp),
-        ],
+];
+
+pub(crate) struct DeferredSource {
+    pub table: &'static str,
+    pub count: &'static str,
+    pub reason: &'static str,
+    pub optional: bool,
+}
+
+pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
+    DeferredSource {
+        table: "scheduled_tasks",
+        count: "SELECT COUNT(*) FROM scheduled_tasks WHERE completed_at IS NULL AND failed_at IS NULL",
+        reason: "pending jobs need guild and subject attribution",
+        optional: false,
+    },
+    DeferredSource {
+        table: "pob_poe_oauth_tokens",
+        count: "SELECT COUNT(*) FROM pob_poe_oauth_tokens",
+        reason: "global encrypted credentials need an approved destination scope",
+        optional: true,
+    },
+    DeferredSource {
+        table: "tickets",
+        count: "SELECT COUNT(*) FROM tickets WHERE transcript_path IS NOT NULL AND CHAR_LENGTH(transcript_path) > 0",
+        reason: "transcript references need a safe file importer and ticket mapping",
+        optional: false,
     },
 ];
 
@@ -158,7 +168,7 @@ impl Dataset {
         let mut record = Record::new();
         for &(name, kind) in self.fields {
             let value = match kind {
-                Credential | OptionalCredential => row
+                Credential => row
                     .try_get::<Option<Vec<u8>>, _>(name)
                     .map_err(|_| bad_field(name))?
                     .map(String::from_utf8)
@@ -170,12 +180,6 @@ impl Dataset {
             };
             let value = normalize_source(value, kind).map_err(|_| bad_field(name))?;
             record.insert(name.to_owned(), value);
-        }
-        if self.target == "noctis_pending_jobs" {
-            ensure!(
-                record["job_kind"] == "reminder",
-                "unsupported pending job kind"
-            );
         }
         Ok(record)
     }
@@ -275,18 +279,13 @@ impl Dataset {
         transform: impl Fn(&str, &str, &str, &'static str, &str) -> Result<String>,
     ) -> Result<Record> {
         for &(field, kind) in self.fields {
-            if !matches!(kind, Credential | OptionalCredential) || row[field].is_null() {
+            if !matches!(kind, Credential) || row[field].is_null() {
                 continue;
             }
             let guild = row["guild_id"]
                 .as_str()
                 .context("invalid credential scope")?;
-            let record_key = if self.target == "webhook_registry" {
-                "webhook_id"
-            } else {
-                "user_id"
-            };
-            let id = row[record_key]
+            let id = row["webhook_id"]
                 .as_str()
                 .context("invalid credential owner")?;
             let value = row[field].as_str().context("invalid credential field")?;
@@ -302,14 +301,17 @@ fn bad_field(field: &str) -> anyhow::Error {
 }
 
 fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
-    let optional = matches!(kind, OptionalCredential | OptionalTimestamp);
+    let optional = matches!(
+        kind,
+        OptionalText | OptionalSnowflake | OptionalInteger | OptionalTimestamp
+    );
     let Some(value) = value else {
         ensure!(optional, "required field is missing");
         return Ok(Value::Null);
     };
     ensure!(!value.contains('\0'), "NUL byte is unsupported");
     match kind {
-        Snowflake => {
+        Snowflake | OptionalSnowflake => {
             ensure!(
                 (15..=22).contains(&value.len())
                     && value.bytes().all(|byte| byte.is_ascii_digit())
@@ -323,11 +325,12 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             ensure!(number >= 0, "negative counter");
             Ok(Value::from(number))
         }
-        Integer => {
+        Integer | OptionalInteger => {
             let number: i32 = value.parse()?;
             ensure!(number >= 0, "negative counter");
             Ok(Value::from(number))
         }
+        TinyUnsigned => Ok(Value::from(value.parse::<u8>()?)),
         Date => Ok(Value::String(
             value.parse::<jiff::civil::Date>()?.to_string(),
         )),
@@ -338,27 +341,14 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             let utc = format!("{}Z", value.replacen(' ', "T", 1));
             Ok(Value::String(utc.parse::<jiff::Timestamp>()?.to_string()))
         }
-        Credential | OptionalCredential => {
+        Credential => {
             ensure!(
                 !value.is_empty() && !value.starts_with("enc:"),
                 "unsupported source credential"
             );
             Ok(Value::String(value))
         }
-        Text => Ok(Value::String(value)),
-        Reminder => {
-            let payload: Value = serde_json::from_str(&value)?;
-            let object = payload.as_object().context("invalid reminder payload")?;
-            let message = object
-                .get("message")
-                .and_then(Value::as_str)
-                .context("invalid reminder message")?;
-            ensure!(
-                object.len() == 1 && !message.is_empty() && !message.contains('\0'),
-                "invalid reminder payload"
-            );
-            Ok(payload)
-        }
+        Text | OptionalText => Ok(Value::String(value)),
     }
 }
 
@@ -374,12 +364,20 @@ mod tests {
             snowflake
         );
         assert!(normalize_source(Some("99999999999999999999".into()), Snowflake).is_err());
+        assert_eq!(
+            normalize_source(None, OptionalSnowflake).unwrap(),
+            Value::Null
+        );
+        assert_eq!(normalize_source(None, OptionalText).unwrap(), Value::Null);
+        assert_eq!(
+            normalize_source(None, OptionalInteger).unwrap(),
+            Value::Null
+        );
+        assert!(normalize_source(None, Integer).is_err());
         assert!(normalize_source(Some("-1".into()), Bigint).is_err());
         assert!(normalize_source(Some("2147483648".into()), Integer).is_err());
-        assert!(normalize_source(Some("{broken".into()), Reminder).is_err());
-        assert!(
-            normalize_source(Some("{\"message\":\"a\",\"extra\":1}".into()), Reminder).is_err()
-        );
+        assert!(normalize_source(Some("256".into()), TinyUnsigned).is_err());
+        assert!(normalize_source(Some("enc:legacy".into()), Credential).is_err());
         assert_eq!(
             normalize_source(Some("0000-00-00 00:00:00".into()), OptionalTimestamp).unwrap(),
             Value::Null

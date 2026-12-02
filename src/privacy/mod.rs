@@ -205,6 +205,14 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         ["legacy_id", "job_kind", "run_at", "attempts"]
     ),
     noctis_dataset!(
+        "webhook_registry",
+        "Webhook creation attribution",
+        "webhooks",
+        [],
+        ["created_by_user_id"],
+        ["webhook_id", "channel_id", "created_at", "updated_at"]
+    ),
+    noctis_dataset!(
         "logging_member_state",
         "Member logging snapshots",
         "logging",
@@ -340,6 +348,7 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
             "level",
             "message_count",
             "voice_seconds",
+            "last_xp_at",
             "updated_at"
         ]
     ),

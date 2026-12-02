@@ -1,41 +1,52 @@
 # Noctis migrator
 
-The first ETL slice imports guild metadata, current and historical XP,
-pending reminders, webhook credentials and Path of Building OAuth
-credentials into an isolated PostgreSQL target. Its MariaDB column
-contract is defined by the typed mappings in `src/datasets.rs` and the
-synthetic schema in `tests/source_fixture.sql`. Check the contract against
-reviewed schema-only metadata before adding legacy mappings or preparing
-a cutover.
+This ETL slice imports guild metadata, current and historical XP, and
+webhook credentials into an isolated PostgreSQL target. The mappings
+use legacy repository schema definitions and the local snapshot's write
+paths. Compare the deployed schema and its active datasets against this
+contract before any cutover.
 
-| MariaDB input | PostgreSQL destination |
-| --- | --- |
-| `guilds` | `guilds` |
-| `member_xp` | `member_xp_details`, `member_progress` |
-| `member_xp_snapshots` | `member_xp_snapshots` |
-| `scheduled_tasks` | `noctis_pending_jobs` for pending reminders |
-| `webhook_registry` | `webhook_registry` |
-| `pob_poe_oauth_tokens` | `pob_poe_oauth_tokens` |
+| MariaDB input | PostgreSQL destination | Verified source evidence |
+| --- | --- | --- |
+| `guilds` | `guilds` | Both legacy `schema.sql` files and the dashboard writes that insert only a guild ID. Name and prefix can be null. |
+| `member_xp` | `member_xp_details`, `member_progress` | Both legacy `schema.sql` files and the leveling writers. The composite guild/user key and nullable last XP timestamp are preserved. |
+| `member_xp_snapshots` | `member_xp_snapshots` | Legacy migration `050_member_xp_snapshots.sql` and the daily scheduler insert. Snapshots have a guild/date/user key and carry cumulative counters. Historical level is null. |
+| `webhook_registry` | `webhook_registry` | Both legacy `schema.sql` files, migration `006_collaboration_tools.sql` and the webhook module insert. The webhook ID is unique and creator attribution can be null. |
 
-The scheduled-jobs staging table has no scheduler consumer. Completed
-and failed tasks, raw gateway events and dashboard sessions are skipped.
-Unknown pending job types fail validation. Command prefix metadata is
-imported into `guilds`. Enabling M-02 routing requires an explicitly
-reviewed mapping of legacy enablement into the existing
+PostgreSQL migration 0078 preserves the confirmed metadata and nullability
+while retaining the checksums of migrations 0070–0077. Imported guild
+prefix metadata does not enable command routing. Enabling M-02 routing
+requires a reviewed mapping of legacy enablement into the existing
 `guild_module_settings` entry for `host.command_router`.
 
-Other domains covered by migrations 0070–0077 still need source mappings.
-This includes ticket and transcript import, scheduler job activation,
-media copying and erasure of the copied media blobs. The application
-storage API provides a guild-scoped Noctis privacy projection and erasure.
-The dashboard needs to include that projection in the existing authenticated
-privacy export response. The projection omits plaintext and encrypted
-credentials, raw JSON payloads, free-form content and unrelated users' IDs.
+## Deferred source rows
+
+| Source | Verified data contract | Required before import |
+| --- | --- | --- |
+| `scheduled_tasks` | Both schemas, migrations `001_initial.sql` and `002_scheduler_runtime.sql`, the scheduler and the reminder writer show an unsigned task ID, type, JSON text, attempt count, and nullable terminal timestamps. There are no uniform guild and user fields. In particular, `send_message` can carry just a channel ID and content. | Attribute each supported task kind to its guild and subjects using trusted identifiers and define its destination handler. Completed and failed tasks are ignored. |
+| `pob_poe_oauth_tokens` | Legacy migration `062_pob_poe_oauth_tokens.sql` and the OAuth writer store one row per Discord user. Both token fields are non-null encrypted blobs. The table has no guild key. | Approve a destination scope and credential migration or re-authorization flow. Existing ciphertext requires the legacy key before any re-encryption. |
+| `tickets.transcript_path` | Both schemas and migration `001_initial.sql` store a nullable file reference on the ticket row. The local ticket writer records open and close state, and the snapshot has a transcript command stub. The available source does not establish a file format or export inventory. Modmail messages are separate database rows with a nullable author ID, direction and message text. | Map legacy tickets into stable destination UUIDs and verify the transcript inventory and format. Resolve references within an approved local import root and persist content through `TranscriptCrypto` using the destination ticket and guild. |
+
+`--dry-run` reports counts when it finds pending tasks, PoB credential rows or
+nonempty ticket transcript references without reading their payloads,
+ciphertext or paths into the CLI. If the optional PoB table is absent it
+reports that separately. `--apply` and `--verify` fail when these checks
+find deferred rows. The migration does not activate the job staging
+table. Dashboard sessions and raw gateway events are skipped.
+
+The legacy checkout and local snapshot cover part of the production
+schema history. Other domains covered by migrations 0070–0077 still
+need source mappings. The application storage API provides guild-scoped
+erasure and a privacy projection for the authenticated dashboard export.
+It omits credential values, raw JSON payloads, free-form content and unrelated
+users' IDs. Webhook erasure removes the creator attribution while preserving
+the guild's webhook.
 
 ## Run locally
 
-Apply the application's SQLx migrations to an isolated PostgreSQL database
-first. Set these environment variables for the CLI process.
+Apply the application's SQLx migrations through 0078 to an isolated
+PostgreSQL database first. Set these environment variables for the CLI
+process.
 
 - `SOURCE_MYSQL_URL` for the MariaDB read-only account on the source
   fixture database.
@@ -52,7 +63,7 @@ cargo run --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --verify
 ```
 
 - `--dry-run` opens read-only snapshots, checks the destination schema
-  and normalizes each source row without executing upserts.
+  and normalizes supported source rows without executing upserts.
 - `--apply` processes batches of up to 1,000 rows inside one PostgreSQL
   transaction guarded by an advisory lock. Upserts preserve natural keys
   and skip unchanged rows, including existing credential ciphertext.
@@ -64,9 +75,9 @@ cargo run --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --verify
 
 The source is read from one repeatable-read InnoDB snapshot in UTC.
 Discord snowflakes preserve their unsigned value as decimal strings.
-Credential values are encrypted with `CredentialCrypto` and bound to the
+Webhook tokens are encrypted with `CredentialCrypto` and bound to the
 destination guild, table, record and field. Verification decrypts in
-memory and compares normalized values. The CLI reports dataset names,
+memory and compares normalized values. The CLI reports table names,
 aggregate row counts and sanitized error stages.
 
 ## Synthetic test

@@ -14,7 +14,7 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use datasets::{DATASETS, Dataset, Record};
+use datasets::{DATASETS, DEFERRED_SOURCES, Dataset, Record};
 
 const BATCH_SIZE: i64 = 1_000;
 
@@ -88,6 +88,11 @@ async fn run(mode: Mode) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("MariaDB connection failed"))?;
     setup_source(&mut source).await?;
+    let has_deferred = inspect_deferred_sources(&mut source).await?;
+    ensure!(
+        mode == Mode::DryRun || !has_deferred,
+        "source contains deferred rows; run --dry-run to review the import limits"
+    );
 
     let mut target = target_options
         .connect()
@@ -154,6 +159,45 @@ async fn setup_source(source: &mut MySqlConnection) -> Result<()> {
     Ok(())
 }
 
+async fn inspect_deferred_sources(source: &mut MySqlConnection) -> Result<bool> {
+    let mut has_deferred = false;
+    for dataset in DEFERRED_SOURCES {
+        let engine = source_engine(source, dataset.table).await?;
+        if engine.is_none() && dataset.optional {
+            println!("{}: table absent in source", dataset.table);
+            continue;
+        }
+        ensure!(
+            engine.as_deref() == Some("InnoDB"),
+            "{}: source table must use InnoDB",
+            dataset.table
+        );
+        let count: i64 = sqlx::query_scalar(dataset.count)
+            .fetch_one(&mut *source)
+            .await
+            .map_err(|_| anyhow::anyhow!("{}: could not count deferred rows", dataset.table))?;
+        if count > 0 {
+            println!(
+                "{}: {count} rows deferred ({})",
+                dataset.table, dataset.reason
+            );
+            has_deferred = true;
+        }
+    }
+    Ok(has_deferred)
+}
+
+async fn source_engine(source: &mut MySqlConnection, table: &str) -> Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(ENGINE, '') FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+    )
+    .bind(table)
+    .fetch_optional(source)
+    .await
+    .map_err(|_| anyhow::anyhow!("{table}: could not inspect source table engine"))
+}
+
 async fn setup_target(target: &mut PgConnection, mode: Mode) -> Result<()> {
     if mode == Mode::Apply {
         sqlx::query(
@@ -173,14 +217,14 @@ async fn setup_target(target: &mut PgConnection, mode: Mode) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("could not set PostgreSQL session timezone"))?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public._sqlx_migrations WHERE version BETWEEN 70 AND 77 AND success",
+        "SELECT count(*) FROM public._sqlx_migrations WHERE version BETWEEN 70 AND 78 AND success",
     )
     .fetch_one(&mut *target)
     .await
     .map_err(|_| anyhow::anyhow!("could not read PostgreSQL migration history"))?;
     ensure!(
-        count == 8,
-        "apply SQLx migrations 0070 through 0077 before running ETL"
+        count == 9,
+        "apply SQLx migrations 0070 through 0078 before running ETL"
     );
     Ok(())
 }
@@ -202,15 +246,7 @@ async fn process_dataset(
                 anyhow::anyhow!("target schema or conflict key does not match the ETL mapping")
             })?;
     }
-    let engine: Option<String> = sqlx::query_scalar(
-        "SELECT ENGINE FROM information_schema.TABLES
-         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
-    )
-    .bind(dataset.source)
-    .fetch_optional(&mut *source)
-    .await
-    .map_err(|_| anyhow::anyhow!("could not inspect source table engine"))?
-    .flatten();
+    let engine = source_engine(source, dataset.source).await?;
     ensure!(
         engine.as_deref() == Some("InnoDB"),
         "source table must use InnoDB"
