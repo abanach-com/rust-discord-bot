@@ -870,4 +870,8 @@ test("Visual Form preserves structured module config across editing, mode change
     }
   }
   assert.deepEqual(modules.map(({ config }) => config), originals);
+  const progression = modules[2];
+  sandbox.renderModules([{ ...progression, config: {} }]);
+  assert.ok(cards[0].querySelector(".object-array-container"), "unconfigured rewards retain the role picker");
+  assert.deepEqual(JSON.parse(cards[0].querySelector(".module-config").value), {});
 });
