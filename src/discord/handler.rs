@@ -24,7 +24,9 @@ use crate::{
     lua::{LuaEventContext, LuaExecutionContext},
 };
 
-use super::{commands, executor, noctis_community, probot_log, tempvoice};
+use super::{commands, executor};
+
+use crate::discord::{noctis_community, probot_log, tempvoice};
 
 pub struct Handler {
     state: AppState,
@@ -417,6 +419,13 @@ impl EventHandler for Handler {
             return;
         };
 
+        self.state.sticky_coordinator.enqueue_refresh(
+            ctx.http.clone(),
+            guild_id,
+            message.channel_id,
+            message.id,
+        );
+
         if let Some(pool) = self.noctis_pool(guild_id) {
             noctis_community::warn_if_failed(
                 probot_log::archive_message(pool, guild_id, &message),
@@ -424,13 +433,6 @@ impl EventHandler for Handler {
             )
             .await;
         }
-
-        self.state.sticky_coordinator.enqueue_refresh(
-            ctx.http.clone(),
-            guild_id,
-            message.channel_id,
-            message.id,
-        );
 
         let stickers: Vec<crate::asset_analytics::ParsedSticker> = message
             .sticker_items
