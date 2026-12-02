@@ -1,0 +1,253 @@
+use std::{
+    env,
+    process::{Command, Output},
+};
+
+use rusty_discord_bot::{
+    integrations::credentials::CredentialCrypto,
+    storage::{PostgresStore, Storage, run_safe_migrations},
+};
+use serde_json::Value;
+use sqlx::{
+    AssertSqlSafe, Connection, MySqlConnection, PgPool, mysql::MySqlConnectOptions,
+    postgres::PgConnectOptions,
+};
+use uuid::Uuid;
+
+const SOURCE_VARIABLE: &str = "NOCTIS_FIXTURE_MYSQL_URL";
+const TARGET_VARIABLE: &str = "NOCTIS_FIXTURE_POSTGRES_URL";
+
+#[tokio::test]
+#[ignore = "requires disposable loopback MariaDB and PostgreSQL servers"]
+async fn synthetic_mariadb_to_postgres_round_trip() {
+    let source_base = local_fixture_url(SOURCE_VARIABLE, "mysql://");
+    let target_base = local_fixture_url(TARGET_VARIABLE, "postgres://");
+    let db = format!("m03_{}", Uuid::new_v4().simple());
+    let source_admin = format!("{source_base}/m03_fixture")
+        .parse::<MySqlConnectOptions>()
+        .unwrap();
+    let target_admin = format!("{target_base}/m03_fixture")
+        .parse::<PgConnectOptions>()
+        .unwrap();
+
+    let mut source = MySqlConnection::connect_with(&source_admin)
+        .await
+        .expect("connect fixture MariaDB");
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {db}")))
+        .execute(&mut source)
+        .await
+        .expect("create fixture MariaDB database");
+    let target = PgPool::connect_with(target_admin)
+        .await
+        .expect("connect fixture PostgreSQL");
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {db}")))
+        .execute(&target)
+        .await
+        .expect("create fixture PostgreSQL database");
+    target.close().await;
+
+    let source_url = format!("{source_base}/{db}");
+    let target_url = format!("{target_base}/{db}");
+    let mut source = MySqlConnection::connect(&source_url)
+        .await
+        .expect("connect to synthetic MariaDB database");
+    let target = PgPool::connect(&target_url)
+        .await
+        .expect("connect to synthetic PostgreSQL database");
+    run_safe_migrations(&target)
+        .await
+        .expect("migrate synthetic PostgreSQL database");
+    for statement in include_str!("source_fixture.sql")
+        .split(';')
+        .filter(|sql| !sql.trim().is_empty())
+    {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut source)
+            .await
+            .unwrap();
+    }
+
+    let key = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
+    let run = |arg| {
+        Command::new(env!("CARGO_BIN_EXE_noctis-migrator"))
+            .arg(arg)
+            .env("SOURCE_MYSQL_URL", &source_url)
+            .env("TARGET_DATABASE_URL", &target_url)
+            .env("INTEGRATION_CREDENTIAL_KEY", &key)
+            .env("INTEGRATION_CREDENTIAL_ACTIVE_KEY_ID", "v1")
+            .output()
+            .expect("run CLI with synthetic fixture configuration")
+    };
+
+    let dry_run = success(run("--dry-run"));
+    assert!(dry_run.contains("member_xp_snapshots: 1001 rows validated"));
+    assert_eq!(count(&target, "guilds").await, 0);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 0);
+    assert_log_excludes_values(&dry_run, &key);
+    assert!(!run("--verify").status.success());
+
+    let apply = success(run("--apply"));
+    assert!(apply.contains("member_xp_snapshots: 1001 rows imported and verified"));
+    assert_log_excludes_values(&apply, &key);
+    assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
+    assert_eq!(count(&target, "member_xp_details").await, 1);
+    let progress: (i64, i32, i64) =
+        sqlx::query_as("SELECT xp, level, messages FROM member_progress")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert_eq!(progress, (20, 2, 9));
+    assert_eq!(count(&target, "noctis_pending_jobs").await, 1);
+    assert_eq!(count(&target, "scheduled_jobs").await, 0);
+    let gateway_table: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.discord_gateway_events') IS NOT NULL")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert!(!gateway_table);
+
+    let guild_id = u64::MAX.to_string();
+    let user_id = (u64::MAX - 1).to_string();
+    let hook_id = (u64::MAX - 2).to_string();
+    let encrypted: String = sqlx::query_scalar("SELECT token FROM webhook_registry")
+        .fetch_one(&target)
+        .await
+        .unwrap();
+    assert!(CredentialCrypto::is_encrypted(&encrypted));
+    let crypto = CredentialCrypto::from_hex_key("v1", &key).unwrap();
+    assert_eq!(
+        crypto
+            .decrypt_field(&guild_id, "webhook_registry", &hook_id, "token", &encrypted)
+            .unwrap(),
+        "fixture-webhook"
+    );
+    let postgres_access: String =
+        sqlx::query_scalar("SELECT access_token FROM pob_poe_oauth_tokens")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert!(CredentialCrypto::is_encrypted(&postgres_access));
+    assert_ne!(postgres_access, "fixture-access");
+    assert_eq!(
+        crypto
+            .decrypt_field(
+                &guild_id,
+                "pob_poe_oauth_tokens",
+                &user_id,
+                "access_token",
+                &postgres_access
+            )
+            .unwrap(),
+        "fixture-access"
+    );
+
+    success(run("--apply"));
+    success(run("--verify"));
+    assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
+    let again: String = sqlx::query_scalar("SELECT token FROM webhook_registry")
+        .fetch_one(&target)
+        .await
+        .unwrap();
+    assert_eq!(again, encrypted);
+
+    sqlx::query("UPDATE member_xp_snapshots SET voice_xp = 99 WHERE snapshot_date = '2022-01-01'")
+        .execute(&target)
+        .await
+        .unwrap();
+    let verify_failure = run("--verify");
+    assert!(!verify_failure.status.success());
+    assert!(String::from_utf8_lossy(&verify_failure.stderr).contains("table checksum mismatch"));
+    success(run("--apply"));
+
+    sqlx::query("UPDATE guilds SET name = 'Synthetic changed'")
+        .execute(&mut source)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE pob_poe_oauth_tokens SET access_token = ''")
+        .execute(&mut source)
+        .await
+        .unwrap();
+    let rejected = run("--apply");
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains("invalid field access_token"));
+    assert_log_excludes_values(&error, &key);
+    let found: String = sqlx::query_scalar("SELECT name FROM guilds")
+        .fetch_one(&target)
+        .await
+        .unwrap();
+    assert_eq!(found, "Synthetic guild");
+
+    let store = Storage::Postgres(PostgresStore::new(target.clone()));
+    let export = store
+        .export_noctis_user_data(&guild_id, &user_id)
+        .await
+        .unwrap();
+    assert_eq!(export["member_xp_snapshots"].len(), 1001);
+    assert_eq!(
+        export["member_xp_snapshots"][0]["snapshot_date"],
+        "2022-01-01"
+    );
+    assert_eq!(export["pob_poe_oauth_tokens"].len(), 1);
+    assert_eq!(
+        export["pob_poe_oauth_tokens"][0].get("access_token"),
+        None::<&Value>
+    );
+    assert!(
+        store
+            .export_noctis_user_data("999999999999999999", &user_id)
+            .await
+            .unwrap()["member_xp_snapshots"]
+            .is_empty()
+    );
+    let erased = store
+        .erase_guild_user_data(&guild_id, &user_id)
+        .await
+        .unwrap();
+    assert!(erased.progression_erased);
+    assert_eq!(erased.related_records_erased, 1004);
+    assert_eq!(count(&target, "member_xp_snapshots").await, 0);
+    assert_eq!(count(&target, "noctis_pending_jobs").await, 0);
+    assert_eq!(count(&target, "pob_poe_oauth_tokens").await, 0);
+    assert_eq!(count(&target, "webhook_registry").await, 1);
+}
+
+fn local_fixture_url(variable: &str, scheme: &str) -> String {
+    let url = env::var(variable).unwrap_or_else(|_| panic!("missing {variable}"));
+    let authority = url.strip_prefix(scheme).expect("fixture URL scheme");
+    let (authority, database) = authority.split_once('/').expect("fixture URL path");
+    let (_, host_and_port) = authority.rsplit_once('@').expect("fixture URL authority");
+    assert!(
+        host_and_port.starts_with("127.0.0.1:") && database == "m03_fixture",
+        "fixture requires numeric loopback and the m03_fixture database"
+    );
+    format!("{scheme}{authority}")
+}
+
+async fn count(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn assert_log_excludes_values(log: &str, key: &str) {
+    for value in [
+        key,
+        "fixture-webhook",
+        "fixture-access",
+        "fixture-refresh",
+        "Synthetic guild",
+    ] {
+        assert!(!log.contains(value), "log contains private fixture values");
+    }
+}

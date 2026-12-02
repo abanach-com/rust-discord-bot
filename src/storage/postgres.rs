@@ -591,7 +591,8 @@ impl PostgresStore {
                 .await?
                 .rows_affected();
 
-        let mut related_erased = 0;
+        let mut related_erased =
+            super::noctis::erase_noctis_user_data(&mut tx, guild_id, user_id).await?;
 
         let deleted_roles =
             sqlx::query("DELETE FROM persistent_user_roles WHERE guild_id = $1 AND user_id = $2")

@@ -54,9 +54,11 @@ type ModuleKey = (String, String);
 type MemberKey = (String, String);
 
 type ReputationKey = (String, String);
+type NoctisXpSnapshotKey = (String, String, Date);
 
 #[derive(Clone, Default)]
 pub struct MemoryStore {
+    pub(super) noctis_xp_snapshots: Arc<DashMap<NoctisXpSnapshotKey, super::MemberXpSnapshot>>,
     settings: Arc<DashMap<ModuleKey, GuildModuleSettings>>,
 
     settings_lock: Arc<Mutex<()>>,
@@ -792,6 +794,11 @@ impl MemoryStore {
         let progression_erased = self.progression.remove(&key).is_some();
 
         let mut related_erased = 0;
+        self.noctis_xp_snapshots.retain(|(guild, user, _), _| {
+            let keep = guild != guild_id || user != user_id;
+            related_erased += usize::from(!keep);
+            keep
+        });
         if self.persistent_roles.remove(&key).is_some() {
             related_erased += 1;
         }
