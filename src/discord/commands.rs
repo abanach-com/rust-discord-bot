@@ -612,12 +612,20 @@ mod tests {
             let val = serde_json::to_value(&cmd).expect("serialize policy command");
             assert_eq!(val["name"], "policy");
             let options = val["options"].as_array().expect("options array");
-            assert_eq!(options.len(), 3);
+            assert_eq!(options.len(), 4);
 
             let subnames: Vec<&str> = options.iter().filter_map(|o| o["name"].as_str()).collect();
+            assert!(subnames.contains(&"prefix"));
             assert!(subnames.contains(&"reset"));
             assert!(subnames.contains(&"explain"));
             assert!(subnames.contains(&"canrun"));
+
+            let prefix_opt = options.iter().find(|o| o["name"] == "prefix").unwrap();
+            let prefix_sub = prefix_opt["options"].as_array().unwrap();
+            assert_eq!(prefix_sub.len(), 1);
+            assert_eq!(prefix_sub[0]["name"], "enabled");
+            assert_eq!(prefix_sub[0]["type"], 5);
+            assert_eq!(prefix_sub[0]["required"], true);
 
             let reset_opt = options.iter().find(|o| o["name"] == "reset").unwrap();
             let reset_sub = reset_opt["options"].as_array().unwrap();
