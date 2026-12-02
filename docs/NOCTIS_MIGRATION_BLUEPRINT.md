@@ -71,6 +71,6 @@ Group migrated Noctis commands into clean slash command namespaces + subcommands
 ## 4. Cutover Readiness Criteria
 Migration to `rusty-discord-bot` is ready for live VPS switchover only when:
 1. All CI gates pass (`check-latest-rust.sh`, `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --all-features`, `cargo-deny`, `check-no-secrets.py`).
-2. MariaDB → PostgreSQL 18.6 dry-run ETL completes idempotently with 100% verified row-count parity for active tables and zero plaintext secrets in DB.
+2. Restore the backup to an isolated instance and run the importer twice against the same source snapshot. Verify per-table counts and checksums after both runs, including documented retention filters and encrypted fields. An import into an empty target alone cannot demonstrate idempotence.
 3. Discord Guild dev-mode verification confirms slash commands, prefix compatibility, TempVoice, ProBot 5-channel logs, XP/level rewards, PoE1/PoE2 commands, Steam live counters, Daily Blessing, and Dashboard OAuth2 login all operate end-to-end.
-4. Rollback to the legacy service remains single-command ready until post-cutover soak completes.
+4. Before switching traffic, stop legacy writes, apply the last data and media changes, and repeat verification against the frozen source. Rehearse rollback and account for writes received by the new service before reopening the old one.
