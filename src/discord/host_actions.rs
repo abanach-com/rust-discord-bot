@@ -252,9 +252,16 @@ async fn execute_voice(
             require_target_permissions(&access, &channel, required, required)?;
             let kind = match target {
                 VoiceOverwriteTarget::Role { id } => {
-                    let role = RoleId::new(parse_snowflake(id)?);
-                    executor::ensure_role_hierarchy(ctx, guild_id, Some(actor), role).await?;
-                    PermissionOverwriteType::Role(role)
+                    let role_id = RoleId::new(parse_snowflake(id)?);
+                    let role = executor::ensure_role_hierarchy_with_role(
+                        ctx,
+                        guild_id,
+                        Some(actor),
+                        role_id,
+                    )
+                    .await?;
+                    ensure_voice_overwrite_role_is_unprivileged(role.permissions)?;
+                    PermissionOverwriteType::Role(role_id)
                 }
                 VoiceOverwriteTarget::Member { id } => {
                     let user = UserId::new(parse_snowflake(id)?);
@@ -290,6 +297,14 @@ async fn execute_voice(
             Ok(None)
         }
     }
+}
+
+fn ensure_voice_overwrite_role_is_unprivileged(permissions: Permissions) -> Result<()> {
+    ensure!(
+        !super::reaction_roles::is_privileged_role_permissions(permissions),
+        "voice overwrites cannot target privileged roles"
+    );
+    Ok(())
 }
 
 async fn voice_channel(http: &Http, guild_id: GuildId, id: &str) -> Result<GuildChannel> {
@@ -470,6 +485,20 @@ async fn send_card(
 mod tests {
     use super::*;
     use crate::lua::LogField;
+
+    #[test]
+    fn voice_overwrites_reject_privileged_role_permissions() {
+        let ordinary = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
+        assert!(ensure_voice_overwrite_role_is_unprivileged(ordinary).is_ok());
+        for privileged in [
+            Permissions::ADMINISTRATOR,
+            Permissions::MANAGE_ROLES,
+            Permissions::MANAGE_CHANNELS,
+            Permissions::MODERATE_MEMBERS,
+        ] {
+            assert!(ensure_voice_overwrite_role_is_unprivileged(ordinary | privileged).is_err());
+        }
+    }
 
     #[test]
     fn log_routes_are_configured_and_deduplicated() {

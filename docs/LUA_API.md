@@ -251,8 +251,9 @@ All targets must belong to the invoking guild. The host checks the actor and
 bot against the relevant channels and validates the role hierarchy for member
 and role operations. Channel changes require Manage Channels, moves require
 Move Members, and overwrites require Manage Roles and the affected permissions.
-The voice overwrite mask permits View Channel, Connect, Speak, Stream, and
-Use Voice Activity. Existing bits outside that mask are preserved. User limits
+Voice overwrites can target ordinary roles and members below the actor and
+bot in the role hierarchy. The voice overwrite mask permits View Channel,
+Connect, Speak, Stream, and Use Voice Activity. Existing bits outside that mask are preserved. User limits
 are integers from 0 to 99, with 0 meaning unlimited.
 
 ### Rich logs
