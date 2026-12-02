@@ -213,6 +213,13 @@ function createTestHarness(fetchHandler) {
   const jsonDetails = createMockElement("details");
   jsonDetails.classList.add("json-details");
 
+  for (const mode of ["form", "json"]) {
+    const button = createMockElement("button");
+    button.className = "mode-btn";
+    button.dataset.mode = mode;
+    card.append(button);
+  }
+
   card.append(cat, name, desc, mid, mver, mstate, enabled, config, formContainer, jsonDetails, saveBtn);
   templateContent.append(card);
   template.content = templateContent;
@@ -786,4 +793,81 @@ test("Voiding a case is blocked if guild changed before dialog submission", asyn
   const voidForm = harness.queryMap["#void-form"];
   await voidForm.trigger("submit");
   assert.equal(posts.length, 0, "Voiding must be blocked after guild change");
+});
+
+test("Visual Form preserves structured module config across editing, mode changes and save", async () => {
+  const fixtures = [
+    ["economy", "shop_items", { type: "array" }],
+    ["achievements", "badges", { type: "array" }],
+    ["progression", "role_rewards", { type: "array", items: { type: "object" } }],
+  ];
+  const modules = fixtures.map(([id, field, schema]) => ({
+    manifest: { id, name: id, config_schema: { properties: { [field]: schema } } },
+    enabled: false,
+    config: JSON.parse(fs.readFileSync(path.join(__dirname, "../scripts", id, "config.json"), "utf8")),
+  }));
+  const originals = modules.map(({ config }) => structuredClone(config));
+  const writes = [];
+  const { sandbox, queryMap } = createTestHarness(async (url, opts = {}) => {
+    if (opts.method === "PUT") {
+      writes.push({ body: JSON.parse(opts.body), csrf: opts.headers.get("X-CSRF-Token") });
+      return Response.json({ updated_at: "2026-11-02T18:00:00Z" });
+    }
+    return new Response(null, { status: 401 });
+  });
+  await flushTicks();
+  sandbox.__app.state.guildId = "test-guild";
+  sandbox.__app.state.session = { csrf_token: "test-csrf" };
+  sandbox.renderModules(modules);
+
+  const cards = queryMap["#modules"].children;
+  for (const [index, [, key]] of fixtures.entries()) {
+    const card = cards[index];
+    const config = card.querySelector(".module-config");
+    const save = card.querySelector(".save-button");
+    const [visual, json] = card.querySelectorAll(".mode-btn");
+    const roleId = "1234567890123456789";
+    let next;
+    if (key === "role_rewards") {
+      const row = card.querySelector(".object-array-container");
+      await row.children.at(-1).trigger("click");
+      const role = row.children.at(-2).children[1];
+      role.value = roleId;
+      await role.trigger("input");
+      assert.equal(JSON.parse(config.value)[key].at(-1).role_id, roleId);
+      next = JSON.parse(config.value)[key];
+    } else {
+      const editor = card.querySelector(".schema-json-field");
+      assert.ok(editor, "structured data uses an editable JSON field");
+      assert.deepEqual(JSON.parse(editor.value), originals[index][key]);
+      for (const invalid of ["[", "{}"]) {
+        editor.value = invalid;
+        await editor.trigger("input");
+        assert.deepEqual(JSON.parse(config.value)[key], originals[index][key]);
+        const before = writes.length;
+        await save.trigger("click");
+        assert.equal(writes.length, before);
+        assert.match(queryMap["#save-status"].textContent, new RegExp(key));
+      }
+      next = [{ ...originals[index][key][0], details: { role_id: roleId } }];
+      editor.value = JSON.stringify(next);
+      await editor.trigger("input");
+    }
+    await json.trigger("click");
+    await visual.trigger("click");
+    assert.deepEqual(JSON.parse(config.value)[key], next);
+    await save.trigger("click");
+    assert.deepEqual(writes.at(-1), {
+      body: { enabled: false, config: { ...originals[index], [key]: next } },
+      csrf: "test-csrf",
+    });
+    if (key !== "role_rewards") {
+      const editor = card.querySelector(".schema-json-field");
+      editor.value = "[]";
+      await editor.trigger("input");
+      await save.trigger("click");
+      assert.deepEqual(writes.at(-1).body.config[key], []);
+    }
+  }
+  assert.deepEqual(modules.map(({ config }) => config), originals);
 });
