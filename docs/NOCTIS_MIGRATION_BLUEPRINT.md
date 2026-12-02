@@ -4,7 +4,7 @@
 
 ## 1. Executive Summary
 
-The legacy production bot (**Noctis**, C++20 + Lua + MariaDB + Svelte dashboard) is being migrated end-to-end into **`rusty-discord-bot`** (Rust 1.100.0 + Serenity 0.12 + Songbird 0.6 + Axum 0.8 + SQLx / PostgreSQL 18.6 + sandboxed Lua 5.4 via `mlua`).
+The legacy production bot (**Noctis**, C++20 + Lua + MariaDB + Svelte dashboard) is being migrated end-to-end into **`rusty-discord-bot`** (Rust 1.100.1 + Serenity 0.12 + Songbird 0.6 + Axum 0.8 + SQLx / PostgreSQL 18.6 + sandboxed Lua 5.4 via `mlua`).
 
 ### Legacy Source Profile (Audited)
 - **Runtime:** C++20 service + 64 Lua scripts + 143 prefix/slash commands + embedded HTTP/Svelte dashboard + 4 scheduled systemd jobs (PoB release sync, PoE knowledge sync, DB backup, healthcheck).
