@@ -17,11 +17,12 @@ accepts erasure requests.
    launchers, scheduled jobs and retries. Retire the target credential
    from workers and pools. Preserve accepted and pending erasure requests
    from the previous system for replay during handover.
-3. Connect to the target database using the cutover operator account and
-   run the fence through `psql`. This account needs role management,
-   permission to terminate importer sessions and authority over their
-   target grants. Confirm the authenticated PostgreSQL login is the
-   importer role supplied to the script.
+3. Open the `psql` session in the target database as the separate cutover
+   operator. The operator needs role management, permission to terminate
+   importer sessions and authority to revoke their target grants. Set
+   `import_role` to the actual PostgreSQL login used by the ETL workers and
+   their connection pool. Before running the script, confirm that the role
+   is used exclusively by this migration's ETL across the cluster.
 
 ```sh
 psql -X --dbname "$TARGET_ADMIN_DSN" \
@@ -29,11 +30,14 @@ psql -X --dbname "$TARGET_ADMIN_DSN" \
   --file deploy/fence-noctis-importer.sql
 ```
 
-The script commits `NOLOGIN` before draining existing sessions. This also
-rolls back open transactions. It checks prepared transactions, removes
-direct grants in the target database and asserts there are no surviving
-importer sessions or public-schema table writes. Use the script with
-`psql`'s normal per-statement transaction handling.
+The script commits `NOLOGIN` across the PostgreSQL cluster before
+terminating sessions authenticated as `import_role` in any database in
+that cluster. Terminating those sessions rolls back open transactions.
+The script checks for prepared importer transactions. Its `REVOKE`
+commands remove direct grants only in the target database selected by
+the `psql` connection. It verifies that the importer has no remaining
+sessions in the cluster or write privileges on public-schema tables in
+the target database. Use `psql`'s normal per-statement transaction handling.
 
 4. Hold target erasure traffic closed until the fence completes and
    the importer session count is zero. If a prepared import transaction
