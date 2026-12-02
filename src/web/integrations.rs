@@ -1030,9 +1030,8 @@ pub async fn list_game_statuses(
 }
 
 pub async fn get_poe_leagues(Path(version): Path<String>) -> Result<Json<Value>, ApiError> {
-    let catalog = crate::integrations::providers::gaming_hub::global_poe_catalog();
-    let res = catalog
-        .get_leagues(&version, Timestamp::now())
+    let res = crate::integrations::providers::gaming_hub::live_league_catalog(&version)
+        .await
         .map_err(ApiError::bad_request)?;
     Ok(Json(
         serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))?,

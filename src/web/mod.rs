@@ -885,6 +885,7 @@ pub fn build_router(state: WebState) -> Router {
             "/api/gaming-hub/leagues/{version}",
             get(integrations::get_poe_leagues),
         )
+        .merge(crate::integrations::providers::gaming_hub::economy_routes())
         .route(
             "/api/guilds/{guild_id}/social/drafts",
             get(integrations::list_social_drafts).post(integrations::create_social_draft),
