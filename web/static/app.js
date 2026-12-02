@@ -527,28 +527,40 @@ function renderModules(modules, targetGuild = state.guildId) {
       configTextarea.value = JSON.stringify(currentConfig, null, 2);
     };
 
-    buildSchemaForm(formContainer, module.manifest, currentConfig, updateFromForm);
+    const fieldErrors = new Map();
+    buildSchemaForm(formContainer, module.manifest, currentConfig, updateFromForm, fieldErrors);
 
     for (const btn of modeBtns) {
       btn.addEventListener("click", () => {
-        for (const b of modeBtns) b.classList.remove("active");
-        btn.classList.add("active");
+        const error = fieldErrors.values().next().value;
+        if (error) {
+          setStatus(error, "error");
+          return;
+        }
         const mode = btn.dataset.mode;
         if (mode === "form") {
           try {
-            currentConfig = JSON.parse(configTextarea.value || "{}");
-          } catch {}
-          buildSchemaForm(formContainer, module.manifest, currentConfig, updateFromForm);
-          formContainer.classList.remove("hidden");
-          jsonDetails?.classList.add("hidden");
-        } else {
-          formContainer.classList.add("hidden");
-          jsonDetails?.classList.remove("hidden");
+            currentConfig = parseModuleConfig(configTextarea.value);
+          } catch (error) {
+            setStatus(error.message, "error");
+            return;
+          }
+          buildSchemaForm(formContainer, module.manifest, currentConfig, updateFromForm, fieldErrors);
         }
+        clearStatus();
+        for (const b of modeBtns) b.classList.remove("active");
+        btn.classList.add("active");
+        formContainer.classList.toggle("hidden", mode !== "form");
+        jsonDetails?.classList.toggle("hidden", mode === "form");
       });
     }
 
     saveBtn.addEventListener("click", async () => {
+      const error = fieldErrors.values().next().value;
+      if (error) {
+        setStatus(error, "error");
+        return;
+      }
       await saveModule(targetGuild, card, module.manifest.id, enabled, configTextarea, saveBtn);
     });
 
@@ -556,7 +568,15 @@ function renderModules(modules, targetGuild = state.guildId) {
   }
 }
 
-function buildSchemaForm(container, manifest, config, onUpdate) {
+function parseModuleConfig(value) {
+  const config = JSON.parse(value || "{}");
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("Konfiguracja modułu musi być obiektem JSON.");
+  }
+  return config;
+}
+
+function buildSchemaForm(container, manifest, config, onUpdate, fieldErrors) {
   container.replaceChildren();
   const schema = manifest.config_schema;
   if (!schema || !schema.properties || Object.keys(schema.properties).length === 0) {
@@ -611,7 +631,9 @@ function buildSchemaForm(container, manifest, config, onUpdate) {
       track.className = "switch-track";
       switchLabel.append(checkbox, track);
       field.append(switchLabel);
-    } else if (prop.type === "array" && prop.items && (prop.items.type === "object" || key === "role_rewards")) {
+    } else if (manifest.id === "progression" && key === "role_rewards" && prop.type === "array"
+      && prop.items?.type === "object" && Array.isArray(currentValue)
+      && currentValue.every((item) => item && typeof item === "object" && !Array.isArray(item))) {
       const arrayContainer = document.createElement("div");
       arrayContainer.className = "object-array-container";
       arrayContainer.style.display = "grid";
@@ -735,6 +757,39 @@ function buildSchemaForm(container, manifest, config, onUpdate) {
 
       renderChips();
       field.append(chipsContainer);
+    } else if (prop.type === "array" || prop.type === "object") {
+      const editor = document.createElement("textarea");
+      editor.className = "text-input schema-json-field";
+      editor.rows = 5;
+      editor.spellcheck = false;
+      editor.setAttribute("aria-label", titleText);
+      const isArray = prop.type === "array";
+      const emptyValue = isArray ? [] : {};
+      const defaultValue = isArray && !Array.isArray(prop.default) ? emptyValue : prop.default;
+      editor.value = JSON.stringify(config[key] ?? defaultValue ?? emptyValue, null, 2);
+      const errorMessage = `${titleText}: ${isArray ? "wpisz poprawną tablicę JSON." : "wpisz poprawny obiekt JSON."}`;
+      editor.addEventListener("input", () => {
+        let value;
+        try {
+          value = JSON.parse(editor.value);
+        } catch {
+          value = null;
+        }
+        const valid = isArray
+          ? Array.isArray(value)
+          : value !== null && typeof value === "object" && !Array.isArray(value);
+        editor.setAttribute("aria-invalid", String(!valid));
+        if (!valid) {
+          fieldErrors.set(key, errorMessage);
+          setStatus(errorMessage, "error");
+          return;
+        }
+        const corrected = fieldErrors.delete(key);
+        if (corrected && fieldErrors.size === 0) clearStatus();
+        config[key] = value;
+        onUpdate(config);
+      });
+      field.append(editor);
     } else if (prop.enum && Array.isArray(prop.enum)) {
       const select = document.createElement("select");
       select.className = "text-input";
@@ -795,7 +850,7 @@ async function saveModule(targetGuild, card, moduleId, enabled, config, button) 
   button.textContent = "Zapisywanie...";
 
   try {
-    const parsed = JSON.parse(config.value || "{}");
+    const parsed = parseModuleConfig(config.value);
     const updated = await request(
       `/api/guilds/${encodeURIComponent(
         targetGuild
