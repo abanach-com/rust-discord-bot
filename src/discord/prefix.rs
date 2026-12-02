@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use serde_json::{Map, Value, json};
 use serenity::{
     all::{ChannelId, ChannelType, GuildChannel, GuildId, Message, Permissions, RoleId, UserId},
@@ -8,7 +8,10 @@ use serenity::{
 
 use crate::{
     AppState,
-    lua::{LuaCommandOption, LuaInstallationContext, LuaInteractionContext, LuaOptionKind},
+    lua::{
+        LuaCommandOption, LuaCommandRoute, LuaEngine, LuaInstallationContext,
+        LuaInteractionContext, LuaOptionKind,
+    },
     storage::{Storage, UpdateModuleSettingsParams},
 };
 
@@ -70,28 +73,10 @@ pub(super) async fn handle(
     }
 
     let tail = input[root_end..].trim_start();
-    let mut group_leaf = None;
-    let route = if state.scripts.is_slash_group(&root).await {
-        let leaf_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
-        let leaf = tail[..leaf_end].to_ascii_lowercase();
-        let grouped = state.scripts.command_route(&root, Some(&leaf), true).await;
-        if grouped
-            .as_ref()
-            .is_some_and(|(_, def)| def.slash_group.is_some())
-        {
-            group_leaf = Some(leaf_end);
-        }
-        if grouped.is_some() {
-            grouped
-        } else {
-            state.scripts.command_route(&root, None, true).await
-        }
-    } else {
-        state.scripts.command_route(&root, None, true).await
-    };
-    let Some((module_id, definition)) = route else {
+    let Some((route, arguments)) = resolve_route(&state.scripts, &root, tail).await else {
         return Ok(());
     };
+    let definition = route.definition();
 
     if !definition
         .resolved_contexts()
@@ -137,9 +122,7 @@ pub(super) async fn handle(
     };
     let locale = &access.guild.preferred_locale;
     let delivery = CommandDelivery::Prefix(message);
-    let tail = group_leaf.map_or(tail, |end| &tail[end..]);
-    let parsed = tokenize(tail).and_then(|words| parse_options(&definition.options, &words));
-    let options = match parsed {
+    let options = match arguments.parse(&definition.options) {
         Ok(options) => options,
         Err(_) => {
             return delivery
@@ -169,18 +152,81 @@ pub(super) async fn handle(
         user: &message.author,
         locale,
         options,
-        module_id: &module_id,
-        definition: &definition,
+        route: &route,
     };
     match invoke_lua_command(ctx, state, input).await? {
         LuaCommandResult::Denied(reason) => delivery.reply(ctx, &reason, true).await,
         LuaCommandResult::Actions(actions) => {
             executor::run_command_actions(
-                ctx, state, &delivery, &module_id, &origin, &actions, None,
+                ctx,
+                state,
+                &delivery,
+                route.module_id(),
+                &origin,
+                &actions,
+                None,
             )
             .await
         }
     }
+}
+
+enum PrefixArguments<'a> {
+    Manifest(&'a str),
+    NoctisReminder(&'a str),
+}
+
+impl PrefixArguments<'_> {
+    fn parse(self, definitions: &[LuaCommandOption]) -> Result<Value> {
+        match self {
+            Self::Manifest(input) => parse_options(definitions, &tokenize(input)?),
+            Self::NoctisReminder(input) => {
+                ensure!(
+                    matches!(definitions, [when, message, mention]
+                        if when.name == "when" && when.kind == LuaOptionKind::String
+                            && message.name == "message" && message.kind == LuaOptionKind::String
+                            && mention.name == "mention" && mention.kind == LuaOptionKind::Boolean),
+                    "unsupported reminder options"
+                );
+                let words = tokenize(input)?;
+                let (seconds, message) = words.split_first().context("missing delay")?;
+                let seconds = seconds.parse::<u64>()?;
+                ensure!(
+                    seconds > 0 && !message.is_empty(),
+                    "expected seconds and a message"
+                );
+                let arguments = [format!("{seconds}s"), message.join(" "), "true".to_owned()];
+                parse_options(definitions, &arguments)
+            }
+        }
+    }
+}
+
+async fn resolve_route<'a>(
+    scripts: &LuaEngine,
+    root: &str,
+    tail: &'a str,
+) -> Option<(LuaCommandRoute, PrefixArguments<'a>)> {
+    let leaf_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+    let leaf = tail[..leaf_end].to_ascii_lowercase();
+    if let Some(route) = scripts.command_route(root, Some(&leaf), true).await {
+        let arguments = if route.definition().slash_group.is_some() {
+            &tail[leaf_end..]
+        } else {
+            tail
+        };
+        return Some((route, PrefixArguments::Manifest(arguments)));
+    }
+    if let Some(route) = scripts.command_route(root, None, true).await {
+        return Some((route, PrefixArguments::Manifest(tail)));
+    }
+    if root == "remindme" {
+        let route = scripts.command_route("remind", None, true).await?;
+        if route.module_id() == "scheduler" && route.definition().name == "remind" {
+            return Some((route, PrefixArguments::NoctisReminder(tail)));
+        }
+    }
+    None
 }
 
 pub(super) async fn guild_channel(
@@ -460,6 +506,70 @@ mod tests {
         assert!(!is_enabled(&storage, "43").await.unwrap());
         set_enabled(&storage, "42", "44", false).await.unwrap();
         assert!(!is_enabled(&storage, "42").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn bundled_reminder_resolves_and_emits_the_same_action_for_both_surfaces() {
+        use crate::lua::{LuaAction, LuaExecutionContext, LuaLimits};
+
+        let scripts = LuaEngine::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"),
+            LuaLimits {
+                memory_bytes: 8 * 1024 * 1024,
+                instruction_limit: 250_000,
+                hook_granularity: 1000,
+            },
+        )
+        .unwrap();
+        let definitions = scripts.slash_command_definitions().await;
+        assert!(definitions.len() <= crate::discord::commands::MAX_LUA_COMMANDS);
+        let (prefix, arguments) = resolve_route(&scripts, "remindme", "90 check the oven")
+            .await
+            .unwrap();
+        let slash = scripts.command_route("remind", None, false).await.unwrap();
+        assert_eq!(prefix.module_id(), slash.module_id());
+        assert_eq!(prefix.definition().name, slash.definition().name);
+
+        let expected = json!({"when": "90s", "message": "check the oven", "mention": true});
+        let parsed = arguments.parse(&prefix.definition().options).unwrap();
+        assert_eq!(parsed, expected);
+        assert!(
+            PrefixArguments::NoctisReminder("0 test")
+                .parse(&prefix.definition().options)
+                .is_err()
+        );
+        assert!(
+            PrefixArguments::NoctisReminder("90")
+                .parse(&prefix.definition().options)
+                .is_err()
+        );
+        let context = |options| LuaExecutionContext {
+            guild_id: Some("42".to_owned()),
+            channel_id: "43".to_owned(),
+            user_id: "44".to_owned(),
+            user_name: "test".to_owned(),
+            member_roles: Vec::new(),
+            member_permissions: "0".to_owned(),
+            locale: "en".to_owned(),
+            options,
+            config: prefix.default_config(),
+        };
+        let prefix_actions = scripts
+            .execute_routed_command(&prefix, context(parsed))
+            .await
+            .unwrap();
+        let slash_actions = scripts
+            .execute_routed_command(&slash, context(expected))
+            .await
+            .unwrap();
+        assert!(matches!(
+            prefix_actions.as_slice(),
+            [LuaAction::Scheduler { .. }]
+        ));
+        assert_eq!(
+            serde_json::to_value(prefix_actions).unwrap(),
+            serde_json::to_value(slash_actions).unwrap(),
+        );
     }
 
     #[test]

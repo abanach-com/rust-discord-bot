@@ -124,6 +124,72 @@ and channel access before accepting a message command. Public replies go to the
 invoking channel. Private replies and denial messages go by DM to the invoker.
 A failed DM has no public fallback.
 
+### Noctis migration coverage
+
+The local Noctis source registers 143 distinct Lua command names through
+`bot.command` and `rev:command`. Its C++ host provides ten additional names,
+and `slashsync` registers `ping`, `status` and `tasks` as slash commands.
+Guild-defined custom commands are data and are outside the static count.
+
+The bundled registry has 86 Lua slash roots before the five Rust commands are
+added. The table records the Lua names found in the Noctis source. The middle
+column identifies direct name matches. Review those matches for argument,
+authorization and behavior parity before enabling the bridge on migrated
+guilds. For example, Noctis `coinflip` stakes coins, while RustyBot's
+`/coinflip` is a free game. Likewise, Noctis `!ticket` opens directly,
+while RustyBot `/ticket open` requires a subcommand.
+
+| Noctis package | Name also present in the bundled RustyBot registry | Other legacy Lua names |
+| --- | --- | --- |
+| admin | — | moduleconfig, whoami |
+| ai | ai | resetai |
+| community | giveaway, rep, starboard, suggest | builds, card, comhelp, cominfo, guide, lfg, news, poll, pomocni, poradnik, ranking, reminder, rephistory, reptop, tierlist, tierlisty, tophelpers |
+| core | ping | echo |
+| custom_commands | — | autoresponse, cmd |
+| economy | balance, coinflip, daily, economy, pay | baltop, cf, coins, coinstats, deposit, eco, ecohelp, ecoinfo, ecostats, history, richest, rob, steal, transactions, withdraw, work |
+| interactions | — | slashsync |
+| levels | leaderboard, rank | levelhelp, levelinfo, levelreward, levelsettings, levelstats, xpadd, xpreset, xpstats |
+| logging | — | logchannel, modlog |
+| memberlinks | links | — |
+| moderation | case, kick, warn | automod, ban, casestats, clearwarnings, lock, modhelp, modinfo, modstats, purge, roleadd, roleremove, slowmode, softban, timeout, unban, unlock, untimeout, warnings |
+| modmail | — | modmail |
+| noctis | apply, games | applications, approve, eventcreate, events, noctis, profile, reject, signup, squadcreate, squadjoin, squads |
+| poe_economy | — | league, poehelp, poeinfo, price, trend, watchlist, wtb, wts |
+| poe_planner | — | pob |
+| policy | — | commandallow, commanddeny, cooldown |
+| privacy | — | privacy |
+| reaction_roles | — | rradd, rrpanel, rrremove, verifyrole |
+| roles | role | — |
+| scheduler | — | remindme, runtasks, saylater, tasks |
+| social | — | feed, twitchalert, youtubealert |
+| tempvoice | — | tempvoice, voice, voiceinterface |
+| threads | — | thread |
+| tickets | ticket | claim, close, supportstats, tickethelp, ticketinfo, ticketpanel, ticketsetup, ticketstats |
+| verification | — | verifypanel |
+| webhooks | — | webhook |
+| welcome | — | autorole, goodbye, welcome, welcometest |
+
+`/ping` and `!ping` reach the bundled core callback. `!remindme <seconds>
+<message>` adapts to the bundled `/remind` callback with the same
+`scheduler/remind` policy resource and scheduler action, subject to RustyBot's
+minimum and maximum delay, quota and author-mention settings. The adapter
+accepts whole positive seconds. Prefix invocations and slash invocations
+share the canonical command quota. Retarget migrated policy rows for legacy
+aliases to the canonical resource before enabling the bridge.
+
+The ten Noctis host names are `help`, `scripts`, `status`, `metrics`,
+`reloadscripts`, `reloadlua`, `loadscript`, `unloadscript`, `loadlua` and
+`unloadlua`. RustyBot's reserved `/help` closes a Help Forum post. The
+Noctis host's privileged script-management commands require a separate
+administrative workflow.
+
+Use M-03 for stored policies and domain data, M-04 for PoE and PoB commands,
+M-05 for TempVoice, ProBot logging, Modmail, Blessing and community handlers,
+and M-08 for a Discord rehearsal. Each domain manifest must declare and
+register its own routes before the bridge can dispatch them. Review the
+remaining platform, moderation and other legacy commands against the
+matching typed host contracts before cutover.
+
 ### Installation and interaction contexts
 
 The default is guild installation and guild interaction. `integration_types` supports `guild` and `user`; `contexts` supports `guild`, `bot_dm` and `private_channel`. Private-channel interaction requires user installation. Deprecated `dm_permission` cannot be combined with `contexts`. See [the full context rules](lua/manifests.md) for registration differences and validation.
@@ -326,6 +392,13 @@ payloads, and Discord mentions are disabled on generated messages.
 The host also exposes global `t`; there is no global `translate`. See [helpers and translations](lua/helpers-i18n.md) for complete argument rules, locale fallback and catalogue loading. Catalogues load once per process; command descriptions are localized, while command names are not automatically localized by this snapshot.
 
 ## Sandbox
+
+Before deserializing a Lua manifest, the host enforces depth 32 from the root,
+16,384 visited values and 128 KiB of string data. Keys and each occurrence of
+a shared table count toward those limits. A failed reload keeps the previous
+registry. A command admitted by the old registry can use only its authorized
+module revision. An invocation still queued when that revision is replaced
+returns a command-unavailable response.
 
 The host removes `collectgarbage`, `coroutine`, `debug`, `dofile`, `io`, `load`, `loadfile`, `loadstring`, `os`, `package`, `pcall`, `print`, `require`, `warn`, and `xpcall`, and limits VM resources. Standard Lua `print` and `warn` cannot write to host stdout or warning streams; diagnose expected validation errors by returning ephemeral `reply` actions or bounded `audit` actions (`audit` is subject to retention, 64-key / 16 KiB limits, and never include secrets or private user data), or let unexpected runtime failures propagate to Rust as `LuaEngineError::Runtime`. Default budgets are 8 MiB and 500,000 instructions with a hook every 1,000 instructions. These are not an elapsed-time deadline. See [security and errors](lua/security-errors.md) for exact environment settings and failure behavior.
 

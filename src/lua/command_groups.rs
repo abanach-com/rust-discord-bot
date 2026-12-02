@@ -241,12 +241,12 @@ mod tests {
             ("voiceinterface", None, true),
             ("vpanel", None, true),
         ] {
-            let (module, command) = engine
+            let route = engine
                 .command_route(root, subcommand, prefix)
                 .await
                 .unwrap();
-            assert_eq!(module, "tempvoice");
-            assert_eq!(command.name, "voiceinterface");
+            assert_eq!(route.module_id(), "tempvoice");
+            assert_eq!(route.definition().name, "voiceinterface");
             let input = LuaExecutionContext {
                 guild_id: Some("42".to_owned()),
                 channel_id: "43".to_owned(),
@@ -258,10 +258,7 @@ mod tests {
                 options: json!({"room":"test"}),
                 config: json!({}),
             };
-            let actions = engine
-                .execute_command(&module, &command.name, input)
-                .await
-                .unwrap();
+            let actions = engine.execute_routed_command(&route, input).await.unwrap();
             assert!(
                 matches!(actions.as_slice(), [LuaAction::Reply { content, .. }] if content == "voiceinterface:test")
             );

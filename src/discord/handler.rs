@@ -21,7 +21,10 @@ use serenity::{
 
 use crate::{
     AppState,
-    lua::{LuaAction, LuaCommandDefinition, LuaEventContext, LuaExecutionContext},
+    lua::{
+        LuaAction, LuaCommandDefinition, LuaCommandRoute, LuaEngineError, LuaEventContext,
+        LuaExecutionContext,
+    },
 };
 
 use super::{
@@ -1423,32 +1426,29 @@ const fn is_thread_channel_type(kind: serenity::all::ChannelType) -> bool {
 }
 
 async fn resolve_thread_parent_id(
-    ctx: &serenity::client::Context,
-    guild_id: serenity::all::GuildId,
-    channel_id: serenity::all::ChannelId,
-) -> Option<String> {
-    if let Some(guild) = ctx.cache.guild(guild_id) {
-        if let Some(ch) = guild.channels.get(&channel_id) {
-            if is_thread_channel_type(ch.kind) {
-                return ch.parent_id.map(|p| p.get().to_string());
-            }
-            return None;
+    ctx: &Context,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+) -> anyhow::Result<Option<String>> {
+    let cached = ctx.cache.guild(guild_id).and_then(|guild| {
+        guild
+            .channels
+            .get(&channel_id)
+            .or_else(|| guild.threads.iter().find(|thread| thread.id == channel_id))
+            .map(|channel| (channel.kind, channel.parent_id))
+    });
+    let (kind, parent_id) = match cached {
+        Some(channel) => channel,
+        None => {
+            let channel = prefix::guild_channel(&ctx.http, guild_id, channel_id).await?;
+            (channel.kind, channel.parent_id)
         }
-        if let Some(th) = guild.threads.iter().find(|t| t.id == channel_id) {
-            if is_thread_channel_type(th.kind) {
-                return th.parent_id.map(|p| p.get().to_string());
-            }
-            return None;
-        }
+    };
+    if is_thread_channel_type(kind) {
+        let parent = parent_id.ok_or_else(|| anyhow::anyhow!("thread parent is unavailable"))?;
+        return Ok(Some(parent.to_string()));
     }
-    if let Ok(ch) = ctx.http.get_channel(channel_id).await
-        && let Some(gc) = ch.guild()
-        && gc.guild_id == guild_id
-        && is_thread_channel_type(gc.kind)
-    {
-        return gc.parent_id.map(|p| p.get().to_string());
-    }
-    None
+    Ok(None)
 }
 
 async fn command_denial(
@@ -1493,31 +1493,36 @@ async fn command_denial(
     if let Some(guild_id) = origin.guild_id {
         let guild_id_str = guild_id.get().to_string();
 
+        let unavailable =
+            || "Server context for access policy is temporarily unavailable.".to_owned();
         let (is_guild_owner, roles_with_pos, voice_channel_id) = {
-            let guild = ctx.cache.guild(guild_id);
-            let owner = guild.as_ref().is_some_and(|guild| guild.owner_id == user);
+            let Some(guild) = ctx.cache.guild(guild_id) else {
+                return Some(unavailable());
+            };
             let roles = origin
                 .actor_roles
                 .iter()
                 .map(|id| {
-                    let position = guild
-                        .as_ref()
-                        .and_then(|guild| guild.roles.get(id))
-                        .map_or(0, |role| i64::from(role.position));
-                    (id.to_string(), position)
+                    let role = guild.roles.get(id)?;
+                    Some((id.to_string(), i64::from(role.position)))
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>();
+            let Some(roles) = roles else {
+                return Some(unavailable());
+            };
             let voice = guild
-                .as_ref()
-                .and_then(|guild| guild.voice_states.get(&user))
+                .voice_states
+                .get(&user)
                 .and_then(|state| state.channel_id)
                 .map(|channel| channel.to_string());
-            (owner, roles, voice)
+            (guild.owner_id == user, roles, voice)
         };
         let is_administrator = origin
             .actor_permissions
             .contains(Permissions::ADMINISTRATOR);
-        let thread_parent_id = resolve_thread_parent_id(ctx, guild_id, channel).await;
+        let Ok(thread_parent_id) = resolve_thread_parent_id(ctx, guild_id, channel).await else {
+            return Some(unavailable());
+        };
         let policy_ctx = crate::policy::PolicyContext {
             guild_id: guild_id_str.clone(),
             user_id: user_id.clone(),
@@ -1612,7 +1617,7 @@ async fn execute_command_inner(
     }
 
     let branch = only_slash_branch(&command.data.options);
-    let Some((module_id, definition)) = state
+    let Some(route) = state
         .scripts
         .command_route(name, branch.map(|option| option.name.as_str()), false)
         .await
@@ -1626,7 +1631,17 @@ async fn execute_command_inner(
         )
         .await;
     };
-    let options = if definition.slash_group.is_some() {
+    let options = if route.definition().slash_group.is_some() {
+        if command.guild_id.is_none() || command.member.is_none() {
+            return respond_or_edit(
+                ctx,
+                command,
+                deferred,
+                responded,
+                &crate::translations::t(&command.locale, "system.command_unavailable"),
+            )
+            .await;
+        }
         let Some(CommandDataOptionValue::SubCommand(options)) = branch.map(|branch| &branch.value)
         else {
             anyhow::bail!("invalid grouped slash command payload");
@@ -1641,8 +1656,7 @@ async fn execute_command_inner(
         user: &command.user,
         locale: &command.locale,
         options,
-        module_id: &module_id,
-        definition: &definition,
+        route: &route,
     };
     match invoke_lua_command(ctx, state, invocation).await? {
         LuaCommandResult::Denied(reason) => {
@@ -1655,7 +1669,7 @@ async fn execute_command_inner(
                 ctx,
                 state,
                 command,
-                &module_id,
+                route.module_id(),
                 &actions,
                 is_deferred,
             )
@@ -1683,8 +1697,7 @@ pub(super) struct LuaInvocation<'a> {
     pub user: &'a User,
     pub locale: &'a str,
     pub options: Value,
-    pub module_id: &'a str,
-    pub definition: &'a LuaCommandDefinition,
+    pub route: &'a LuaCommandRoute,
 }
 
 pub(super) enum LuaCommandResult {
@@ -1715,13 +1728,11 @@ pub(super) async fn invoke_lua_command(
         user,
         locale,
         options,
-        module_id,
-        definition,
+        route,
     } = input;
+    let module_id = route.module_id();
+    let definition = route.definition();
     let deny = |key| LuaCommandResult::Denied(crate::translations::t(locale, key));
-    let Some(manifest) = state.scripts.manifest(module_id).await else {
-        return Ok(deny("system.module_not_loaded"));
-    };
     let guild_id = origin.guild_id.map(|id| id.to_string());
     let settings = match guild_id.as_deref() {
         Some(id) => state.storage.get_module_settings(id, module_id).await?,
@@ -1730,7 +1741,7 @@ pub(super) async fn invoke_lua_command(
 
     let config = match settings {
         Some(settings) if settings.enabled => settings.config,
-        None if manifest.default_enabled => state.scripts.default_config(module_id).await,
+        None if route.default_enabled() => route.default_config(),
         _ => return Ok(deny("system.module_disabled")),
     };
 
@@ -1769,10 +1780,11 @@ pub(super) async fn invoke_lua_command(
         .fetch_add(1, Ordering::Relaxed);
     match state
         .scripts
-        .execute_command(module_id, &definition.name, execution_context)
+        .execute_routed_command(route, execution_context)
         .await
     {
         Ok(actions) => Ok(LuaCommandResult::Actions(actions)),
+        Err(LuaEngineError::CommandChanged) => Ok(deny("system.command_unavailable")),
         Err(err) if err.is_busy() => {
             state
                 .metrics
@@ -1924,7 +1936,20 @@ async fn handle_policy_builtin_command(
             }
         }
 
-        let thread_parent_id = resolve_thread_parent_id(ctx, guild_id, command.channel_id).await;
+        let thread_parent_id =
+            match resolve_thread_parent_id(ctx, guild_id, command.channel_id).await {
+                Ok(parent) => parent,
+                Err(_) => {
+                    return respond_or_edit(
+                        ctx,
+                        command,
+                        deferred,
+                        responded,
+                        "Server context for access policy is temporarily unavailable.",
+                    )
+                    .await;
+                }
+            };
 
         let policy_ctx = crate::policy::PolicyContext {
             guild_id: guild_id_str.clone(),

@@ -21,6 +21,7 @@ mod tickets;
 pub use afk::AfkOperation;
 pub use birthdays::BirthdayOperation;
 pub use economy::EconomyOperation;
+pub(crate) use engine::LuaCommandRoute;
 pub use engine::{LuaEngine, LuaEngineError, LuaLimits};
 pub use events::EventVoiceQueueOperation;
 pub use giveaway::GiveawayOperation;
