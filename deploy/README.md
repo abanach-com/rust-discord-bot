@@ -37,7 +37,7 @@ Install the service and timer files into `/etc/systemd/system`, then run
 
 ```sh
 mount_instance=$(systemd-escape --path /srv/rustybot-data)
-systemctl enable --now "rustybot-vps@$mount_instance.service"
+# Use the cutover procedure below for the first live start.
 ```
 
 Use this unit for startup and restart. It binds the stack lifecycle to the
@@ -80,6 +80,67 @@ knowledge updater receives the writable PoEDB and PoE data directories.
 Both programs run with UID/GID 10001 and an empty supplementary group list.
 The job exits with an error if either updater fails.
 
+## Cutover and rollback
+
+Rehearse the full procedure on isolated instances before the maintenance
+window. Record the release, source snapshot, per-dataset counts and
+checksums, and the old and new Nginx routes in the private operations log.
+
+1. Restore a recent MariaDB backup to a private fixture or staging server.
+   Apply the reviewed PostgreSQL migrations to an isolated target. Run
+   the integrated importer in dry-run mode, then apply twice and verify
+   counts and checksums after both runs. Include deferred datasets,
+   encryption, retention and media references in the acceptance review.
+   A dry run of a partial importer does not clear the remaining datasets.
+2. Stage the reviewed images and Nginx configuration. Run the offline
+   RustyBot readiness check, verify the mounted storage and rehearse
+   the media copy. For example, preview a copy with
+   `rsync -ani -- "$legacy_media/" "$staged_media/"`. Compare file
+   counts and hashes and retain the legacy media. Keep production
+   Discord credentials out of this rehearsal.
+3. At the start of maintenance, block incoming dashboard writes. Pause
+   the legacy watchdog, scheduled jobs and all other writers that can
+   restart Noctis or modify its data. Record their boot enablement and
+   disable automatic legacy startup. Stop the Noctis bot and confirm
+   its Discord process has exited. Preserve MariaDB and the old
+   configuration, and keep the frozen source readable for ETL.
+4. Take and verify the final legacy backup. Apply the last database
+   changes with the reviewed final-sync procedure for the frozen source.
+   Run the final media copy and repeat the dataset, checksum and media
+   verification. Abort the handoff if any acceptance check fails.
+5. Start `rustybot-vps@$mount_instance.service`. Check the local
+   `/health/ready` endpoint and the Compose health state. Install the
+   prepared Nginx route with an atomic rename within its configuration
+   filesystem. Run `nginx -t` and restore the old route if validation
+   fails. Reload only after validation succeeds and confirm HTTPS readiness.
+   Verify the agreed Discord and dashboard smoke tests before opening
+   the dashboard for writes. Track new Discord writes from the moment
+   the bot connects.
+6. Enable the RustyBot stack at boot and start its timers only after
+   accepting the handoff. Keep the legacy startup disabled throughout
+   the soak. Retain the old services, media, backups and Nginx route.
+
+If the handoff fails, put the dashboard back into maintenance and stop
+RustyBot writes. If the new service already accepted writes, preserve its
+database and media and reconcile those writes before reopening Noctis.
+The importer is forward-only. A service rollback does not replay target
+writes to MariaDB.
+
+Keep MariaDB available while restoring the previous Nginx route. Validate
+the route with `nginx -t` and reload while the maintenance gate is still
+in place. Stop the RustyBot timers if enabled. Restart the legacy bot
+using the installed rollback helper:
+
+```sh
+bash deploy/rollback-noctis.sh "$data_mount" "$legacy_bot_unit"
+```
+
+The helper disables RustyBot startup, stops its systemd stack and checks
+the local Docker daemon for surviving RustyBot bot containers. It starts
+Noctis only after those checks pass. Confirm legacy Discord, MariaDB and
+the HTTPS dashboard before reopening traffic. Restore the legacy
+watchdog and timer enablement after the checks pass.
+
 ## Local validation
 
 Use disposable data and configure the bot with `OFFLINE_MODE=true`. Run
@@ -93,3 +154,18 @@ mounted. Confirm `/health/ready`, query a test row and read a media file
 written before restart. Stop the unit and remove the test mount. A start
 attempt with the mount unavailable must fail. Confirm the underlying root
 directory remains empty and the stack starts again after remount.
+
+Run the isolated backup and rollback regressions on a disposable Linux host:
+
+```sh
+bash tests/vps-rollback.sh
+sudo bash tests/vps-backup-rehearsal.sh
+```
+
+The backup test uses the VPS Compose PostgreSQL service, a private tmpfs
+mount, and synthetic rows. It restores to an empty database with
+`pg_restore --single-transaction --exit-on-error`, verifies values and
+constraints, and checks that a failed dump publishes no new archive.
+Set `REHEARSAL_BOT_IMAGE` to a preloaded RustyBot image to also exercise
+offline startup, readiness and persistence across a stack restart.
+The rollback test uses local doubles for systemd and Docker.
