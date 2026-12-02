@@ -1,0 +1,12 @@
+{
+  "table": "member_xp",
+  "row": {
+    "guild_id": "18446744073709551615",
+    "user_id": "18446744073709551614",
+    "text_xp": 125,
+    "voice_xp": 45,
+    "level": 1,
+    "message_count": 4,
+    "voice_seconds": 90
+  }
+}
