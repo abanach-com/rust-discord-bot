@@ -34,6 +34,7 @@ async fn blessing_reserves_once_and_reconciles_across_a_day_and_reconnect() {
     let now = "2026-03-29T19:37:05Z".parse().unwrap();
     let (day, _, next_run_at) = calendar(&config, now).unwrap();
     let occurrence = Occurrence {
+        bot_id: UserId::new(91),
         due_at,
         day,
         now,
@@ -74,7 +75,9 @@ async fn blessing_reserves_once_and_reconciles_across_a_day_and_reconnect() {
     };
     db.close().await;
     assert_eq!(
-        prior_outcome(&other, due_at).await.unwrap(),
+        prior_outcome(&other, &config.guild_id, due_at)
+            .await
+            .unwrap(),
         Some(BlessingOutcome::NeedsReconciliation)
     );
     assert_eq!(
@@ -88,7 +91,9 @@ async fn blessing_reserves_once_and_reconciles_across_a_day_and_reconnect() {
     let runs = tokio::join!(finalize(&other, key, now), finalize(&other, key, now));
     assert_ne!(runs.0.unwrap(), runs.1.unwrap());
     assert_eq!(
-        prior_outcome(&other, due_at).await.unwrap(),
+        prior_outcome(&other, &config.guild_id, due_at)
+            .await
+            .unwrap(),
         Some(BlessingOutcome::Complete { next_run_at })
     );
     let totals: (i64, i64, String) = sqlx::query_as(

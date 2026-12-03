@@ -14,6 +14,7 @@ use crate::datetime::Timestamp;
 
 use super::{noctis_community::snowflake, noctis_xp};
 
+pub(crate) use blessing::confirm_blessing;
 pub use blessing::{BlessingOutcome, reconcile_blessing};
 
 /// Discord state for a running client. The scheduler must supply a client
@@ -21,17 +22,45 @@ pub use blessing::{BlessingOutcome, reconcile_blessing};
 pub struct CommunityDiscord<'a> {
     pub cache: &'a Cache,
     pub http: &'a Http,
-    pub shards: &'a ShardManager,
+    gateway: Gateway<'a>,
 }
 
-impl CommunityDiscord<'_> {
+enum Gateway<'a> {
+    Live(&'a ShardManager),
+    #[cfg(test)]
+    Fixture(&'a std::sync::atomic::AtomicBool),
+}
+
+impl<'a> CommunityDiscord<'a> {
+    pub(crate) fn new(cache: &'a Cache, http: &'a Http, shards: &'a ShardManager) -> Self {
+        Self {
+            cache,
+            http,
+            gateway: Gateway::Live(shards),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_fixture(
+        cache: &'a Cache,
+        http: &'a Http,
+        connected: &'a std::sync::atomic::AtomicBool,
+    ) -> Self {
+        Self {
+            cache,
+            http,
+            gateway: Gateway::Fixture(connected),
+        }
+    }
+
     pub async fn daily_blessing(
         &self,
         pool: &sqlx::PgPool,
+        guild: &str,
         due_at: Timestamp,
         now: Timestamp,
     ) -> Result<BlessingOutcome> {
-        blessing::run(self, pool, due_at, now).await
+        blessing::run(self, pool, guild, due_at, now).await
     }
 
     /// The caller commits both this effect and the next runtime deadline in
@@ -40,47 +69,57 @@ impl CommunityDiscord<'_> {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         kind: VoiceTick,
+        guild: &str,
     ) -> Result<()> {
         self.ensure_ready().await?;
-        let mut guilds = self.cache.guilds();
-        guilds.sort_unstable();
-        for guild in guilds {
-            let occupants = {
-                let Some(live) = self.cache.guild(guild) else {
-                    continue;
-                };
-                noctis_xp::live_occupants(&live)
-            };
-            apply_voice(tx, kind, &guild.to_string(), &occupants).await?;
-        }
-        Ok(())
+        let occupants = {
+            let id = serenity::all::GuildId::new(snowflake(guild)?);
+            let live = self
+                .cache
+                .guild(id)
+                .ok_or_else(|| anyhow::anyhow!("voice guild cache unavailable"))?;
+            noctis_xp::live_occupants(&live)
+        };
+        apply_voice(tx, kind, guild, &occupants).await
     }
 
-    async fn ensure_ready(&self) -> Result<()> {
-        let count = self.cache.shard_count();
-        let runners = self.shards.runners.lock().await;
+    pub(crate) async fn ensure_ready(&self) -> Result<()> {
+        let connected = match self.gateway {
+            Gateway::Live(shards) => {
+                let count = self.cache.shard_count();
+                let runners = shards.runners.lock().await;
+                count > 0
+                    && (0..count).all(|id| {
+                        runners
+                            .get(&ShardId(id))
+                            .is_some_and(|runner| runner.stage == ConnectionStage::Connected)
+                    })
+            }
+            #[cfg(test)]
+            Gateway::Fixture(connected) => connected.load(std::sync::atomic::Ordering::SeqCst),
+        };
         ensure!(
-            count > 0
-                && (0..count).all(|id| runners
-                    .get(&ShardId(id))
-                    .is_some_and(|runner| runner.stage == ConnectionStage::Connected))
-                && self.cache.unavailable_guilds().iter().next().is_none(),
+            connected && self.cache.unavailable_guilds().iter().next().is_none(),
             "Discord gateway state is not ready"
         );
         Ok(())
     }
 
     async fn channel(&self, guild: &str, channel: &str) -> Result<GuildChannel> {
-        let channel = self.http.get_channel(snowflake(channel)?.into()).await?;
-        let Channel::Guild(channel) = channel else {
-            anyhow::bail!("expected a Discord guild channel");
-        };
-        ensure!(
-            channel.guild_id.get() == snowflake(guild)?,
-            "Discord channel is outside the configured guild"
-        );
-        Ok(channel)
+        verified_channel(self.http, guild, channel).await
     }
+}
+
+async fn verified_channel(http: &Http, guild: &str, channel: &str) -> Result<GuildChannel> {
+    let channel = http.get_channel(snowflake(channel)?.into()).await?;
+    let Channel::Guild(channel) = channel else {
+        anyhow::bail!("expected a Discord guild channel");
+    };
+    ensure!(
+        channel.guild_id.get() == snowflake(guild)?,
+        "Discord channel is outside the configured guild"
+    );
+    Ok(channel)
 }
 
 #[derive(Clone, Copy)]
@@ -138,14 +177,45 @@ pub(super) async fn native_owns<'a>(
     Ok(sqlx::query_scalar(
         "SELECT NOT EXISTS (
              SELECT 1 FROM noctis_recurring_runtime r
-             JOIN noctis_recurring_schedules s USING (job_kind)
-             WHERE r.job_kind = $1 AND (s.guild_id IS NULL OR s.guild_id = $2)
+             WHERE r.job_kind = $1 AND r.scope_guild_id = $2
          )",
     )
     .bind(kind)
     .bind(guild)
     .fetch_one(executor)
     .await?)
+}
+
+/// Serialize activation against the old writer for that kind. Holding a
+/// shared transaction lock until the native effect ends closes the handoff race.
+pub(super) async fn native_gate(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    guild: &str,
+) -> Result<bool> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('noctis:takeover:' || $1 || ':' || $2, 0))",
+    )
+    .bind(kind)
+    .bind(guild)
+    .execute(&mut **tx)
+    .await?;
+    native_owns(&mut **tx, kind, guild).await
+}
+
+pub(crate) async fn lock_takeover(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    guild: &str,
+) -> Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('noctis:takeover:' || $1 || ':' || $2, 0))",
+    )
+    .bind(kind)
+    .bind(guild)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

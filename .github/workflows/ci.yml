@@ -106,7 +106,7 @@ jobs:
           for fixture in m02_parity_fixture m04_fixture m05_community_fixture m06_fixture; do
             createdb --host 127.0.0.1 --username zuckerbot --template zuckerbot_migration_check "$fixture"
           done
-          for fixture in noctis_parity m02_recurring_fixture m05_recurring_fixture; do
+          for fixture in noctis_parity m02_recurring_fixture m02_runtime_fixture m05_recurring_fixture; do
             createdb --host 127.0.0.1 --username zuckerbot "$fixture"
           done
           psql --host 127.0.0.1 --port 5432 --username zuckerbot --dbname template1 --set ON_ERROR_STOP=1 -c "DROP DATABASE zuckerbot_migration_check;"
@@ -136,9 +136,11 @@ jobs:
       - name: Verify recurring workers and Discord delivery reconciliation
         env:
           M02_RECURRING_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m02_recurring_fixture
+          M02_RUNTIME_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m02_runtime_fixture
           M05_RECURRING_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m05_recurring_fixture
         run: |
           cargo test --locked --all-features --lib recurring_workers_preserve_schedule_across_failure_and_restart -- --ignored
+          cargo test --locked --all-features --lib live_supervisor_recovers_scoped_community_and_economy -- --ignored
           cargo test --locked --all-features --lib discord::noctis_recurring:: -- --include-ignored --test-threads=1
 
       - name: Exercise portal and Marketplace HTTP routes against PostgreSQL

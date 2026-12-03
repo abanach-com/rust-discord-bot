@@ -390,7 +390,10 @@ pub(super) async fn component(
 pub(super) async fn cleanup(ctx: &Context, pool: &PgPool, scope: Option<GuildId>) -> Result<()> {
     for guild in guilds(ctx, scope) {
         let guild_key = guild.to_string();
-        if !super::noctis_recurring::native_owns(pool, "tempvoice_cleanup", &guild_key).await? {
+        let mut takeover = pool.begin().await?;
+        if !super::noctis_recurring::native_gate(&mut takeover, "tempvoice_cleanup", &guild_key)
+            .await?
+        {
             continue;
         }
         let occupied = match ctx.cache.guild(guild) {
@@ -429,6 +432,7 @@ pub(super) async fn cleanup(ctx: &Context, pool: &PgPool, scope: Option<GuildId>
                 tracing::warn!(%error, "TempVoice cleanup failed");
             }
         }
+        takeover.commit().await?;
     }
     Ok(())
 }

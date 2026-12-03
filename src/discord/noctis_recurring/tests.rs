@@ -60,8 +60,8 @@ async fn voice_effects_are_separate_and_commit_with_the_claim() {
          INSERT INTO noctis_recurring_schedules(legacy_id, job_kind, initial_run_at, attempt_count, max_attempts)
          VALUES (151, 'voice_xp_tick', '2026-03-28T20:20:00Z', 0, 3),
                 (152, 'voice_affinity_tick', '2026-03-28T20:20:00Z', 0, 3);
-         INSERT INTO noctis_recurring_runtime(job_kind, next_run_at)
-         SELECT job_kind, initial_run_at FROM noctis_recurring_schedules
+         INSERT INTO noctis_recurring_runtime(job_kind, next_run_at, scope_guild_id)
+         SELECT job_kind, initial_run_at, '5601' FROM noctis_recurring_schedules
          WHERE job_kind IN ('voice_xp_tick', 'voice_affinity_tick');",
     )
     .execute(&db).await.unwrap();
