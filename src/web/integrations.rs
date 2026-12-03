@@ -19,11 +19,12 @@ use crate::integrations::{
 use crate::storage::{
     AiGuildBudget, AiKnowledgeDocument, DEFAULT_MARKETPLACE_PAGE_LIMIT,
     DEFAULT_WORKFLOWS_PAGE_LIMIT, GamingHubGameStatus, GitHubDevopsMapping, IntegrationConnection,
-    IntegrationDeliveryLog, LinkedAccount, MarketplacePackagesPage, PluginGuildInstallation,
-    PluginMarketplacePackage, PluginMarketplaceRelease, SocialDraftApprovalError, SocialDraftsPage,
-    SocialPublicationDraft, SteamLfgInput, SteamLfgPost, SteamLfgValidationError, TelegramBridge,
-    UnresolvedPluginInstallation, WorkflowDefinition, WorkflowDefinitionsPage,
-    WorkflowStorageError, validate_marketplace_package_input, validate_steam_lfg_game_id,
+    IntegrationDeliveryLog, LinkedAccount, MarketplacePackagesPage, MarketplaceReleasesPage,
+    PluginGuildInstallation, PluginMarketplacePackage, PluginMarketplaceRelease,
+    SocialDraftApprovalError, SocialDraftsPage, SocialPublicationDraft, SteamLfgInput,
+    SteamLfgPost, SteamLfgValidationError, TelegramBridge, UnresolvedPluginInstallation,
+    WorkflowDefinition, WorkflowDefinitionsPage, WorkflowStorageError,
+    validate_marketplace_package_input, validate_steam_lfg_game_id,
 };
 
 use super::{
@@ -1578,23 +1579,24 @@ pub async fn get_marketplace_package_detail(
 pub async fn list_marketplace_package_releases(
     State(state): State<WebState>,
     Path(plugin_id): Path<String>,
-) -> Result<Json<Vec<PluginMarketplaceRelease>>, ApiError> {
-    let pkg = state
+    Query(query): Query<MarketplacePackagesQuery>,
+) -> Result<Json<MarketplaceReleasesPage>, ApiError> {
+    let limit = query.limit.unwrap_or(DEFAULT_MARKETPLACE_PAGE_LIMIT);
+    let release_page = state
         .app
         .storage
-        .get_marketplace_package(&plugin_id)
+        .list_marketplace_releases_page(&plugin_id, limit, query.cursor.as_deref())
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|error| {
+            let message = error.to_string();
+            if message.starts_with("Invalid marketplace release cursor") {
+                ApiError::bad_request(message)
+            } else {
+                ApiError::internal(message)
+            }
+        })?
         .ok_or_else(|| ApiError::not_found("Marketplace package not found"))?;
-
-    let releases = state
-        .app
-        .storage
-        .list_marketplace_releases(&pkg.plugin_id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    Ok(Json(releases))
+    Ok(Json(release_page))
 }
 
 pub async fn get_marketplace_package_release_detail(
@@ -1679,48 +1681,6 @@ pub async fn publish_marketplace_package(
     let (_, session) = authenticate(&state, &headers).await?;
     verify_csrf(&headers, &session)?;
 
-    // Point lookup for existing package (O(1), Issue #117, #404)
-    let existing = state
-        .app
-        .storage
-        .get_marketplace_package(&payload.plugin_id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    if let Some(existing) = existing {
-        if existing.author != session.user.id {
-            return Err(ApiError::forbidden(
-                "You cannot modify a package published by another author",
-            ));
-        }
-        if existing.version == payload.version {
-            return Err(ApiError::bad_request("Package version already exists"));
-        }
-    }
-
-    // Check if release already exists (Issue #407 immutable releases)
-    let release_exists = state
-        .app
-        .storage
-        .get_marketplace_release(&payload.plugin_id, &payload.version)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    if release_exists.is_some() {
-        return Err(ApiError::bad_request("Package version already exists"));
-    }
-
-    // Strict base64 decoding and hash verification (Issue #117)
-    if let Some(ref raw_b64) = payload.raw_content_base64 {
-        let bytes = decode_base64_strict(raw_b64)
-            .or_else(|_| hex::decode(raw_b64).map_err(|_| "Failed"))
-            .map_err(|_| ApiError::bad_request("Invalid base64 payload in raw_content_base64"))?;
-        if !verify_package_sha256(&bytes, &payload.sha256_hash) {
-            return Err(ApiError::bad_request(
-                "Package SHA-256 integrity verification failed",
-            ));
-        }
-    }
-
     let pkg = PluginMarketplacePackage {
         id: Uuid::new_v4(),
         plugin_id: payload.plugin_id,
@@ -1736,6 +1696,18 @@ pub async fn publish_marketplace_package(
     // Pre-validate in HTTP layer before storage
     if let Err(err_msg) = validate_marketplace_package_input(&pkg) {
         return Err(ApiError::bad_request(err_msg));
+    }
+
+    // Hash only after the metadata has passed the same validation used by both stores.
+    if let Some(raw) = &payload.raw_content_base64 {
+        let bytes = decode_base64_strict(raw)
+            .or_else(|_| hex::decode(raw).map_err(|_| "Failed"))
+            .map_err(|_| ApiError::bad_request("Invalid base64 payload in raw_content_base64"))?;
+        if !verify_package_sha256(&bytes, &pkg.sha256_hash) {
+            return Err(ApiError::bad_request(
+                "Package SHA-256 integrity verification failed",
+            ));
+        }
     }
 
     let saved = state
