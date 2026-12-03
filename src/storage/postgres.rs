@@ -585,6 +585,18 @@ impl PostgresStore {
     ) -> anyhow::Result<UserErasureReport> {
         let mut tx = self.pool.begin().await?;
 
+        // Serialize against replay so an older Noctis copy cannot reinsert erased archive data.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('rusty-discord-bot.noctis-etl', 0))",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO public.noctis_etl_seal (sealed) VALUES (true) ON CONFLICT DO NOTHING",
+        )
+        .execute(&mut *tx)
+        .await?;
+
         let deleted_progress =
             sqlx::query("DELETE FROM member_progress WHERE guild_id = $1 AND user_id = $2")
                 .bind(guild_id)

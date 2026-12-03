@@ -17,6 +17,9 @@ use sqlx::{
 };
 use uuid::Uuid;
 
+#[path = "fixtures/archive_media.rs"]
+mod archive_media;
+
 const SOURCE_VARIABLE: &str = "NOCTIS_FIXTURE_MYSQL_URL";
 const TARGET_VARIABLE: &str = "NOCTIS_FIXTURE_POSTGRES_URL";
 
@@ -73,6 +76,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         include_str!("network_source_fixture.sql"),
         include_str!("logging_source_fixture.sql"),
         include_str!("reference_source_fixture.sql"),
+        include_str!("archive_source_fixture.sql"),
     ]
     .into_iter()
     .flat_map(|fixture| fixture.split(';'))
@@ -97,6 +101,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     }
 
     let key = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
+    let archive_fixture = archive_media::ArchiveFixture::new();
     let run_with_urls = |arg: &str, source: &str, target: &str| {
         Command::new(env!("CARGO_BIN_EXE_noctis-migrator"))
             .arg(arg)
@@ -104,9 +109,11 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
             .env("TARGET_DATABASE_URL", target)
             .env("INTEGRATION_CREDENTIAL_KEY", &key)
             .env("INTEGRATION_CREDENTIAL_ACTIVE_KEY_ID", "v1")
+            .env("NOCTIS_ARCHIVE_MEDIA_ROOT", &archive_fixture.root)
+            .env("NOCTIS_ARCHIVE_MEDIA_MANIFEST", &archive_fixture.manifest)
             .output()
     };
-    let run = |arg| {
+    let run = |arg: &str| {
         run_with_urls(arg, &source_url, &target_url)
             .expect("run CLI with synthetic fixture configuration")
     };
@@ -144,7 +151,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     sqlx::query(
         "INSERT INTO archived_messages
          (id, guild_id, channel_id, message_id, author_id, content, embeds, created_at)
-         VALUES (4, 1101, 778, 883, 1111, 'Synthetic guild archive', '[{}]', UTC_TIMESTAMP())",
+         VALUES (4, 1101, 778, 883, 0, 'Synthetic archive without author', '[]', UTC_TIMESTAMP())",
     )
     .execute(&mut source)
     .await
@@ -251,6 +258,12 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     .execute(&mut source)
     .await
     .expect("grant fixture message preview count access");
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT SELECT ON {db}.archived_attachments TO {reader_account}"
+    )))
+    .execute(&mut source)
+    .await
+    .expect("grant fixture attachment scope access");
     let probes = sqlx::query(AssertSqlSafe(format!(
         "GRANT SELECT ON {db}.scheduled_tasks TO {reader_account}"
     )))
@@ -287,10 +300,16 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     }
 
     assert!(!run("--verify").status.success());
+    archive_fixture.assert_failed_replays(&target, &run).await;
     let apply = success(run("--apply"));
     assert!(apply.contains("member_xp_snapshots: 1001 rows imported and verified"));
-    assert!(apply.contains("1097 destination rows written"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 65);
+    assert!(apply.contains("1104 destination rows written"));
+    assert!(apply.contains(
+        "archive payloads: 2 verified, 1 differ from Discord's declared length, 2 updated"
+    ));
+    assert!(apply.contains("3 messages with replies or embeds, 1 fully represented, 1 unresolved replies, 1 unverified embeds"));
+    assert_eq!(count(&target, "noctis_etl_runs").await, 66);
+    archive_fixture.assert_checksums(&target).await;
     assert_log_excludes_values(&apply, &key);
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     assert_eq!(count(&target, "member_xp_details").await, 1);
@@ -514,7 +533,9 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     let repeat = success(run("--apply"));
     assert!(repeat.contains("0 destination rows written"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 130);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 132);
+    assert!(repeat.contains("2 verified, 1 differ from Discord's declared length, 0 updated"));
+    archive_fixture.assert_checksums(&target).await;
     success(run("--verify"));
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     let again: String = sqlx::query_scalar("SELECT token FROM webhook_registry")
@@ -564,6 +585,10 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert_eq!(found, None);
 
     let store = Storage::Postgres(PostgresStore::new(target.clone()));
+    archive_media::assert_archive_privacy(&store, &target, &guild_id).await;
+    let rejected = run("--apply");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("import is sealed"));
     assert_xp_snapshot_handoff(&store, &target, &target_url).await;
     let tiers = store
         .list_noctis_poe2_tiers("fixture-category")
@@ -827,7 +852,14 @@ async fn assert_reference_reads(store: &Storage, target: &PgPool, guild_id: &str
     assert!(expired["noctis_guild_message_cache"].is_empty());
     assert_eq!(store.expire_noctis_message_previews().await.unwrap(), 1);
     store.erase_guild_user_data(guild_id, "1111").await.unwrap();
-    assert_eq!(count(target, "archived_messages").await, 0);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM archived_messages WHERE message_id = '886')",
+        )
+        .fetch_one(target)
+        .await
+        .unwrap()
+    );
     let editor: Option<String> =
         sqlx::query_scalar("SELECT updated_by_user_id FROM cms_site_settings")
             .fetch_one(target)

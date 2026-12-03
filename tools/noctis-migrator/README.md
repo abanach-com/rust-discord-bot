@@ -116,20 +116,53 @@ this projection. Wire `Storage::expire_noctis_unscoped_archive`
 into the retention worker before activation. Export always filters expired
 rows even before physical cleanup.
 
-Plain guild archive rows go to the guild-scoped archive table using the
-same source deadline. A row is plain when neither reply field is present
-and its embed list is empty or absent. Everything outside that projection
-blocks apply. Message previews use `message_cache_days` from the same
-source retention task. Guild export returns metadata within the subject
-and expiry predicates. Call `Storage::expire_noctis_message_previews`
-from retention supervision. Preserve NULL expiry for Noctis policies
-without a time-based cutoff. Live archive consumers must treat that value
-as live until policy or an authorized deletion removes the record.
+Guild archive replay keeps the author's own message content and resolves replies
+only against a retained message in the same guild and channel whose author
+matches the recorded source author. The foreign key drops the reference on
+original-message deletion. The owner export resolves the original only when the
+verified session owns both messages. Embedded bodies, external previews, and
+unresolved reply identifiers are excluded. Retained rows keep a reply status
+and an embed-presence flag. The CLI reports overlapping counts for unresolved
+replies and unverified embeds without reporting identifiers.
+
+Guild message previews use the original `message_cache_days` deadline. The
+guild archive sweep uses original message and media deadlines. A media row
+expires at the earlier of its own deadline and its parent's deadline. Reader
+methods filter expired rows even before the sweep. Guild/account privacy exports
+do not include underlying paths or hashes. The owner's separate attachment
+read returns the exact bytes as a private download. Storage uses a separate
+copy per attachment authorization record, so erasure cannot remove a different
+author's copy even when the frozen source files share an inode. Cascades erase
+the bytes with the parent record. Erasure seals replay under the ETL lock.
+
+### Frozen media input
+
+When the snapshot contains retained attachments with `stored = 1`, set
+`NOCTIS_ARCHIVE_MEDIA_ROOT` to the private, immutable copy of Noctis's
+`media` directory and `NOCTIS_ARCHIVE_MEDIA_MANIFEST` to its private
+UTF-8 manifest. Record the SHA-256 and length against the frozen source,
+before distributing or restoring the copy. The final-copy rehearsal's
+`sha256sum` list provides the digest. Record the length from the same
+freeze and include both values in the manifest supplied to ETL. Use one
+record per file in the form `sha256<TAB>bytes<TAB>./attachments/<id>`,
+with a 64-digit hash and byte count in decimal. No header is used. Keep
+the directory, manifest and any temporary copies outside Git.
+
+The importer checks file existence, length and SHA-256 before accepting
+the PostgreSQL transaction. It records the verified length and digest,
+a manifest fingerprint, and the relative entry key. It separately keeps
+the Discord-declared byte count. A difference from Discord's declaration
+is reported and does not invalidate a matching manifest entry. The check
+certifies the frozen copy. Metadata for `stored = 0` keeps no file or
+legacy URL. Expired and unreferenced files stay outside the target.
+A stored file above 256 MiB or a manifest above 8 MiB blocks replay. The
+tool reads at most one attachment at a time. The frozen source must stay
+read-only and independent of the target throughout the run.
 
 ## Run locally
 
 Apply the application's SQLx migrations through 0083 plus 0085–0086 to an isolated
-PostgreSQL database first. Set these environment variables for the CLI
+PostgreSQL database, plus migration 0097. Set these environment variables for the CLI
 process.
 
 - `SOURCE_MYSQL_URL` for the MariaDB read-only account on the source
