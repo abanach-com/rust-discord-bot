@@ -2636,6 +2636,7 @@ pub struct PluginMarketplacePackage {
 }
 
 pub const MAX_MARKETPLACE_PACKAGES_PER_PUBLISHER: usize = 100;
+pub const MAX_MARKETPLACE_RELEASES_PER_PACKAGE: usize = 100;
 pub const MAX_MARKETPLACE_MANIFEST_BYTES: usize = 16 * 1024; // 16 KiB
 pub const MAX_MARKETPLACE_PLUGIN_ID_CHARS: usize = 64;
 pub const MAX_MARKETPLACE_NAME_CHARS: usize = 120;
@@ -2652,6 +2653,85 @@ pub struct PluginMarketplaceRelease {
     pub manifest: Value,
     pub is_verified: bool,
     pub published_at: Timestamp,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow, PartialEq, Eq)]
+pub struct MarketplaceReleaseSummary {
+    pub plugin_id: String,
+    pub version: String,
+    pub sha256_hash: String,
+    pub is_verified: bool,
+    pub published_at: Timestamp,
+}
+
+impl From<&PluginMarketplaceRelease> for MarketplaceReleaseSummary {
+    fn from(release: &PluginMarketplaceRelease) -> Self {
+        Self {
+            plugin_id: release.plugin_id.clone(),
+            version: release.version.clone(),
+            sha256_hash: release.sha256_hash.chars().take(64).collect(),
+            is_verified: release.is_verified,
+            published_at: release.published_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MarketplaceReleasesPage {
+    pub releases: Vec<MarketplaceReleaseSummary>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MarketplaceReleaseCursor {
+    plugin_id: String,
+    published_at: Timestamp,
+    version: String,
+}
+
+fn marketplace_release_cursor(
+    plugin_id: &str,
+    cursor: Option<&str>,
+) -> anyhow::Result<Option<MarketplaceReleaseCursor>> {
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    if cursor.len() > 2_048 {
+        anyhow::bail!("Invalid marketplace release cursor length");
+    }
+    let decoded = base64url_decode_store_cursor(cursor)
+        .map_err(|_| anyhow::anyhow!("Invalid marketplace release cursor"))?;
+    let parsed: MarketplaceReleaseCursor = serde_json::from_slice(&decoded)
+        .map_err(|_| anyhow::anyhow!("Invalid marketplace release cursor"))?;
+    if parsed.plugin_id != plugin_id
+        || parsed.version.is_empty()
+        || parsed.version.chars().count() > MAX_MARKETPLACE_VERSION_CHARS
+    {
+        anyhow::bail!("Invalid marketplace release cursor");
+    }
+    Ok(Some(parsed))
+}
+
+fn marketplace_releases_page(
+    mut releases: Vec<MarketplaceReleaseSummary>,
+    limit: usize,
+) -> anyhow::Result<MarketplaceReleasesPage> {
+    let next_cursor = if releases.len() > limit {
+        releases.truncate(limit);
+        let last = &releases[limit - 1];
+        let value = MarketplaceReleaseCursor {
+            plugin_id: last.plugin_id.clone(),
+            published_at: last.published_at,
+            version: last.version.clone(),
+        };
+        Some(base64url_encode_store_cursor(&serde_json::to_vec(&value)?))
+    } else {
+        None
+    };
+    Ok(MarketplaceReleasesPage {
+        releases,
+        next_cursor,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow, PartialEq, Eq)]
@@ -2740,7 +2820,7 @@ pub fn decode_marketplace_package_cursor(cursor: &str) -> anyhow::Result<Marketp
 pub fn validate_marketplace_package_input(
     pkg: &PluginMarketplacePackage,
 ) -> Result<(), &'static str> {
-    let plugin_id = pkg.plugin_id.trim();
+    let plugin_id = &pkg.plugin_id;
     if plugin_id.is_empty() || plugin_id.chars().count() > MAX_MARKETPLACE_PLUGIN_ID_CHARS {
         return Err("Invalid plugin_id: must be 1-64 characters");
     }
@@ -2752,15 +2832,15 @@ pub fn validate_marketplace_package_input(
         }
     }
 
-    let name = pkg.name.trim();
-    if name.is_empty() || name.chars().count() > MAX_MARKETPLACE_NAME_CHARS {
+    let name = &pkg.name;
+    if name.trim().is_empty() || name.chars().count() > MAX_MARKETPLACE_NAME_CHARS {
         return Err("Invalid package name: must be 1-120 characters");
     }
     if name.chars().any(|c| c.is_control()) {
         return Err("Invalid package name: control characters are not allowed");
     }
 
-    let version = pkg.version.trim();
+    let version = &pkg.version;
     if version.is_empty() || version.chars().count() > MAX_MARKETPLACE_VERSION_CHARS {
         return Err("Invalid package version: must be 1-64 characters");
     }
@@ -2768,15 +2848,15 @@ pub fn validate_marketplace_package_input(
         return Err("Invalid package version: whitespace and control characters are not allowed");
     }
 
-    let author = pkg.author.trim();
-    if author.is_empty() || author.chars().count() > MAX_MARKETPLACE_AUTHOR_CHARS {
+    let author = &pkg.author;
+    if author.trim().is_empty() || author.chars().count() > MAX_MARKETPLACE_AUTHOR_CHARS {
         return Err("Invalid package author: must be 1-64 characters");
     }
     if author.chars().any(|c| c.is_control()) {
         return Err("Invalid package author: control characters are not allowed");
     }
 
-    let hash = pkg.sha256_hash.trim();
+    let hash = &pkg.sha256_hash;
     if hash.is_empty()
         || hash.chars().count() > 64
         || hash.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -7565,13 +7645,19 @@ impl Storage {
         }
     }
 
-    pub async fn list_marketplace_releases(
+    pub async fn list_marketplace_releases_page(
         &self,
         plugin_id: &str,
-    ) -> anyhow::Result<Vec<PluginMarketplaceRelease>> {
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Option<MarketplaceReleasesPage>> {
         match self {
-            Self::Memory(store) => Ok(store.list_marketplace_releases(plugin_id)),
-            Self::Postgres(store) => store.list_marketplace_releases(plugin_id).await,
+            Self::Memory(store) => store.list_marketplace_releases_page(plugin_id, limit, cursor),
+            Self::Postgres(store) => {
+                store
+                    .list_marketplace_releases_page(plugin_id, limit, cursor)
+                    .await
+            }
         }
     }
 
@@ -13946,7 +14032,12 @@ mod tests {
         assert_eq!(saved_g3.version, "1.0.0");
 
         // 12. list_marketplace_releases returns both releases
-        let all_releases = store.list_marketplace_releases("pkg-pinned").await.unwrap();
+        let all_releases = store
+            .list_marketplace_releases_page("pkg-pinned", 25, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .releases;
         assert_eq!(all_releases.len(), 2);
         assert_eq!(all_releases[0].version, "2.0.0");
         assert_eq!(all_releases[1].version, "1.0.0");

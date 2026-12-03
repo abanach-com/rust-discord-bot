@@ -21230,6 +21230,410 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
         .await
         .unwrap();
         assert_eq!(revisions, 1);
+        let history_url = format!("{edit_url}/revisions");
+        let history: Vec<serde_json::Value> = client
+            .get(&history_url)
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(history[0]["revision"], 1);
+        assert!(history[0].get("editor_user_id").is_none());
+        let restore_url = format!("{history_url}/1/restore");
+        let without_csrf = client
+            .post(&restore_url)
+            .header(COOKIE, &cookie)
+            .json(&json!({"expected_updated_at": public["updated_at"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(without_csrf.status(), StatusCode::FORBIDDEN);
+        let restore = || {
+            client
+                .post(&restore_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&json!({"expected_updated_at": public["updated_at"]}))
+        };
+        let restored: serde_json::Value = restore()
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(restored["title"], "Fixture");
+        assert_eq!(restored["status"], "draft");
+        assert_eq!(
+            restore().send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            client.get(&public_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        sqlx::query(
+            "INSERT INTO arpg_steam_player_samples(game_key, sampled_at, player_count)
+            VALUES ($1, NOW() - INTERVAL '1 hour', 42)",
+        )
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let steam_url = format!("{base}/api/public/arpg/games/{slug}/steam-players");
+        let steam: serde_json::Value = client
+            .get(format!("{steam_url}?days=2&points=24"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(steam["data"][0]["players"], 42);
+        assert_eq!(steam["current_players"], 42);
+        let malformed = client
+            .get(format!("{steam_url}?days=3651"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
+        let blessing_url = format!("{base}/api/guilds/{guild_id}/daily-blessing/messages");
+        let create = || {
+            client
+                .post(&blessing_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+        };
+        let no_csrf = client
+            .post(&blessing_url)
+            .header(COOKIE, &cookie)
+            .json(&json!({"body":"Fixture", "enabled":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let created: serde_json::Value = create()
+            .json(&json!({"body":"Fixture", "enabled":true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let blessing_id = created["id"].as_str().unwrap();
+        let message_url = format!("{blessing_url}/{blessing_id}");
+        let update = || {
+            client
+                .put(&message_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&json!({"message":{"body":"Revised fixture","enabled":true},
+                "expected":{"body":"Fixture","enabled":true}}))
+        };
+        assert_eq!(update().send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            update().send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        sqlx::query(
+            "INSERT INTO daily_blessing_recipients(guild_id, user_id, message_id, delivered_at)
+            VALUES ($1, '920000000000000001', $2, NOW())",
+        )
+        .bind(guild_id)
+        .bind(blessing_id.parse::<i64>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let disabled = client
+            .delete(&message_url)
+            .header(COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::NO_CONTENT);
+        let retained: (bool, bool) = sqlx::query_as(
+            "SELECT m.enabled, EXISTS(SELECT 1 FROM daily_blessing_recipients r
+                WHERE r.guild_id = m.guild_id AND r.message_id = m.legacy_id)
+             FROM daily_blessing_messages m WHERE m.guild_id = $1 AND m.legacy_id = $2",
+        )
+        .bind(guild_id)
+        .bind(blessing_id.parse::<i64>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retained, (false, true));
+        sqlx::query(
+            "INSERT INTO cms_site_settings(guild_id, branding)
+            VALUES ($1, $2) ON CONFLICT(guild_id) DO UPDATE SET branding = EXCLUDED.branding",
+        )
+        .bind(guild_id)
+        .bind(json!({"portal_subtitle":{"fixture":"unlisted"}, "theme":{"fixture":"preserved"}}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let branding_url = format!("{base}/api/guilds/{guild_id}/portal/site-settings");
+        let public_branding_url = format!("{base}/api/cms/site-settings");
+        let before: serde_json::Value = client
+            .get(&branding_url)
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(before["portal_subtitle"], "");
+        assert!(before.get("theme").is_none());
+        let brand = || {
+            client
+                .put(&branding_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(
+                    &json!({"branding":{"brand_name":"Fixture brand", "brand_label":"",
+                "portal_title":"Fixture portal","portal_subtitle":"Fixture"},
+                "expected_updated_at":before["updated_at"]}),
+                )
+        };
+        assert_eq!(brand().send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(brand().send().await.unwrap().status(), StatusCode::CONFLICT);
+        let public_branding: serde_json::Value = client
+            .get(&public_branding_url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(public_branding["portal_title"], "Fixture portal");
+        assert!(public_branding.get("theme").is_none());
+        let theme: serde_json::Value = sqlx::query_scalar(
+            "SELECT branding->'theme' FROM cms_site_settings WHERE guild_id = $1",
+        )
+        .bind(guild_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(theme, json!({"fixture":"preserved"}));
+
+        assert!(
+            client
+                .get(format!("{base}/api/public/poe2/recipes"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            client
+                .get(format!("{base}/api/public/poe2/tiers"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn marketplace_release_limits_and_pagination_http() {
+    use rusty_discord_bot::storage::{
+        MAX_MARKETPLACE_RELEASES_PER_PACKAGE, PluginMarketplacePackage,
+    };
+
+    async fn exercise(state: WebState) {
+        use reqwest::StatusCode;
+        use serde_json::{Value, json};
+
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let plugin_id = format!("fixture-{id}");
+        let session_id = format!("fixture-session-{id}");
+        let csrf = "fixture-csrf";
+        state
+            .app
+            .sessions
+            .save_session(
+                &session_id,
+                DashboardUser {
+                    id: id.clone(),
+                    username: "Fixture publisher".into(),
+                    global_name: None,
+                    avatar: None,
+                },
+                Vec::new(),
+                csrf.into(),
+                Timestamp::now() + days(1),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let time = Timestamp::unix_epoch();
+        let package = |version: String| PluginMarketplacePackage {
+            id: uuid::Uuid::new_v4(),
+            plugin_id: plugin_id.clone(),
+            name: "Synthetic package".into(),
+            version,
+            author: id.clone(),
+            sha256_hash: "a".repeat(64),
+            manifest: json!({"fixture":true}),
+            is_verified: false,
+            created_at: time,
+        };
+
+        let mut invalid = package("1".into());
+        invalid.name = format!("{}x", " ".repeat(120));
+        assert!(
+            state
+                .app
+                .storage
+                .publish_marketplace_package(invalid)
+                .await
+                .is_err()
+        );
+        let mut invalid = package("1".into());
+        invalid.plugin_id = format!(" {plugin_id}");
+        assert!(
+            state
+                .app
+                .storage
+                .publish_marketplace_package(invalid)
+                .await
+                .is_err()
+        );
+
+        for index in 1..MAX_MARKETPLACE_RELEASES_PER_PACKAGE {
+            state
+                .app
+                .storage
+                .publish_marketplace_package(package(format!("v{index:03}")))
+                .await
+                .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = build_router(state.clone());
+        let worker = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let publish = |body: Value| {
+            client
+                .post(format!("{base}/api/marketplace/publish"))
+                .header(COOKIE, format!("rusty_discord_bot_session={session_id}"))
+                .header("x-csrf-token", csrf)
+                .json(&body)
+        };
+
+        let body = |version: &str| {
+            json!({"plugin_id":plugin_id, "version":version, "name":"New release",
+            "sha256_hash":"a".repeat(64), "manifest":{"fixture":true}})
+        };
+        let mut invalid = body("invalid");
+        invalid["name"] = json!(format!("{}x", " ".repeat(120)));
+        assert_eq!(
+            publish(invalid).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let (first, second) = tokio::join!(
+            publish(body("last-a")).send(),
+            publish(body("last-b")).send()
+        );
+        let statuses = [first.unwrap().status(), second.unwrap().status()];
+        assert!(statuses.contains(&StatusCode::OK));
+        assert!(statuses.contains(&StatusCode::CONFLICT));
+
+        let listing = format!("{base}/api/marketplace/packages/{plugin_id}/releases");
+        let winners: Value = client
+            .get(format!("{listing}?limit=1"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let winner = winners["releases"][0]["version"].as_str().unwrap();
+        assert!(matches!(winner, "last-a" | "last-b"));
+        assert!(winners["releases"][0].get("manifest").is_none());
+        let latest = state
+            .app
+            .storage
+            .get_marketplace_package(&plugin_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.version, winner);
+
+        let cursor = winners["next_cursor"].as_str().unwrap();
+        let older: Value = client
+            .get(format!("{listing}?cursor={cursor}&limit=2"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            older["releases"][0]["version"],
+            format!("v{:03}", MAX_MARKETPLACE_RELEASES_PER_PACKAGE - 1)
+        );
+        assert_eq!(
+            older["releases"][1]["version"],
+            format!("v{:03}", MAX_MARKETPLACE_RELEASES_PER_PACKAGE - 2)
+        );
+        let bad_cursor = client
+            .get(format!("{listing}?cursor=broken"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cursor.status(), StatusCode::BAD_REQUEST);
+        let point: Value = client
+            .get(format!("{listing}/v001"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(point["manifest"], json!({"fixture":true}));
+        worker.abort();
+    }
+
+    exercise(test_web_state().await.0).await;
+    if let Ok(url) = std::env::var("NOCTIS_TEST_DATABASE_URL") {
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(parsed.path(), "/m06_fixture");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let mut state = test_web_state().await.0;
+        state.app.storage = rusty_discord_bot::storage::Storage::postgres(pool);
+        exercise(state).await;
+    }
 }
