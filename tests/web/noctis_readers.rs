@@ -341,6 +341,29 @@ async fn global_account_http_requires_only_its_current_session() {
         assert!(!serialized.contains(forbidden), "{forbidden}");
     }
 
+    let has_blessing_reservations: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.noctis_blessing_pending_delivery') IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let receipt_key = uuid::Uuid::new_v4();
+    if has_blessing_reservations {
+        sqlx::query("INSERT INTO noctis_blessing_pending_delivery
+            (guild_id, channel_id, scheduled_for, civil_day, next_run_at, catalog_id, recipient_id, receipt_key)
+            VALUES ($1, 'fixture-channel', NOW(), CURRENT_DATE, NOW() + INTERVAL '1 day', 1, $2, $3)")
+            .bind(GUILD).bind(&alice.id).bind(receipt_key).execute(&pool).await.unwrap();
+        let reserved = read(alice.request(&web, Method::POST, export)).await;
+        let pending = &reserved["datasets"]["noctis_blessing_pending_delivery"][0];
+        assert_eq!(pending["guild_id"], GUILD);
+        assert!(pending.get("receipt_key").is_none());
+        let other = read(bob.request(&web, Method::POST, export)).await;
+        assert_eq!(
+            other["datasets"]["noctis_blessing_pending_delivery"],
+            json!([])
+        );
+    }
+
     let deletion = || {
         alice
             .request(&web, Method::POST, erase)
@@ -348,6 +371,18 @@ async fn global_account_http_requires_only_its_current_session() {
     };
     assert!(read(deletion()).await["affected_records"].as_u64().unwrap() >= 5);
     assert_eq!(read(deletion()).await["affected_records"], 0);
+    if has_blessing_reservations {
+        let reservation: (Option<String>, bool) = sqlx::query_as(
+            "DELETE FROM noctis_blessing_pending_delivery WHERE receipt_key = $1
+             RETURNING recipient_id, sent_at IS NULL",
+        )
+        .bind(receipt_key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(reservation, (None, true));
+    }
+
     assert_eq!(
         read(alice.request(&web, Method::GET, account)).await["data"],
         json!({

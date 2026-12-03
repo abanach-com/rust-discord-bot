@@ -239,6 +239,24 @@ impl Storage {
         .execute(&mut *tx)
         .await?;
         let mut affected = 0;
+        // Revoke pending attribution before deleting aggregates. A delivery
+        // finalizer locks its reservation before it touches the recipient total.
+        for (table, rule) in privacy_rules(true) {
+            if matches!(
+                table,
+                "noctis_global_pob_builds" | "noctis_global_pob_versions"
+            ) {
+                continue;
+            }
+            for field in rule.clear_fields {
+                let sql = format!("UPDATE public.{table} SET {field} = NULL WHERE {field} = $1");
+                affected += sqlx::query(AssertSqlSafe(sql))
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            }
+        }
         for (table, rule) in privacy_rules(true) {
             for field in rule.delete_fields {
                 let sql = format!("DELETE FROM public.{table} WHERE {field} = $1");

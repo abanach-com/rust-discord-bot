@@ -32,9 +32,11 @@ Daily Blessing account totals come from
 `noctis_global_blessing_recipients(user_id, times_blessed, last_blessed_at)`.
 The guild editor continues using its own guild message table. The global catalog
 `noctis_global_blessing_messages` requires the M‑05 scheduled consumer and its operator
-activation. Before activating its delivery worker, verify that an in-flight reservation
-cannot restore an erased recipient's historical total. A new qualifying blessing after
-erasure can create a new total. The account export has no portable payload for legacy
+activation. With the M‑05 reservation dataset registered, global erasure clears its recipient
+before deleting the aggregate and preserves the receipt needed to reconcile delivery.
+The finalizer takes the same row lock before touching the recipient total. An already
+dispatched Discord request may still complete. A new qualifying blessing after erasure
+can create a new total. The account export has no portable payload for legacy
 PoB proposals, comments, uploaded files or OAuth links while their ownership and
 storage mappings are incomplete.
 
