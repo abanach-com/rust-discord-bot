@@ -266,6 +266,12 @@ async fn personal_archive_download_checks_session_owner_expiry_and_scope() {
         "attachment; filename=archive-attachment.bin"
     );
     assert_eq!(response.bytes().await.unwrap().as_ref(), b"sample");
+    let storage = Storage::postgres_with_crypto(pool.clone(), None);
+    let before = storage
+        .export_noctis_user_data(GUILD, &web.alice.id)
+        .await
+        .unwrap();
+    assert_eq!(before["archived_attachments"].len(), 1);
     sqlx::query(
         "UPDATE archived_messages SET expires_at = NOW() WHERE guild_id = $1 AND message_id = $2",
     )
@@ -274,6 +280,11 @@ async fn personal_archive_download_checks_session_owner_expiry_and_scope() {
     .execute(&pool)
     .await
     .unwrap();
+    let expired = storage
+        .export_noctis_user_data(GUILD, &web.alice.id)
+        .await
+        .unwrap();
+    assert!(expired["archived_attachments"].is_empty());
     assert_eq!(
         read(web.alice.request(&web, Method::GET, base)).await["files"],
         json!([])

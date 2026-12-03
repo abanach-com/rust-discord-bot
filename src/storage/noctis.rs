@@ -134,10 +134,16 @@ impl Storage {
                     let subjects =
                         subject_predicate(rule.delete_fields.iter().chain(rule.clear_fields));
                     let filter = match table {
-                        "archived_messages"
-                        | "archived_attachments"
-                        | "noctis_guild_message_cache" => {
+                        "archived_messages" | "noctis_guild_message_cache" => {
                             "(expires_at IS NULL OR expires_at > NOW())"
+                        }
+                        "archived_attachments" => {
+                            "(expires_at IS NULL OR expires_at > NOW())
+                             AND EXISTS (SELECT 1 FROM public.archived_messages parent
+                                 WHERE parent.guild_id = archived_attachments.guild_id
+                                   AND parent.message_id = archived_attachments.message_id
+                                   AND parent.author_user_id = archived_attachments.author_user_id
+                                   AND (parent.expires_at IS NULL OR parent.expires_at > NOW()))"
                         }
                         _ => rule.filter,
                     };
