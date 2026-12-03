@@ -21233,3 +21233,510 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
     }
     server.abort();
 }
+
+const POE_FIXTURE_GUILD: &str = "101";
+const POE_FIXTURE_OWNER: &str = "201";
+const POE_FIXTURE_PEER: &str = "202";
+const POE_FIXTURE_CSRF: &str = "fixture-poe-csrf";
+
+struct PoeFixture {
+    base: String,
+    client: reqwest::Client,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PoeFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl PoeFixture {
+    async fn start(storage: rusty_discord_bot::storage::Storage) -> Self {
+        let (mut state, _) = test_web_state().await;
+        state.app.storage = storage;
+        for actor in [POE_FIXTURE_OWNER, POE_FIXTURE_PEER] {
+            state
+                .app
+                .sessions
+                .save_session(
+                    &format!("fixture-poe-{actor}"),
+                    DashboardUser {
+                        id: actor.into(),
+                        username: "Synthetic member".into(),
+                        global_name: None,
+                        avatar: None,
+                    },
+                    vec![DashboardGuild {
+                        id: POE_FIXTURE_GUILD.into(),
+                        name: "Synthetic guild".into(),
+                        icon: None,
+                        owner: false,
+                        permissions: "0".into(),
+                    }],
+                    POE_FIXTURE_CSRF.into(),
+                    Timestamp::now() + days(1),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        Self {
+            base,
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            server: tokio::spawn(async move {
+                axum::serve(listener, build_router(state)).await.unwrap();
+            }),
+        }
+    }
+
+    fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        user: Option<&str>,
+        csrf: bool,
+    ) -> reqwest::RequestBuilder {
+        let mut req = self.client.request(method, format!("{}{path}", self.base));
+        if let Some(user) = user {
+            req = req.header(
+                COOKIE,
+                format!("rusty_discord_bot_session=fixture-poe-{user}"),
+            );
+        }
+        if csrf {
+            req = req.header("x-csrf-token", POE_FIXTURE_CSRF);
+        }
+        req
+    }
+}
+
+async fn check_poe_status(
+    request: reqwest::RequestBuilder,
+    expected: reqwest::StatusCode,
+) -> reqwest::Response {
+    let response = request.send().await.unwrap();
+    let actual = response.status();
+    if actual != expected {
+        let url = response.url().clone();
+        panic!(
+            "{url}: expected {expected}, received {actual}: {}",
+            response.text().await.unwrap()
+        );
+    }
+    response
+}
+
+async fn poe_member_links_paths(storage: rusty_discord_bot::storage::Storage) {
+    use reqwest::{Method, StatusCode as Status};
+    use rusty_discord_bot::storage::LinkedAccount;
+    use serde_json::{Value, json};
+
+    let fixture = PoeFixture::start(storage.clone()).await;
+    let links = format!("/api/guilds/{POE_FIXTURE_GUILD}/poe/links");
+    let profile = format!("{links}/poe_account");
+    let ninja = format!("{links}/poe_ninja");
+    let owner = Some(POE_FIXTURE_OWNER);
+    let peer = Some(POE_FIXTURE_PEER);
+    check_poe_status(
+        fixture.request(Method::GET, &links, None, false),
+        Status::UNAUTHORIZED,
+    )
+    .await;
+    check_poe_status(
+        fixture.request(Method::GET, "/api/guilds/102/poe/links", owner, false),
+        Status::FORBIDDEN,
+    )
+    .await;
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &profile, owner, false)
+            .json(&json!({"value": "Fixture#1000"})),
+        Status::FORBIDDEN,
+    )
+    .await;
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &ninja, owner, true)
+            .json(&json!({"value": "https://example.test/profile/untrusted"})),
+        Status::BAD_REQUEST,
+    )
+    .await;
+
+    // Concurrent claims in one guild can never create two rows for one subject.
+    let first = fixture
+        .request(Method::PUT, &profile, owner, true)
+        .json(&json!({"value": "Fixture#1000"}));
+    let second = fixture
+        .request(Method::PUT, &profile, peer, true)
+        .json(&json!({"value": "Fixture#1000"}));
+    let (a, b) = tokio::join!(first.send(), second.send());
+    let (a, b) = (a.unwrap().status(), b.unwrap().status());
+    assert!(matches!(
+        (a, b),
+        (Status::OK, Status::CONFLICT) | (Status::CONFLICT, Status::OK)
+    ));
+
+    let saved = check_poe_status(
+        fixture
+            .request(Method::PUT, &profile, owner, true)
+            .json(&json!({"value": "Replacement#1000"})),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(saved["verified"], false);
+    assert!(
+        saved["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("Replacement%231000")
+    );
+    let before = storage
+        .get_linked_account(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER, "poe_account")
+        .await
+        .unwrap()
+        .unwrap();
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &profile, owner, true)
+            .json(&json!({"value": "Replacement#1000"})),
+        Status::OK,
+    )
+    .await;
+    let after = storage
+        .get_linked_account(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER, "poe_account")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (before.id, before.verified_at),
+        (after.id, after.verified_at)
+    );
+    let exported = storage
+        .export_noctis_user_data(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER)
+        .await
+        .unwrap();
+    assert_eq!(
+        exported["linked_accounts"][0]["provider_subject"],
+        "Replacement#1000"
+    );
+    check_poe_status(
+        fixture.request(Method::DELETE, &profile, owner, true),
+        Status::NO_CONTENT,
+    )
+    .await;
+    check_poe_status(
+        fixture.request(Method::DELETE, &profile, owner, true),
+        Status::NOT_FOUND,
+    )
+    .await;
+
+    storage
+        .link_account(LinkedAccount {
+            id: uuid::Uuid::new_v4(),
+            guild_id: POE_FIXTURE_GUILD.into(),
+            discord_user_id: POE_FIXTURE_OWNER.into(),
+            provider: "poe_account".into(),
+            provider_subject: "Confirmed#1000".into(),
+            attributes: json!({"self_reported": true, "verified": true}),
+            synced_role_id: None,
+            verified_at: Timestamp::now(),
+        })
+        .await
+        .unwrap();
+    let update = fixture
+        .request(Method::PUT, &profile, owner, true)
+        .json(&json!({"value": "Rejected#1000"}));
+    let delete = fixture.request(Method::DELETE, &profile, owner, true);
+    tokio::join!(
+        check_poe_status(update, Status::CONFLICT),
+        check_poe_status(delete, Status::NOT_FOUND),
+    );
+    let links = check_poe_status(
+        fixture.request(Method::GET, &links, owner, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(links[0]["subject"], "Confirmed#1000");
+    assert_eq!(links[0]["verified"], true);
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &ninja, owner, true)
+            .json(&json!({"value": "https://poe.ninja/profile/fixture"})),
+        Status::OK,
+    )
+    .await;
+    storage
+        .erase_guild_user_data(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER)
+        .await
+        .unwrap();
+    let links = storage
+        .list_linked_accounts(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].provider_subject, "Confirmed#1000");
+}
+
+#[tokio::test]
+async fn poe_member_links_paths_in_memory() {
+    poe_member_links_paths(rusty_discord_bot::storage::Storage::memory()).await;
+}
+
+#[tokio::test]
+async fn poe_user_paths_with_postgres() {
+    use rusty_discord_bot::storage::{Storage, run_safe_migrations};
+    use sqlx::{PgPool, Postgres, migrate::MigrateDatabase};
+
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        eprintln!("Skipping PoE PostgreSQL paths because DATABASE_URL is unset");
+        return;
+    };
+    let mut url = url::Url::parse(&url).unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    url.set_path(&format!("/poe_paths_{}", uuid::Uuid::new_v4().simple()));
+    Postgres::create_database(url.as_str()).await.unwrap();
+    let pool = PgPool::connect(url.as_str()).await.unwrap();
+    let fixture_pool = pool.clone();
+    let result = tokio::spawn(async move {
+        run_safe_migrations(&fixture_pool).await.unwrap();
+        poe_member_links_paths(Storage::postgres(fixture_pool.clone())).await;
+        poe_planner_and_craft_routes(&fixture_pool).await;
+    })
+    .await;
+    pool.close().await;
+    Postgres::drop_database(url.as_str()).await.unwrap();
+    result.unwrap();
+}
+
+async fn poe_planner_and_craft_routes(pool: &sqlx::PgPool) {
+    use reqwest::{Method, StatusCode as Status};
+    use serde_json::{Value, json};
+    let fixture =
+        PoeFixture::start(rusty_discord_bot::storage::Storage::postgres(pool.clone())).await;
+    let market = format!("/api/guilds/{POE_FIXTURE_GUILD}/poe");
+    let builds = format!("{market}/poe1/builds");
+    let owner = Some(POE_FIXTURE_OWNER);
+    let peer = Some(POE_FIXTURE_PEER);
+    let request = json!({"title":"Sample build", "league":"Synthetic season", "visibility":"private", "code":"eNpt"});
+    let build = check_poe_status(
+        fixture
+            .request(Method::POST, &builds, owner, true)
+            .json(&request),
+        Status::CREATED,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    let id = build["id"].as_str().unwrap();
+    let entry = format!("{builds}/{id}");
+    let versions = format!("{entry}/versions");
+    check_poe_status(
+        fixture.request(Method::GET, &entry, peer, false),
+        Status::NOT_FOUND,
+    )
+    .await;
+    check_poe_status(
+        fixture.request(
+            Method::GET,
+            &format!("{market}/poe2/builds/{id}"),
+            owner,
+            false,
+        ),
+        Status::NOT_FOUND,
+    )
+    .await;
+    check_poe_status(
+        fixture
+            .request(Method::POST, &versions, peer, true)
+            .json(&json!({"code":"eNp1"})),
+        Status::NOT_FOUND,
+    )
+    .await;
+    for code in ["eNp1", "eNp2"] {
+        check_poe_status(
+            fixture
+                .request(Method::POST, &versions, owner, true)
+                .json(&json!({"code":code})),
+            Status::CREATED,
+        )
+        .await;
+    }
+    let listing = check_poe_status(
+        fixture.request(Method::GET, &versions, owner, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(listing[0]["version"], 3);
+    assert!(listing[0].get("build_code").is_none());
+    let first = check_poe_status(
+        fixture.request(Method::GET, &format!("{versions}/1"), owner, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(first["build_code"], "eNpt");
+    check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{entry}/fork"), peer, true)
+            .json(&json!({"title":"Fixture fork"})),
+        Status::NOT_FOUND,
+    )
+    .await;
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &entry, owner, true)
+            .json(&json!({"title":"Fixture shared", "visibility":"guild"})),
+        Status::NO_CONTENT,
+    )
+    .await;
+    let fork = check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{entry}/fork"), peer, true)
+            .json(&json!({"title":"Fixture fork"})),
+        Status::CREATED,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(fork["visibility"], "private");
+    let fork_id = fork["id"].as_str().unwrap();
+    check_poe_status(
+        fixture.request(Method::GET, &format!("{builds}/{fork_id}"), owner, false),
+        Status::NOT_FOUND,
+    )
+    .await;
+    check_poe_status(
+        fixture.request(Method::DELETE, &entry, owner, true),
+        Status::NO_CONTENT,
+    )
+    .await;
+
+    let watches = format!("{market}/poe2/watches");
+    let watch = json!({"league":"Standard 2","item":"div","direction":"below","threshold":180.5});
+    let row = check_poe_status(
+        fixture
+            .request(Method::PUT, &watches, owner, true)
+            .json(&watch),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(row["league"], "standard");
+    assert_eq!(row["item_key"], "divine orb");
+    for (path, actor) in [(&watches, peer), (&format!("{market}/poe1/watches"), owner)] {
+        let empty = check_poe_status(fixture.request(Method::GET, path, actor, false), Status::OK)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(empty, json!([]));
+    }
+    let query = "?league=standard&item=divine";
+    check_poe_status(
+        fixture.request(Method::DELETE, &format!("{watches}{query}"), owner, true),
+        Status::NO_CONTENT,
+    )
+    .await;
+
+    sqlx::query("INSERT INTO poe_price_history (game, league, item_key, captured_at, price)
+        VALUES (1, 'standard', 'divine orb', NOW(), 100), (2, 'standard', 'divine orb', NOW(), 150)")
+        .execute(pool).await.unwrap();
+    for (game, price) in [("poe1", 100.0), ("poe2", 150.0)] {
+        let points = check_poe_status(
+            fixture.request(
+                Method::GET,
+                &format!("/api/gaming-hub/history/{game}{query}"),
+                None,
+                false,
+            ),
+            Status::OK,
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+        assert_eq!(points[0]["price"], price);
+    }
+
+    let class = "synthetic-ring";
+    let item = json!({"level":50,"rarity":"magic","corrupted":false,"modifiers":[]});
+    let body = json!({"item":item,"steps":[{"action":"augment"}],"seed":42});
+    let simulate = "/api/public/poe2/craft/simulate";
+    check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{simulate}/{class}"), None, false)
+            .json(&body),
+        Status::NOT_FOUND,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO poe2_affixes (legacy_id, affix_key, name, item_classes)
+        VALUES (1, 'life', 'Synthetic life', '[\"synthetic-ring\"]')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO poe2_affix_tiers (legacy_id, affix_id, tier, minimum_item_level, stats)
+        VALUES (1, 1, 1, 10, '{\"group\":\"life\",\"side\":\"prefix\",\"weight\":50,\"value_range\":[5,8]}')")
+        .execute(pool).await.unwrap();
+    let first = check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{simulate}/{class}"), None, false)
+            .json(&body),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    let second = check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{simulate}/{class}"), None, false)
+            .json(&body),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first["result"]["modifiers"][0]["tier_id"], "life:1");
+    let odds = check_poe_status(
+        fixture
+            .request(
+                Method::POST,
+                &format!("/api/public/poe2/craft/odds/{class}"),
+                None,
+                false,
+            )
+            .json(&json!({"item":item,"group":"life","minimum_index":1,"cost":2.5})),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(odds["probability"], 1.0);
+    assert_eq!(odds["expected_cost"], 2.5);
+}

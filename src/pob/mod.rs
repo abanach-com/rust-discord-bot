@@ -1,3 +1,5 @@
+pub(super) mod routes;
+
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -80,6 +82,13 @@ pub struct BuildVersion {
     pub created_at: Timestamp,
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct VersionSummary {
+    pub version: i32,
+    pub author_user_id: String,
+    pub created_at: Timestamp,
+}
+
 pub struct PostgresPlanner<'a> {
     pool: &'a PgPool,
 }
@@ -137,6 +146,35 @@ impl<'a> PostgresPlanner<'a> {
         .bind(version)
         .fetch_optional(self.pool)
         .await?)
+    }
+
+    pub async fn versions(
+        &self,
+        actor: GuildMember<'_>,
+        game: PoeGame,
+        id: i64,
+        limit: i64,
+    ) -> Result<Option<Vec<VersionSummary>>> {
+        ensure!(
+            id > 0 && (1..=100).contains(&limit),
+            "invalid build ID or limit"
+        );
+        let rows: Vec<VersionSummary> = sqlx::query_as(
+            "SELECT v.version, v.author_user_id, v.created_at
+             FROM pob_builds b JOIN pob_build_versions v
+               ON b.guild_id = v.guild_id AND b.legacy_id = v.build_id
+             WHERE b.guild_id = $1 AND b.game = $2 AND b.legacy_id = $3
+               AND (b.user_id = $4 OR b.visibility IN ('guild', 'public'))
+             ORDER BY v.version DESC LIMIT $5",
+        )
+        .bind(actor.guild)
+        .bind(game.database_id())
+        .bind(id)
+        .bind(actor.user)
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await?;
+        Ok((!rows.is_empty()).then_some(rows))
     }
 
     pub async fn create(

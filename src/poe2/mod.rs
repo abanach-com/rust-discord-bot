@@ -1,3 +1,5 @@
+pub(super) mod routes;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
@@ -107,6 +109,39 @@ pub struct CraftPool {
 }
 
 impl CraftPool {
+    /// Load a server-curated item-class pool. Affix tier stats carry the
+    /// resolved group, side, weight and optional single-stat value range.
+    pub(crate) async fn from_reference(pool: &PgPool, class: &str) -> Result<Option<Self>> {
+        ensure!(valid_key(class), "invalid item class");
+        let records: Vec<ReferenceTier> = sqlx::query_as(
+            "SELECT a.affix_key, t.tier, t.minimum_item_level, t.stats
+             FROM poe2_affix_tiers t JOIN poe2_affixes a ON a.legacy_id = t.affix_id
+             WHERE jsonb_typeof(a.item_classes) = 'array' AND a.item_classes ? $1
+             ORDER BY a.affix_key, t.tier LIMIT $2",
+        )
+        .bind(class)
+        .bind(MAX_TIERS as i64 + 1)
+        .fetch_all(pool)
+        .await?;
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let tiers = records
+            .into_iter()
+            .map(ReferenceTier::into_tier)
+            .collect::<Result<Vec<_>>>()?;
+        let exclusions = sqlx::query_as(
+            "SELECT DISTINCT a.mod_group, b.mod_group
+             FROM poe2_mod_exclusions e JOIN poe2_mods a ON a.legacy_id = e.first_mod_id
+             JOIN poe2_mods b ON b.legacy_id = e.second_mod_id
+             ORDER BY a.mod_group, b.mod_group LIMIT $1",
+        )
+        .bind(MAX_TIERS as i64 + 1)
+        .fetch_all(pool)
+        .await?;
+        Self::new(tiers, &exclusions).map(Some)
+    }
+
     pub fn new(tiers: Vec<Tier>, exclusions: &[(String, String)]) -> Result<Self> {
         ensure!(
             tiers.len() <= MAX_TIERS && exclusions.len() <= MAX_TIERS,
@@ -368,6 +403,36 @@ impl CraftPool {
             probability,
             expected_cost: (probability > 0.0 && expected_cost.is_finite())
                 .then_some(expected_cost),
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ReferenceTier {
+    affix_key: String,
+    tier: i32,
+    minimum_item_level: i32,
+    stats: sqlx::types::Json<ReferenceTierStats>,
+}
+
+#[derive(Deserialize)]
+struct ReferenceTierStats {
+    group: String,
+    side: Side,
+    weight: u32,
+    value_range: Option<(i32, i32)>,
+}
+
+impl ReferenceTier {
+    fn into_tier(self) -> Result<Tier> {
+        Ok(Tier {
+            id: format!("{}:{}", self.affix_key, self.tier),
+            group: self.stats.group.clone(),
+            side: self.stats.side,
+            index: self.tier.try_into()?,
+            level: self.minimum_item_level.try_into()?,
+            weight: self.stats.weight,
+            value_range: self.stats.value_range,
         })
     }
 }
