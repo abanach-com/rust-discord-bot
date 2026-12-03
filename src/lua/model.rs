@@ -4,11 +4,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    afk::AfkOperation, birthdays::BirthdayOperation, economy::EconomyOperation,
-    giveaway::GiveawayOperation, moderation_cases::ModerationCaseOperation,
-    progression::ProgressionOperation, quotes::QuoteOperation,
-    reaction_roles::ReactionRoleOperation, scheduler::SchedulerOperation,
-    starboard::StarboardOperation, tags::TagOperation, tickets::TicketOperation,
+    afk::AfkOperation,
+    birthdays::BirthdayOperation,
+    economy::EconomyOperation,
+    giveaway::GiveawayOperation,
+    host_actions::{self, LogCategory, LogEmbed, ModmailOperation, TempVoiceOperation},
+    moderation_cases::ModerationCaseOperation,
+    progression::ProgressionOperation,
+    quotes::QuoteOperation,
+    reaction_roles::ReactionRoleOperation,
+    scheduler::SchedulerOperation,
+    starboard::StarboardOperation,
+    tags::TagOperation,
+    tickets::TicketOperation,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,6 +43,14 @@ pub struct LuaModuleManifest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LuaCommandDefinition {
     pub name: String,
+    /// Optional slash root to register with this command as a subcommand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash_group: Option<String>,
+    /// Overrides the subcommand name while keeping the legacy Lua and policy name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash_subcommand: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix_aliases: Vec<String>,
     pub description: String,
     #[serde(default)]
     pub options: Vec<LuaCommandOption>,
@@ -335,6 +351,19 @@ pub enum LuaAction {
     Economy {
         operation: EconomyOperation,
     },
+    TempVoice {
+        operation: TempVoiceOperation,
+    },
+    LogEmbed {
+        categories: Vec<LogCategory>,
+        embed: LogEmbed,
+    },
+    Modmail {
+        operation: ModmailOperation,
+    },
+    RenderCard {
+        svg: String,
+    },
     PublishSubmission {
         channel_id: String,
         content: String,
@@ -378,6 +407,10 @@ impl LuaAction {
             Self::Birthday { .. } => "birthday",
             Self::Afk { .. } => "afk",
             Self::Economy { .. } => "economy",
+            Self::TempVoice { .. } => "temp_voice",
+            Self::LogEmbed { .. } => "log_embed",
+            Self::Modmail { .. } => "modmail",
+            Self::RenderCard { .. } => "render_card",
             Self::PublishSubmission { .. } => "publish_submission",
             Self::Audit { .. } => "audit",
         }
@@ -385,6 +418,10 @@ impl LuaAction {
 
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::TempVoice { operation } => operation.validate(),
+            Self::LogEmbed { categories, embed } => embed.validate(categories),
+            Self::Modmail { operation } => operation.validate(),
+            Self::RenderCard { svg } => host_actions::validate_svg(svg),
             Self::Reply { content, .. } => validate_content(content),
             Self::SendMessage {
                 channel_id,
@@ -581,7 +618,7 @@ fn validate_reason(reason: &Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_snowflake(value: &str) -> Result<(), String> {
+pub(super) fn validate_snowflake(value: &str) -> Result<(), String> {
     let parsed = value
         .parse::<u64>()
         .map_err(|_| format!("{value:?} is not a Discord snowflake"))?;

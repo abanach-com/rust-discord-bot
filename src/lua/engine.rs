@@ -16,17 +16,16 @@ use thiserror::Error;
 use tokio::sync::{RwLock, Semaphore};
 
 use super::{
+    command_groups::CommandGroups,
     install_xml::{InstallManifest, InstallModuleEntry},
     model::{
-        LuaAction, LuaCommandOption, LuaEventContext, LuaExecutionContext, LuaModuleManifest,
-        LuaOptionKind,
+        LuaAction, LuaCommandDefinition, LuaCommandOption, LuaEventContext, LuaExecutionContext,
+        LuaModuleManifest, LuaOptionKind,
     },
 };
 
 const MAX_ACTIONS_PER_EXECUTION: usize = 25;
-pub const MAX_CHAT_INPUT_COMMANDS: usize = 100;
-pub const HOST_COMMAND_COUNT: usize = 5;
-pub const MAX_LUA_COMMANDS: usize = MAX_CHAT_INPUT_COMMANDS - HOST_COMMAND_COUNT;
+use crate::discord::commands::MAX_LUA_COMMANDS;
 const MAX_OPTIONS_PER_LEVEL: usize = 25;
 const MAX_DISCOVERY_DEPTH: usize = 16;
 const MAX_DISCOVERY_FILES: usize = 512;
@@ -57,9 +56,9 @@ pub struct LuaEngine {
 struct Registry {
     modules: BTreeMap<String, Arc<LoadedModule>>,
     command_to_module: HashMap<String, String>,
+    command_groups: CommandGroups,
     event_to_modules: HashMap<String, Vec<String>>,
     installer_manifest: Option<InstallManifest>,
-    default_configs: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -68,10 +67,33 @@ struct LoadedModule {
     source: Arc<str>,
     display_name: Arc<str>,
     config_validator: Arc<jsonschema::Validator>,
-    #[allow(dead_code)]
     default_config: serde_json::Value,
     #[allow(dead_code)]
     installer_entry: Option<InstallModuleEntry>,
+}
+
+/// Holds the exact module revision used to resolve and authorize an invocation.
+pub(crate) struct LuaCommandRoute {
+    module: Arc<LoadedModule>,
+    definition: LuaCommandDefinition,
+}
+
+impl LuaCommandRoute {
+    pub fn definition(&self) -> &LuaCommandDefinition {
+        &self.definition
+    }
+
+    pub fn module_id(&self) -> &str {
+        &self.module.manifest.id
+    }
+
+    pub fn default_enabled(&self) -> bool {
+        self.module.manifest.default_enabled
+    }
+
+    pub fn default_config(&self) -> serde_json::Value {
+        self.module.default_config.clone()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -92,6 +114,8 @@ pub enum LuaEngineError {
     },
     #[error("invalid Lua module {script}: {message}")]
     InvalidModule { script: String, message: String },
+    #[error("Lua command was reloaded before execution")]
+    CommandChanged,
     #[error("duplicate Lua module id {0}")]
     DuplicateModule(String),
     #[error("duplicate slash command /{0}")]
@@ -228,6 +252,55 @@ impl LuaEngine {
             .collect()
     }
 
+    pub(crate) async fn slash_command_definitions(&self) -> Vec<super::LuaCommandDefinition> {
+        self.registry
+            .read()
+            .await
+            .command_groups
+            .definitions
+            .clone()
+    }
+
+    pub(crate) async fn command_route(
+        &self,
+        root: &str,
+        subcommand: Option<&str>,
+        prefix: bool,
+    ) -> Option<LuaCommandRoute> {
+        let registry = self.registry.read().await;
+        let grouped = subcommand.and_then(|leaf| registry.command_groups.resolve(root, leaf));
+        let name = grouped.unwrap_or_else(|| {
+            if prefix {
+                registry.command_groups.prefix_name(root)
+            } else {
+                root
+            }
+        });
+        let module_id = registry.command_to_module.get(name)?;
+        let module = registry.modules.get(module_id)?;
+        let definition = module
+            .manifest
+            .commands
+            .iter()
+            .find(|command| command.name == name)?;
+        if grouped.is_none() {
+            if definition.slash_group.is_some() {
+                if !prefix || subcommand.is_some() {
+                    return None;
+                }
+            } else if registry.command_groups.is_group(root)
+                && !subcommand
+                    .is_some_and(|leaf| definition.options.iter().any(|option| option.name == leaf))
+            {
+                return None;
+            }
+        }
+        Some(LuaCommandRoute {
+            module: Arc::clone(module),
+            definition: definition.clone(),
+        })
+    }
+
     pub async fn module_for_command(&self, command: &str) -> Option<String> {
         self.registry
             .read()
@@ -264,9 +337,9 @@ impl LuaEngine {
         self.registry
             .read()
             .await
-            .default_configs
+            .modules
             .get(module_id)
-            .cloned()
+            .map(|module| module.default_config.clone())
             .unwrap_or_else(|| serde_json::json!({}))
     }
 
@@ -335,6 +408,24 @@ impl LuaEngine {
             });
         }
 
+        self.execute_loaded_command(module, command, context).await
+    }
+
+    pub(crate) async fn execute_routed_command(
+        &self,
+        route: &LuaCommandRoute,
+        context: LuaExecutionContext,
+    ) -> Result<Vec<LuaAction>, LuaEngineError> {
+        self.execute_loaded_command(Arc::clone(&route.module), &route.definition.name, context)
+            .await
+    }
+
+    async fn execute_loaded_command(
+        &self,
+        module: Arc<LoadedModule>,
+        command: &str,
+        context: LuaExecutionContext,
+    ) -> Result<Vec<LuaAction>, LuaEngineError> {
         let guild_permit = if let Some(ref gid) = context.guild_id {
             let sem = self.get_guild_semaphore(gid);
             match tokio::time::timeout(self.command_timeout, sem.acquire_owned()).await {
@@ -357,9 +448,19 @@ impl LuaEngine {
             Err(_) => return Err(LuaEngineError::Timeout),
         };
 
+        let current = self.registry.read().await;
+        if !current
+            .modules
+            .get(&module.manifest.id)
+            .is_some_and(|active| Arc::ptr_eq(active, &module))
+        {
+            return Err(LuaEngineError::CommandChanged);
+        }
+        drop(current);
+
         let limits = self.limits;
         let command = command.to_owned();
-        let module_id = module_id.to_owned();
+        let module_id = module.manifest.id.clone();
         tokio::task::spawn_blocking(move || {
             let _global_permit = global_permit;
             let _guild_permit = guild_permit;
@@ -844,10 +945,6 @@ fn build_registry(scripts_dir: &Path, limits: LuaLimits) -> Result<Registry, Lua
             });
         }
 
-        registry
-            .default_configs
-            .insert(manifest.id.clone(), default_config.clone());
-
         registry.modules.insert(
             manifest.id.clone(),
             Arc::new(LoadedModule {
@@ -867,15 +964,17 @@ fn build_registry(scripts_dir: &Path, limits: LuaLimits) -> Result<Registry, Lua
             message: "no .lua modules were found".to_owned(),
         });
     }
-    if registry.command_to_module.len() > MAX_LUA_COMMANDS {
-        return Err(LuaEngineError::InvalidModule {
-            script: scripts_dir.display().to_string(),
-            message: format!(
-                "the project defines {} Lua commands, exceeding limit of {MAX_LUA_COMMANDS} (Discord allows max {MAX_CHAT_INPUT_COMMANDS} commands, {HOST_COMMAND_COUNT} reserved by host)",
-                registry.command_to_module.len()
-            ),
-        });
-    }
+    registry.command_groups = CommandGroups::build(
+        registry
+            .modules
+            .values()
+            .flat_map(|module| &module.manifest.commands),
+        MAX_LUA_COMMANDS,
+    )
+    .map_err(|message| LuaEngineError::InvalidModule {
+        script: scripts_dir.display().to_string(),
+        message,
+    })?;
 
     Ok(registry)
 }
@@ -1005,6 +1104,12 @@ fn inspect_manifest(
                 source,
             })?;
 
+    preflight_value_complexity(
+        &manifest_value,
+        display_name,
+        display_name,
+        MANIFEST_COMPLEXITY,
+    )?;
     lua.from_value(manifest_value)
         .map_err(|source| LuaEngineError::Runtime {
             script: display_name.to_owned(),
@@ -1222,7 +1327,7 @@ fn decode_and_validate_actions(
             })?;
 
         // Preflight complexity guard: inspect raw action table before invoking serde/from_value
-        preflight_action_complexity(&raw_val, module_id, display_name)?;
+        preflight_value_complexity(&raw_val, module_id, display_name, ACTION_COMPLEXITY)?;
 
         let action: LuaAction =
             lua.from_value(raw_val)
@@ -1242,76 +1347,102 @@ fn decode_and_validate_actions(
     Ok(actions)
 }
 
-const MAX_ACTION_DEPTH: usize = 16;
-const MAX_ACTION_NODES: usize = 512;
-const MAX_ACTION_STRING_BYTES: usize = 32_768;
+#[derive(Clone, Copy)]
+struct ValueComplexityLimits {
+    kind: &'static str,
+    depth: usize,
+    nodes: usize,
+    string_bytes: usize,
+}
 
-struct ActionComplexityBudget {
+const ACTION_COMPLEXITY: ValueComplexityLimits = ValueComplexityLimits {
+    kind: "action payload",
+    depth: 16,
+    nodes: 512,
+    string_bytes: 32_768,
+};
+
+const MANIFEST_COMPLEXITY: ValueComplexityLimits = ValueComplexityLimits {
+    kind: "manifest",
+    depth: 32,
+    nodes: 16_384,
+    string_bytes: 128 * 1024,
+};
+
+struct ValueComplexityBudget<'a> {
+    limits: ValueComplexityLimits,
     remaining_nodes: usize,
     remaining_string_bytes: usize,
+    script: &'a str,
+    display_name: &'a str,
 }
 
-fn preflight_action_complexity(
-    val: &Value,
-    module_id: &str,
+fn preflight_value_complexity(
+    value: &Value,
+    script: &str,
     display_name: &str,
+    limits: ValueComplexityLimits,
 ) -> Result<(), LuaEngineError> {
-    let mut budget = ActionComplexityBudget {
-        remaining_nodes: MAX_ACTION_NODES,
-        remaining_string_bytes: MAX_ACTION_STRING_BYTES,
+    let mut budget = ValueComplexityBudget {
+        limits,
+        remaining_nodes: limits.nodes,
+        remaining_string_bytes: limits.string_bytes,
+        script,
+        display_name,
     };
-    inspect_value_complexity(val, 0, &mut budget, module_id, display_name)
+    budget.inspect(value, 0)
 }
 
-fn inspect_value_complexity(
-    val: &Value,
-    depth: usize,
-    budget: &mut ActionComplexityBudget,
-    module_id: &str,
-    display_name: &str,
-) -> Result<(), LuaEngineError> {
-    if depth > MAX_ACTION_DEPTH {
-        return Err(LuaEngineError::InvalidModule {
-            script: module_id.to_owned(),
-            message: format!("action payload nesting depth exceeded limit of {MAX_ACTION_DEPTH}"),
-        });
+impl ValueComplexityBudget<'_> {
+    fn invalid(&self, detail: String) -> LuaEngineError {
+        LuaEngineError::InvalidModule {
+            script: self.script.to_owned(),
+            message: format!("{} {detail}", self.limits.kind),
+        }
     }
-    if budget.remaining_nodes == 0 {
-        return Err(LuaEngineError::InvalidModule {
-            script: module_id.to_owned(),
-            message: format!(
-                "action payload complexity exceeded budget of {MAX_ACTION_NODES} nodes"
-            ),
-        });
-    }
-    budget.remaining_nodes -= 1;
 
-    match val {
-        Value::Table(tbl) => {
-            for pair in tbl.pairs::<Value, Value>() {
-                let (k, v) = pair.map_err(|source| LuaEngineError::Runtime {
-                    script: display_name.to_string(),
-                    source,
-                })?;
-                inspect_value_complexity(&k, depth + 1, budget, module_id, display_name)?;
-                inspect_value_complexity(&v, depth + 1, budget, module_id, display_name)?;
-            }
+    fn inspect(&mut self, value: &Value, depth: usize) -> Result<(), LuaEngineError> {
+        if depth > self.limits.depth {
+            return Err(self.invalid(format!(
+                "nesting depth exceeded limit of {}",
+                self.limits.depth
+            )));
         }
-        Value::String(s) => {
-            let len = s.as_bytes().len();
-            if len > budget.remaining_string_bytes {
-                return Err(LuaEngineError::InvalidModule {
-                    script: module_id.to_owned(),
-                    message: format!(
-                        "action payload string content exceeded limit of {MAX_ACTION_STRING_BYTES} bytes"
-                    ),
-                });
-            }
-            budget.remaining_string_bytes -= len;
+        if self.remaining_nodes == 0 {
+            return Err(self.invalid(format!(
+                "complexity exceeded budget of {} nodes",
+                self.limits.nodes
+            )));
         }
-        _ => {}
+        self.remaining_nodes -= 1;
+
+        match value {
+            Value::Table(table) => {
+                // Raw pairs ignore __pairs. Visit every occurrence, even if the same
+                // table was already visited through another key. Depth also caps cycles.
+                for pair in table.pairs::<Value, Value>() {
+                    let (key, value) = pair.map_err(|source| LuaEngineError::Runtime {
+                        script: self.display_name.to_owned(),
+                        source,
+                    })?;
+                    self.inspect(&key, depth + 1)?;
+                    self.inspect(&value, depth + 1)?;
+                }
+            }
+            Value::String(value) => {
+                let bytes = value.as_bytes().len();
+                if bytes > self.remaining_string_bytes {
+                    return Err(self.invalid(format!(
+                        "string content exceeded limit of {} bytes",
+                        self.limits.string_bytes
+                    )));
+                }
+                self.remaining_string_bytes -= bytes;
+            }
+            _ => {}
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub const MAX_I18N_ARGS: usize = 32;
@@ -1349,7 +1480,7 @@ fn sandboxed_lua(limits: LuaLimits) -> mlua::Result<Lua> {
     api.set("api_version", 1)?;
     api.set(
         "escape_mentions",
-        lua.create_function(|_, input: String| Ok(input.replace('@', "@\u{200B}")))?,
+        lua.create_function(|_, input: String| Ok(super::host_actions::escape_mentions(&input)))?,
     )?;
     api.set(
         "truncate",
@@ -1546,6 +1677,21 @@ fn validate_manifest(
 
     for command in &manifest.commands {
         validate_identifier(&command.name, 32, "command name", display_name)?;
+        if let Some(group) = &command.slash_group {
+            validate_identifier(group, 32, "slash group", display_name)?;
+        }
+        if let Some(leaf) = &command.slash_subcommand {
+            validate_identifier(leaf, 32, "slash subcommand", display_name)?;
+        }
+        if command.prefix_aliases.len() > MAX_OPTIONS_PER_LEVEL {
+            return invalid(
+                display_name,
+                "a command cannot define more than 25 prefix aliases",
+            );
+        }
+        for alias in &command.prefix_aliases {
+            validate_identifier(alias, 32, "prefix alias", display_name)?;
+        }
         let description_length = command.description.chars().count();
         if !(1..=100).contains(&description_length) {
             return invalid(
@@ -1642,6 +1788,117 @@ fn invalid<T>(script: &str, message: &str) -> Result<T, LuaEngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_budget_counts_alias_occurrences_and_string_keys() {
+        let lua = Lua::new();
+        let leaf = lua.create_table().unwrap();
+        leaf.raw_set("field", "abc").unwrap();
+        let root = lua.create_table().unwrap();
+        root.raw_set("left", leaf.clone()).unwrap();
+        root.raw_set("right", leaf).unwrap();
+        let value = Value::Table(root);
+        let exact = ValueComplexityLimits {
+            kind: "manifest",
+            depth: 2,
+            nodes: 9,
+            string_bytes: 25,
+        };
+        preflight_value_complexity(&value, "fixture", "fixture", exact).unwrap();
+        for (limits, expected) in [
+            (ValueComplexityLimits { depth: 1, ..exact }, "nesting depth"),
+            (ValueComplexityLimits { nodes: 8, ..exact }, "complexity"),
+            (
+                ValueComplexityLimits {
+                    string_bytes: 24,
+                    ..exact
+                },
+                "string content",
+            ),
+        ] {
+            let result = preflight_value_complexity(&value, "fixture", "fixture", limits);
+            assert!(
+                matches!(result, Err(LuaEngineError::InvalidModule { message, .. })
+                if message.contains(expected))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_over_budget_is_rejected_at_startup_and_reload() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("budget.lua");
+        let fixture = r#"
+          return {
+            manifest = {
+              id = "budget", name = "Budget", version = "1.0.0",
+              description = DESCRIPTION, category = "test",
+              commands = {{name = "budget", description = "Verify registry"}}
+            },
+            on_command = function() return {{type = "reply", content = "ready"}} end
+          }
+        "#;
+        let limits = LuaLimits {
+            memory_bytes: 4 * 1024 * 1024,
+            instruction_limit: 100_000,
+            hook_granularity: 1000,
+        };
+        let good = fixture.replace("DESCRIPTION", "'Budget test'");
+        fs::write(&file, &good).unwrap();
+        let engine = LuaEngine::load(directory.path(), limits).unwrap();
+        let original = engine.command_route("budget", None, false).await.unwrap();
+        fs::write(
+            &file,
+            fixture.replace(
+                "DESCRIPTION",
+                &format!("string.rep('x', {})", MANIFEST_COMPLEXITY.string_bytes + 1),
+            ),
+        )
+        .unwrap();
+        for result in [
+            LuaEngine::load(directory.path(), limits).map(|_| ()),
+            engine.reload().await.map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(LuaEngineError::InvalidModule { message, .. })
+                if message.contains("manifest string content"))
+            );
+        }
+        let current = engine.command_route("budget", None, false).await.unwrap();
+        assert!(Arc::ptr_eq(&original.module, &current.module));
+        let context = LuaExecutionContext {
+            guild_id: None,
+            channel_id: "42".to_owned(),
+            user_id: "43".to_owned(),
+            user_name: "test".to_owned(),
+            member_roles: Vec::new(),
+            member_permissions: "0".to_owned(),
+            locale: "en".to_owned(),
+            options: serde_json::json!({}),
+            config: serde_json::json!({}),
+        };
+        let actions = engine
+            .execute_routed_command(&original, context.clone())
+            .await
+            .unwrap();
+        assert!(
+            matches!(actions.as_slice(), [LuaAction::Reply { content, .. }] if content == "ready")
+        );
+
+        fs::write(&file, good.replace("ready", "reloaded")).unwrap();
+        engine.reload().await.unwrap();
+        let next = engine.command_route("budget", None, false).await.unwrap();
+        assert!(matches!(
+            engine
+                .execute_routed_command(&original, context.clone())
+                .await,
+            Err(LuaEngineError::CommandChanged)
+        ));
+        let actions = engine.execute_routed_command(&next, context).await.unwrap();
+        assert!(
+            matches!(actions.as_slice(), [LuaAction::Reply { content, .. }] if content == "reloaded")
+        );
+    }
 
     #[test]
     fn test_rustybot_t_in_lua() {

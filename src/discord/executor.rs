@@ -56,6 +56,29 @@ pub struct ActionOrigin {
     pub interaction_id: Option<String>,
 }
 
+impl ActionOrigin {
+    pub(super) fn for_slash(command: &CommandInteraction) -> Self {
+        Self {
+            guild_id: command.guild_id,
+            channel_id: Some(command.channel_id),
+            actor_id: Some(command.user.id),
+            actor_permissions: command
+                .member
+                .as_ref()
+                .and_then(|member| member.permissions)
+                .unwrap_or_default(),
+            actor_roles: command
+                .member
+                .as_ref()
+                .map(|member| member.roles.clone())
+                .unwrap_or_default(),
+            app_permissions: command.app_permissions.unwrap_or_default(),
+            enforce_actor_permissions: true,
+            interaction_id: Some(command.id.to_string()),
+        }
+    }
+}
+
 pub fn chunk_discord_text(text: &str, limit: usize) -> Vec<String> {
     if text.len() <= limit {
         return vec![text.to_owned()];
@@ -208,106 +231,104 @@ pub async fn execute_command_actions(
             .await?;
     }
 
-    let actor_roles = command
-        .member
-        .as_ref()
-        .map(|m| m.roles.clone())
-        .unwrap_or_default();
+    run_command_actions(
+        ctx,
+        state,
+        &CommandDelivery::Slash(command),
+        module_id,
+        &ActionOrigin::for_slash(command),
+        actions,
+        first_reply,
+    )
+    .await
+}
 
-    let origin = ActionOrigin {
-        guild_id: command.guild_id,
+pub(super) enum CommandDelivery<'a> {
+    Slash(&'a CommandInteraction),
+    Prefix(&'a serenity::all::Message),
+}
 
-        channel_id: Some(command.channel_id),
+impl CommandDelivery<'_> {
+    pub(super) async fn reply(&self, ctx: &Context, text: &str, private: bool) -> Result<()> {
+        for chunk in chunk_discord_text(text, 1950) {
+            match self {
+                Self::Slash(command) => {
+                    command
+                        .create_followup(
+                            &ctx.http,
+                            CreateInteractionResponseFollowup::new()
+                                .content(chunk)
+                                .ephemeral(private)
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await?;
+                }
+                Self::Prefix(message) => {
+                    let response = CreateMessage::new()
+                        .content(chunk)
+                        .allowed_mentions(CreateAllowedMentions::new());
+                    if private {
+                        if message
+                            .author
+                            .direct_message(&ctx.http, response)
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!("Private prefix command reply could not be delivered");
+                        }
+                    } else {
+                        message.channel_id.send_message(&ctx.http, response).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
-        actor_id: Some(command.user.id),
-
-        actor_permissions: command
-            .member
-            .as_ref()
-            .and_then(|member| member.permissions)
-            .unwrap_or_else(Permissions::empty),
-
-        actor_roles,
-
-        app_permissions: command.app_permissions.unwrap_or_else(Permissions::empty),
-
-        enforce_actor_permissions: true,
-
-        interaction_id: Some(command.id.get().to_string()),
-    };
-
+pub(super) async fn run_command_actions(
+    ctx: &Context,
+    state: &AppState,
+    delivery: &CommandDelivery<'_>,
+    module_id: &str,
+    origin: &ActionOrigin,
+    actions: &[LuaAction],
+    first_reply: Option<usize>,
+) -> Result<()> {
     for (index, action) in actions.iter().enumerate() {
         if Some(index) == first_reply {
             continue;
         }
 
         if let LuaAction::Reply { content, ephemeral } = action {
-            for chunk in chunk_discord_text(content, 1950) {
-                command
-                    .create_followup(
-                        &ctx.http,
-                        CreateInteractionResponseFollowup::new()
-                            .content(chunk)
-                            .ephemeral(*ephemeral)
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    )
-                    .await?;
+            if let Err(error) = delivery.reply(ctx, content, *ephemeral).await {
+                tracing::warn!(module_id, ?error, "Lua command reply delivery failed");
+                if matches!(delivery, CommandDelivery::Slash(_)) {
+                    return Err(error);
+                }
             }
-
             continue;
         }
 
-        match execute_action(ctx, state, module_id, &origin, action).await {
-            Ok(Some(status)) => {
-                for chunk in chunk_discord_text(&status, 1950) {
-                    command
-                        .create_followup(
-                            &ctx.http,
-                            CreateInteractionResponseFollowup::new()
-                                .content(chunk)
-                                .ephemeral(true)
-                                .allowed_mentions(CreateAllowedMentions::new()),
-                        )
-                        .await?;
-                }
-            }
-
+        match execute_action(ctx, state, module_id, origin, action).await {
+            Ok(Some(status)) => delivery.reply(ctx, &status, true).await?,
             Ok(None) => {}
-
             Err(error) => {
                 tracing::warn!(
-
                     module_id,
-
-                    command = %command.data.name,
-
-                    user_id = %command.user.id,
-
+                    action = action.policy_action_key(),
                     ?error,
-
                     "Lua action failed"
-
                 );
-
-                for chunk in
-                    chunk_discord_text(&format!("Nie udało się wykonać akcji: {error}"), 1950)
-                {
-                    command
-                        .create_followup(
-                            &ctx.http,
-                            CreateInteractionResponseFollowup::new()
-                                .content(chunk)
-                                .ephemeral(true)
-                                .allowed_mentions(CreateAllowedMentions::new()),
-                        )
-                        .await?;
+                let text = if matches!(delivery, CommandDelivery::Slash(_)) {
+                    format!("Nie udało się wykonać akcji: {error}")
+                } else {
+                    "This action could not be completed.".to_owned()
+                };
+                delivery.reply(ctx, &text, true).await?;
+                if !matches!(action, LuaAction::SendMessage { .. }) {
+                    break;
                 }
-
-                if matches!(action, LuaAction::SendMessage { .. }) {
-                    continue;
-                }
-
-                break;
             }
         }
     }
@@ -553,6 +574,10 @@ fn action_rate_limit_scope(action: &LuaAction) -> Option<&'static str> {
         LuaAction::Birthday { .. } => Some("birthday"),
         LuaAction::Afk { .. } => Some("afk"),
         LuaAction::Economy { .. } => Some("economy"),
+        LuaAction::TempVoice { .. } => Some("destructive_admin"),
+        LuaAction::LogEmbed { .. } => Some("log_embed"),
+        LuaAction::Modmail { .. } => Some("modmail"),
+        LuaAction::RenderCard { .. } => Some("render_card"),
 
         LuaAction::BanMember { .. }
         | LuaAction::KickMember { .. }
@@ -565,7 +590,7 @@ fn action_rate_limit_scope(action: &LuaAction) -> Option<&'static str> {
     }
 }
 
-async fn execute_action(
+pub(super) async fn execute_action(
     ctx: &Context,
 
     state: &AppState,
@@ -699,6 +724,12 @@ async fn execute_action(
     }
 
     match action {
+        LuaAction::TempVoice { .. }
+        | LuaAction::LogEmbed { .. }
+        | LuaAction::Modmail { .. }
+        | LuaAction::RenderCard { .. } => {
+            super::host_actions::execute(ctx, state, module_id, origin, action).await
+        }
         LuaAction::Reply { .. } => Ok(None),
 
         LuaAction::SendMessage {
