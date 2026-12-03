@@ -73,6 +73,12 @@ jobs:
           cargo check --locked
           git diff --exit-code Cargo.lock
 
+      - name: Verify the voice dependency build policy
+        run: |
+          rustc --edition 2024 --test build.rs -o "$RUNNER_TEMP/voice-build-policy"
+          "$RUNNER_TEMP/voice-build-policy"
+          bash scripts/check-dalek-build.sh dev
+
       - name: Run Clippy
         shell: bash
         run: |
@@ -184,6 +190,9 @@ jobs:
 
       - name: Install workspace build dependencies
         run: bash scripts/install-ci-dependencies.sh
+
+      - name: Verify the migrator voice dependency backend
+        run: bash scripts/check-dalek-build.sh dev --manifest-path tools/noctis-migrator/Cargo.toml
 
       - name: Run migrator Clippy
         run: cargo clippy --locked --manifest-path tools/noctis-migrator/Cargo.toml --all-targets --all-features -- -D warnings
@@ -309,5 +318,5 @@ jobs:
           arguments: --all-features
 
       - name: Dependency Review
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         uses: actions/dependency-review-action@v4
