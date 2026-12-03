@@ -99,3 +99,75 @@ and apply the complete M-03 migrations through 0080 followed by migration 0090.
 The fixture checks lock contention in the bank and reputation paths, the XP
 scope and maximum rule, room permissions loaded from imported rows, Modmail
 case selection and transcript rows, and news replay across monitor scopes.
+
+## Imported community schedules
+
+The four effects in `src/discord/noctis_recurring.rs` follow the scheduler
+cases in `src/services/scheduler_service.cpp` and the recipient ordering in
+`src/services/daily_blessing_selection.hpp` from Noctis. The
+[source handoff](../../tools/noctis-migrator/ACTIVE-HANDOFF.md#recurring-schedules) defines the
+staged timestamps and the operator's cutover responsibilities. PostgreSQL
+remains the only scheduler backend for imported work. Configuration and
+activation require the integrated central supervisor from #442.
+
+| Job | Supervisor integration and effect |
+| --- | --- |
+| `voice_xp_tick` | Call `CommunityDiscord::voice_tick(tx, VoiceTick::Xp)` in the claim savepoint. Complete with a 60-second interval from execution. The guild Progression or `levels` module must be enabled and set a positive `voice_xp_per_minute`. Award one current minute, including the active XP boost, and update the rank and UTC snapshot together. |
+| `voice_affinity_tick` | Call `CommunityDiscord::voice_tick(tx, VoiceTick::Affinity)` in the claim savepoint. Complete with a 60-second interval from execution. Enable `voice_affinity_enabled` in the guild Progression or `levels` module. Track pairs sharing a channel, independent of the XP rate. |
+| `tempvoice_cleanup` | Call `CommunityDiscord::tempvoice_cleanup(tx, now)` while the supervisor owns the occurrence. Advance by its returned interval. The adapter uses the staged guild scope, age and batch limit, with defaults of 300 seconds, 600 seconds and 25 rooms and the legacy floors of 60 seconds. It checks live occupancy, respects a later creator expiry, and reconciles missing voice/companion channels by immutable Discord ID. |
+| `daily_blessing` | Call `CommunityDiscord::daily_blessing(pool, due_at, now)` while the supervisor still owns the original occurrence. It uses a separate database connection so its reservation commits before Discord receives a request. Advance to the exact returned civil deadline on `Complete`. Persist a paused state without advancing `due_at` or issuing an automatic retry on `NeedsReconciliation`. |
+
+Supply the live Serenity cache, HTTP client and shard manager from the same
+application instance. Wait for healthy shards and snapshots. Keep the
+migration runtime opt-in, fence single-development-guild workers, and leave
+activation to the cutover operator. Any paused or exhausted runtime row
+continues to suppress the old writer in its scope. The native voice loop can
+still reconcile tier roles after the supervised XP transaction commits. The
+first tick after an outage samples current occupants once. Imported voice
+state rows and missed minutes never generate back pay. AFK, bots and members
+whose bot status is unknown are excluded from the two accruals. Cleanup counts
+all occupants, including bots. Discord has no atomic check-and-delete for an
+empty channel. The last gateway check occurs immediately before the REST call.
+
+For imported Blessing, enable one verified destination guild and set
+`daily_blessing_config.settings.use_global_catalog` to true. Use its configured
+civil time and IANA zone, and preserve the imported `last_post_on` date. The
+source uses Warsaw civil time. The adapter accepts additional configured zones
+with the same civil-clock semantics. An enabled local guild catalog stays with
+its existing timer. No global catalog, guild, channel or new voice setting is
+enabled by default. Blessing uses the global recipient counters, cached live
+members and voice state, and the guild's imported last-seen or recent XP time.
+It rotates eligible catalog entries by last delivery timestamp, so a stable
+catalog cycles without clearing historical delivery dates. Its known-member
+cohort can be smaller than the legacy roster until Discord fills the cache.
+
+A confirmed Blessing changes the global message and recipient totals and the
+civil-date marker in one transaction. A lost Discord response, ambiguous
+receipt or process crash leaves a durable reservation. The operator must
+locate the message in the stored channel before using `reconcile_blessing`.
+The adapter verifies the bot author and unique receipt footer before counting
+it. The posting channel requires permission to send and embed links. Keep the
+job paused if Discord cannot prove the result. The public CLI action to provide
+the message ID and resume belongs in #442's integration. The adapter preserves
+the settled occurrence and its next deadline until another delivery replaces
+it, so a further crash between the receipt and scheduler commit cannot send
+the same occurrence again. The privacy registry clears the pending recipient
+on verified erasure while retaining the delivery reservation itself.
+
+### Isolated recurring-effect verification
+
+Use an empty PostgreSQL database named `m05_recurring_fixture` on `127.0.0.1`.
+Set `M05_RECURRING_DATABASE_URL` to that fixture. The tests apply the repository
+migrations automatically. Recreate the database before another run.
+
+```sh
+cargo test --locked --all-features --lib noctis_recurring -- --include-ignored
+```
+
+The fixture checks the SQL effects with two pools, claim rollback and retry,
+ignored imported voice state, tenant isolation, cleanup occupancy and lost
+DELETE response, global Blessing counts after lost POST, and Warsaw daylight
+saving transitions. The fixture uses synthetic Discord responses. Before
+activation, verify the integrated supervisor wiring, OAuth application channel
+permissions, gateway reconnect and operator receipt reconciliation on an
+isolated Discord environment.
