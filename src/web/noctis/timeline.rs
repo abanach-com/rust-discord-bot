@@ -23,6 +23,10 @@ pub(super) fn router() -> Router<WebState> {
         .route("/api/public/arpg/games/{game}", get(game))
         .route("/api/public/arpg/games/{game}/seasons", get(game_seasons))
         .route(
+            "/api/public/arpg/games/{game}/steam-players",
+            get(steam_players),
+        )
+        .route(
             "/api/public/arpg/games/{game}/calendar.ics",
             get(game_calendar),
         )
@@ -133,6 +137,82 @@ async fn game_seasons(
     season_page(&state, Some(&game), &page, false)
         .await
         .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SteamHistoryQuery {
+    days: Option<i32>,
+    points: Option<i64>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct SteamSnapshot {
+    at: Timestamp,
+    players: i64,
+}
+
+async fn steam_players(
+    State(state): State<WebState>,
+    Path(game): Path<String>,
+    Query(query): Query<SteamHistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    validate_slug(&game)?;
+    let days = query.days.unwrap_or(30);
+    let points = query.points.unwrap_or(720);
+    if !(1..=3650).contains(&days) || !(24..=5000).contains(&points) {
+        return Err(ApiError::bad_request("Use 1–3650 days and 24–5000 points."));
+    }
+    let pool = database(&state)?;
+    let (name, steam_app_id): (String, Option<i64>) =
+        sqlx::query_as("SELECT LEFT(name, 200), steam_app_id FROM arpg_games WHERE game_key = $1")
+            .bind(&game)
+            .fetch_optional(pool)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(|| ApiError::not_found("Game was not found."))?;
+
+    let bucket = ((i64::from(days) * 86_400 + points - 1) / points).max(600);
+    let snapshots: Vec<SteamSnapshot> = sqlx::query_as(
+        "SELECT date_bin(make_interval(secs => $2::DOUBLE PRECISION), sampled_at,
+                    NOW() - make_interval(days => $3)) AS at,
+                ROUND(AVG(player_count))::BIGINT AS players
+         FROM arpg_steam_player_samples
+         WHERE game_key = $1 AND sampled_at >= NOW() - make_interval(days => $3)
+            AND sampled_at < NOW()
+         GROUP BY 1 ORDER BY 1 LIMIT $4",
+    )
+    .bind(&game)
+    .bind(bucket as f64)
+    .bind(days)
+    .bind(points)
+    .fetch_all(pool)
+    .await
+    .map_err(store_error)?;
+    let current: Option<SteamSnapshot> = sqlx::query_as(
+        "SELECT sampled_at AS at, player_count AS players
+         FROM arpg_steam_player_samples WHERE game_key = $1 AND sampled_at <= NOW()
+         ORDER BY sampled_at DESC LIMIT 1",
+    )
+    .bind(&game)
+    .fetch_optional(pool)
+    .await
+    .map_err(store_error)?;
+    let all_time_peak: Option<i64> = sqlx::query_scalar(
+        "SELECT player_count FROM arpg_steam_player_records
+         WHERE game_key = $1 AND record_kind = 'all_time_peak'",
+    )
+    .bind(&game)
+    .fetch_optional(pool)
+    .await
+    .map_err(store_error)?;
+
+    Ok(Json(json!({
+        "game": game, "name": name, "steam_app_id": steam_app_id,
+        "range_days": days, "data": snapshots, "all_time_peak": all_time_peak,
+        "current_players": current.as_ref().map(|sample| sample.players),
+        "updated_at": current.map(|sample| sample.at),
+    })))
 }
 
 async fn timeline_admin(
