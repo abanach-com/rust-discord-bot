@@ -194,7 +194,22 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         "roster",
         ["user_id"],
         [],
-        ["nickname", "joined_at", "role_ids", "updated_at"]
+        [
+            "nickname",
+            "joined_at",
+            "role_ids",
+            "last_seen_at",
+            "left_at",
+            "updated_at"
+        ]
+    ),
+    noctis_dataset!(
+        "guild_roster_member_roles",
+        "Roster role associations",
+        "roster",
+        ["user_id"],
+        [],
+        ["role_id"]
     ),
     noctis_dataset!(
         "noctis_pending_jobs",
@@ -280,6 +295,14 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         ["user_id"],
         [],
         ["name", "status", "updated_at"]
+    ),
+    noctis_dataset!(
+        "temp_voice_interface_messages",
+        "Temporary voice interface attribution",
+        "temp_voice",
+        [],
+        ["posted_by_user_id"],
+        ["channel_id", "message_id", "created_at", "updated_at"]
     ),
     noctis_dataset!(
         "temp_voice_permissions",
@@ -432,8 +455,10 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
             "channel_id",
             "message_id",
             "game",
+            "activity",
             "status",
             "created_at",
+            "closed_at",
             "expires_at"
         ]
     ),

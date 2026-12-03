@@ -3,6 +3,8 @@ use rusty_discord_bot::integrations::credentials::CredentialCrypto;
 use serde_json::{Map, Value};
 use sqlx::{Row, mysql::MySqlRow};
 
+mod active;
+
 pub(crate) type Record = Map<String, Value>;
 
 #[derive(Clone, Copy)]
@@ -16,12 +18,19 @@ enum Kind {
     OptionalBigint,
     Integer,
     OptionalInteger,
+    SignedInt,
+    SignedBigint,
+    Float,
+    OptionalFloat,
+    OptionalDecimal,
     TinyUnsigned,
     Date,
     Time,
     Timestamp,
     OptionalTimestamp,
     JsonObject,
+    OptionalJson,
+    SnowflakeArray,
     Credential,
 }
 use Kind::*;
@@ -34,6 +43,13 @@ pub(crate) struct Dataset {
     pub keys: &'static [&'static str],
     fields: &'static [(&'static str, Kind)],
 }
+
+pub(crate) fn mappings() -> impl Iterator<Item = Dataset> {
+    DATASETS.iter().chain(active::DATASETS).copied()
+}
+
+// These tables contribute values to the aggregate progression destination.
+pub(crate) const PROGRESSION_INPUTS: &[&str] = &["economy_wallets", "reputation"];
 
 pub(crate) const DATASETS: &[Dataset] = &[
     Dataset {
@@ -79,11 +95,29 @@ pub(crate) const DATASETS: &[Dataset] = &[
     Dataset {
         source: "member_xp",
         target: "member_progress",
-        query: "SELECT CAST(guild_id AS CHAR) AS guild_id, CAST(user_id AS CHAR) AS user_id,
-                       CAST(CAST(text_xp AS DECIMAL(20,0)) + voice_xp AS CHAR) AS xp,
-                       CAST(level AS CHAR) AS level, CAST(message_count AS CHAR) AS messages,
-                       CAST(last_xp_at AS CHAR) AS last_xp_at, CAST(updated_at AS CHAR) AS updated_at
-                FROM member_xp ORDER BY guild_id, user_id LIMIT ? OFFSET ?",
+        query: "WITH progression_keys AS (
+                    SELECT guild_id, user_id FROM member_xp
+                    UNION SELECT guild_id, user_id FROM economy_wallets
+                    UNION SELECT guild_id, user_id FROM reputation
+                )
+                SELECT CAST(k.guild_id AS CHAR) AS guild_id, CAST(k.user_id AS CHAR) AS user_id,
+                       CAST(CAST(COALESCE(x.text_xp, 0) AS DECIMAL(20,0)) + COALESCE(x.voice_xp, 0) AS CHAR) AS xp,
+                       CAST(COALESCE(x.level, 0) AS CHAR) AS level,
+                       CAST(COALESCE(x.message_count, 0) AS CHAR) AS messages,
+                       CAST(COALESCE(w.balance, 0) AS CHAR) AS coins,
+                       CAST(COALESCE(r.points, 0) AS CHAR) AS reputation,
+                       CAST(x.last_xp_at AS CHAR) AS last_xp_at,
+                       CAST(w.last_daily_at AS CHAR) AS last_daily_at,
+                       CAST(r.updated_at AS CHAR) AS noctis_reputation_updated_at,
+                       CAST(GREATEST(
+                           COALESCE(x.updated_at, w.updated_at, r.updated_at),
+                           COALESCE(w.updated_at, x.updated_at, r.updated_at),
+                           COALESCE(r.updated_at, x.updated_at, w.updated_at)
+                       ) AS CHAR) AS updated_at
+                FROM progression_keys k LEFT JOIN member_xp x USING (guild_id, user_id)
+                LEFT JOIN economy_wallets w ON w.guild_id = k.guild_id AND w.user_id = k.user_id
+                LEFT JOIN reputation r ON r.guild_id = k.guild_id AND r.user_id = k.user_id
+                ORDER BY k.guild_id, k.user_id LIMIT ? OFFSET ?",
         keys: &["guild_id", "user_id"],
         fields: &[
             ("guild_id", Snowflake),
@@ -91,7 +125,11 @@ pub(crate) const DATASETS: &[Dataset] = &[
             ("xp", Bigint),
             ("level", Integer),
             ("messages", Bigint),
+            ("coins", Bigint),
+            ("reputation", Bigint),
             ("last_xp_at", OptionalTimestamp),
+            ("last_daily_at", OptionalTimestamp),
+            ("noctis_reputation_updated_at", OptionalTimestamp),
             ("updated_at", Timestamp),
         ],
     },
@@ -311,7 +349,7 @@ pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
     DeferredSource {
         table: "scheduled_tasks",
         count: "SELECT COUNT(*) FROM scheduled_tasks WHERE completed_at IS NULL AND failed_at IS NULL",
-        reason: "pending jobs need guild and subject attribution",
+        reason: "pending jobs need a runtime handoff or trusted subject attribution",
     },
     DeferredSource {
         table: "pob_poe_oauth_tokens",
@@ -327,6 +365,15 @@ pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
 
 impl Dataset {
     pub fn decode_source(self, row: &MySqlRow) -> Result<Record> {
+        if self.target == "arpg_steam_discord_monitors" {
+            let diagnostic: String = row
+                .try_get("unattributed_error")
+                .map_err(|_| bad_field("last_error"))?;
+            ensure!(
+                diagnostic == "0",
+                "Steam monitor diagnostic needs subject attribution"
+            );
+        }
         let mut record = Record::new();
         for &(name, kind) in self.fields {
             let value = match kind {
@@ -347,6 +394,18 @@ impl Dataset {
             ensure!(
                 record["first_user_id"] != record["second_user_id"],
                 "self-affinity pair"
+            );
+        }
+        if self.target == "temp_voice_creators" {
+            ensure!(
+                record["ownerless"].as_bool() == Some(false),
+                "ownerless creator needs a runtime mapping"
+            );
+        }
+        if self.target == "temp_voice_channels" {
+            ensure!(
+                record["waiting_room"].as_bool() == Some(false),
+                "waiting room needs a runtime mapping"
             );
         }
         Ok(record)
@@ -375,10 +434,15 @@ impl Dataset {
             .map(|(name, _)| format!("{name} = EXCLUDED.{name}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let conflict = if updates.is_empty() {
+            "DO NOTHING".to_owned()
+        } else {
+            format!("DO UPDATE SET {updates}")
+        };
         format!(
             "INSERT INTO public.{table} ({columns})
              SELECT {columns} FROM jsonb_populate_recordset(NULL::public.{table}, $1)
-             ON CONFLICT ({keys}) DO UPDATE SET {updates}"
+             ON CONFLICT ({keys}) {conflict}"
         )
     }
 
@@ -387,7 +451,13 @@ impl Dataset {
         let projection = self
             .fields
             .iter()
-            .map(|(name, _)| format!("t.{name}"))
+            .map(|(name, kind)| {
+                if matches!(kind, OptionalDecimal) {
+                    format!("t.{name}::TEXT AS {name}")
+                } else {
+                    format!("t.{name}")
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let matches = self
@@ -428,6 +498,10 @@ impl Dataset {
                     .parse::<jiff::Timestamp>()
                     .map_err(|_| bad_field(field))?;
                 row.insert(field.to_owned(), Value::String(timestamp.to_string()));
+            }
+            if matches!(kind, Float | OptionalFloat) && !row[field].is_null() {
+                let number = row[field].as_f64().with_context(|| bad_field(field))?;
+                row.insert(field.to_owned(), Value::from(number));
             }
         }
         self.map_credentials(row, |guild, entity, id, field, value| {
@@ -471,7 +545,14 @@ fn bad_field(field: &str) -> anyhow::Error {
 fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
     let optional = matches!(
         kind,
-        OptionalText | OptionalSnowflake | OptionalInteger | OptionalBigint | OptionalTimestamp
+        OptionalText
+            | OptionalSnowflake
+            | OptionalInteger
+            | OptionalBigint
+            | OptionalTimestamp
+            | OptionalFloat
+            | OptionalDecimal
+            | OptionalJson
     );
     let Some(value) = value else {
         ensure!(optional, "required field is missing");
@@ -493,6 +574,23 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             let number: i64 = value.parse()?;
             ensure!(number >= 0, "negative counter");
             Ok(Value::from(number))
+        }
+        SignedBigint => Ok(Value::from(value.parse::<i64>()?)),
+        SignedInt => Ok(Value::from(value.parse::<i32>()?)),
+        Float | OptionalFloat => {
+            let number = serde_json::Number::from_f64(value.parse()?).context("nonfinite float")?;
+            Ok(Value::Number(number))
+        }
+        OptionalDecimal => {
+            let (whole, fraction) = value.split_once('.').context("missing decimal scale")?;
+            ensure!(
+                whole.bytes().all(|byte| byte.is_ascii_digit())
+                    && (1..=12).contains(&whole.len())
+                    && fraction.len() == 2
+                    && fraction.bytes().all(|byte| byte.is_ascii_digit()),
+                "invalid nonnegative decimal average"
+            );
+            Ok(Value::String(value))
         }
         Integer | OptionalInteger => {
             let number: i32 = value.parse()?;
@@ -524,6 +622,14 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             let json: Value = serde_json::from_str(&value)?;
             ensure!(json.is_object(), "invalid JSON object");
             Ok(json)
+        }
+        OptionalJson => Ok(serde_json::from_str(&value)?),
+        SnowflakeArray => {
+            let values = serde_json::from_str::<Vec<String>>(&value)?;
+            values
+                .into_iter()
+                .map(|id| normalize_source(Some(id), Snowflake))
+                .collect()
         }
         Text | OptionalText => Ok(Value::String(value)),
     }

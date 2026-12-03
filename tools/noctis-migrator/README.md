@@ -1,12 +1,12 @@
 # Noctis migrator
 
-This ETL slice imports 12 MariaDB tables into 13 PostgreSQL destinations.
+This ETL slice imports 37 MariaDB tables into 37 PostgreSQL destinations.
 The [source coverage matrix](source-coverage.csv) lists every base table
 from the deployed MariaDB catalog observed on 2026-12-02 and identifies
 the destination or outstanding mapping. Read-only catalog and aggregate
 checks found 162 InnoDB tables, including 84 containing rows. Of those,
-11 have import mappings, 3 are explicitly excluded, 1 needs a pending-job
-mapping, and 69 have deferred data. Empty deferred tables are checked
+36 have import mappings, 3 are explicitly excluded, 1 needs a pending-job
+handoff, and 44 have deferred data. Empty deferred tables are checked
 again at runtime. Apply remains blocked while any deferred data exists.
 
 The local source snapshot declares 84 table names across its schema and
@@ -19,6 +19,7 @@ the import gate.
 | --- | --- | --- |
 | `guilds` | `guilds` | Both legacy `schema.sql` files and the dashboard writes that insert only a guild ID. Name and prefix can be null. |
 | `member_xp` | `member_xp_details`, `member_progress` | Both legacy `schema.sql` files and the leveling writers. The composite guild/user key and nullable last XP timestamp are preserved. |
+| `economy_wallets`, `reputation`, `reputation_events` | `member_progress`, `economy_bank_balances`, `reputation_events` | The progression projection combines source rows by guild and user, including economy-only users. Keep wallet/bank balances, last claims, reputation totals and attributed events. The source events have no numeric amount. |
 | `member_xp_snapshots` | `member_xp_snapshots` | Legacy migration `050_member_xp_snapshots.sql` and the daily scheduler insert. Snapshots have a guild/date/user key and carry cumulative counters. Historical level is null. |
 | `webhook_registry` | `webhook_registry` | Both legacy `schema.sql` files, migration `006_collaboration_tools.sql` and the webhook module insert. The webhook ID is unique and creator attribution can be null. |
 | `audit_log_cursor`, `level_rewards` | Same names | The audit snowflake remains textual. All tier keys and the previous-role removal flag are preserved. |
@@ -26,8 +27,9 @@ the import gate.
 | `welcome_recruitment_messages` | `welcome_recruitment_messages` | The source user/channel identity is preserved and the subject is covered by guild-scoped export and erasure. |
 | `daily_blessing_config` | `daily_blessing_config` | The Warsaw schedule and last local posting date match the M-05 duplicate-post guard. |
 | `arpg_games`, `arpg_seasons`, `arpg_steam_player_samples` | Same names | Source game IDs resolve to stable slugs. Source metadata and microsecond timestamps are preserved. |
+| Guild roster, LFG, TempVoice, Steam history and PoE2 reference tables | See the coverage matrix | Map role associations, source identifiers, actual consumer configuration keys, optional observations and exact values as typed fields. |
 
-PostgreSQL migrations 0078–0079 preserve source metadata and nullability
+PostgreSQL migrations 0078–0080 preserve source metadata and nullability
 while retaining the checksums of migrations 0070–0077. Imported guild
 prefix metadata does not enable command routing. Enabling M-02 routing
 requires a reviewed mapping of legacy enablement into the existing
@@ -37,7 +39,7 @@ requires a reviewed mapping of legacy enablement into the existing
 
 | Source | Verified data contract | Required before import |
 | --- | --- | --- |
-| `scheduled_tasks` | Both schemas, migrations `001_initial.sql` and `002_scheduler_runtime.sql`, the scheduler and the reminder writer show an unsigned task ID, type, JSON text, attempt count, and nullable terminal timestamps. There are no uniform guild and user fields. In particular, `send_message` can carry just a channel ID and content. | Attribute each supported task kind to its guild and subjects using trusted identifiers and define its destination handler. Completed and failed tasks are ignored. |
+| `scheduled_tasks` | The deployed source has recurring workers with no uniform guild or user fields. The same scheduler also accepts ad hoc tasks such as `send_message`. | Approve the [runtime handoff](ACTIVE-HANDOFF.md) for all ten active recurring kinds and require trusted attribution for subject-scoped work. Completed and failed tasks are ignored. |
 | `pob_poe_oauth_tokens` | Legacy migration `062_pob_poe_oauth_tokens.sql` and the OAuth writer store one row per Discord user. Both token fields are non-null encrypted blobs. The table has no guild key. | Approve a destination scope and credential migration or re-authorization flow. Existing ciphertext requires the legacy key before any re-encryption. |
 | `tickets.transcript_path` | Both schemas and migration `001_initial.sql` store a nullable file reference on the ticket row. The local ticket writer records open and close state, and the snapshot has a transcript command stub. The available source does not establish a file format or export inventory. Modmail messages are separate database rows with a nullable author ID, direction and message text. | Map legacy tickets into stable destination UUIDs and verify the transcript inventory and format. Resolve references within an approved local import root and persist content through `TranscriptCrypto` using the destination ticket and guild. |
 
@@ -52,7 +54,7 @@ jobs, PoB credential counts or ticket transcript counts stop all modes
 before opening the PostgreSQL connection. Gateway events, dashboard
 sessions, legacy schema history and command registrations are excluded.
 
-Other domains covered by migrations 0070–0079 still need source mappings,
+Other domains covered by migrations 0070–0080 still need source mappings,
 including global blessing content/counters, logging payloads, active
 TempVoice state, archive media, PoB builds and aRPG delivery deduplication
 state. The storage API provides guild-scoped erasure and a privacy
@@ -72,7 +74,7 @@ deleted records.
 
 ## Run locally
 
-Apply the application's SQLx migrations through 0079 to an isolated
+Apply the application's SQLx migrations through 0080 to an isolated
 PostgreSQL database first. Set these environment variables for the CLI
 process.
 
@@ -126,9 +128,9 @@ cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --includ
 ```
 
 In the MariaDB 11.8.10 and PostgreSQL 18.6 rehearsal, the first application
-wrote 1,013 rows across 13 destinations. The second application wrote zero
+wrote 1,038 rows across 37 destinations. The second application wrote zero
 destination rows and retained the encrypted webhook value. Verification
-matched the counts and checksums for all 13 destinations and rejected a
+matched the counts and checksums for all 37 destinations and rejected a
 deliberately modified target row. The test also checks that deferred and
 unreviewed data prevent writes, that errors omit private fixture values,
 and that guild-scoped export and erasure protect other guilds' records.

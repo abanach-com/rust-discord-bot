@@ -9,10 +9,10 @@ arpg_network_monitors,deferred,arpg_network_monitors,Preserve delivery configura
 arpg_network_sources,deferred,arpg_network_sources,Reconcile monitor/game ownership and source watermark semantics.
 arpg_news,deferred,arpg_news,Reconcile source game and provider keys and verify the destination consumer.
 arpg_seasons,import,arpg_seasons,Resolve legacy game ID to slug and preserve season metadata and dates.
-arpg_steam_discord_monitors,deferred,arpg_steam_discord_monitors,Reconcile source game and provider keys and verify the destination consumer.
-arpg_steam_league_memory,deferred,arpg_steam_league_memory,Preserve the per-game league identity and rollover state.
-arpg_steam_player_aggregates,deferred,arpg_steam_player_aggregates,Reconcile the source rollup windows and aggregate precision.
-arpg_steam_player_records,deferred,arpg_steam_player_records,"Preserve record kind, sample period and game identity."
+arpg_steam_discord_monitors,import,arpg_steam_discord_monitors,Preserve the game relation and legacy panel in its original voice channel. Verify Discord application ownership before activation.
+arpg_steam_league_memory,import,arpg_steam_league_memory,Preserve nullable observations and measurement provenance with the legacy season relation.
+arpg_steam_player_aggregates,import,arpg_steam_player_aggregates,Preserve provider and granularity keys plus exact decimal averages and provenance.
+arpg_steam_player_records,import,arpg_steam_player_records,"Preserve nullable observation time, retrieval metadata and checksums from the source."
 arpg_steam_player_samples,import,arpg_steam_player_samples,Resolve legacy game ID to slug and preserve each count and sampling time.
 arpg_streams,deferred,arpg_streams,Reconcile source game and provider keys and verify the destination consumer.
 audit_log_cursor,import,audit_log_cursor,Preserve Discord audit watermark and update timestamp.
@@ -52,15 +52,15 @@ discord_cms_interaction_logs,deferred,discord_cms_interaction_logs,"Reconcile si
 discord_cms_templates,deferred,discord_cms_templates,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
 discord_gateway_events,excluded,,Exclude bulk gateway event payloads as required by the migration plan.
 economy_transactions,deferred,economy_ledger,"Reconcile balance deltas, participants and transaction provenance."
-economy_wallets,deferred,member_progress / economy_bank_balances,Reconcile wallet and bank with existing progression rows and exact balance semantics.
+economy_wallets,import,member_progress / economy_bank_balances,Merge wallet and last claim into the progression row and preserve the bank balance separately.
 error_history,deferred,audit_events,Map event identity and privacy-safe retention to the destination runtime.
 gatekeeper_events,deferred,audit_events,Map event identity and privacy-safe retention to the destination runtime.
 giveaway_entries,deferred,,"Preserve stable parent/child keys, Discord message references and completion status."
 giveaways,deferred,giveaways,"Preserve stable parent/child keys, Discord message references and completion status."
-guild_member_roles,deferred,guild_roster_members,Aggregate role IDs by guild and member alongside membership and role validation.
-guild_members,deferred,guild_roster_members,Reconcile active/departed membership and materialize the separate role relation.
-guild_roles,deferred,guild_roster_roles,Destination requires permissions and managed flags absent from the source snapshot.
-guild_roster_sync,deferred,guild_roster_sync,Reconcile a single legacy sync state with separate member and role sync timestamps.
+guild_member_roles,import,guild_roster_member_roles,Import and verify the normalized relation with both member and role foreign keys.
+guild_members,import,guild_roster_members,Preserve roster lifecycle timestamps and the ordered role projection.
+guild_roles,import,guild_roster_roles,Preserve role IDs and metadata. Permission masks and managed flags remain unknown.
+guild_roster_sync,import,guild_roster_sync,Preserve source sync status and counts. Stop on unscoped legacy diagnostic text.
 guild_settings,deferred,guild_module_settings,Map host settings and policy actions explicitly and validate legacy authorization.
 guilds,import,guilds,Preserve nullable name and prefix. Imported metadata does not enable command routing.
 interaction_logs,deferred,audit_events,Map event identity and privacy-safe retention to the destination runtime.
@@ -71,8 +71,8 @@ knowledge_pages,deferred,knowledge_pages,"Reconcile site scope, parent/revision 
 kv_store,deferred,,"Review source fields, destination behavior, retention and subject attribution before mapping."
 level_rewards,import,level_rewards,Retain the role tiers and previous-role removal flag. Runtime enforcement requires reviewed role configuration.
 leveling_settings,deferred,guild_module_settings,"Review source fields, destination behavior, retention and subject attribution before mapping."
-lfg_claims,deferred,carry_lfg_claims,Preserve claim identity and reconcile it with mapped request keys.
-lfg_requests,deferred,carry_lfg_requests,Reconcile request status and active Discord message references.
+lfg_claims,import,carry_lfg_claims,Resolve the guild through the request and verify its parent foreign key.
+lfg_requests,import,carry_lfg_requests,"Preserve legacy activity, open and closed states, and nullable Discord references."
 logging_channel_state,deferred,logging_channel_state,Normalize legacy payload JSON against the runtime diff contract.
 logging_guild_state,deferred,logging_guild_state,Normalize legacy payload JSON against the runtime diff contract.
 logging_member_state,deferred,logging_member_state,Normalize legacy JSON to the runtime diff contract and keep unrelated identities out of user exports.
@@ -102,20 +102,20 @@ pob_reactions,deferred,pob_reactions,"Reconcile build/revision ownership, sharin
 pob_storage_usage,deferred,pob_storage_usage,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
 pob_user_files,deferred,pob_user_files,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
 poe2_affix_tiers,deferred,poe2_affix_tiers,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
-poe2_affixes,deferred,poe2_affixes,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_affixes,import,poe2_affixes,Preserve signed value ranges and source classification in typed fields.
 poe2_build,deferred,poe2_build,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
 poe2_build_asset,deferred,poe2_build_asset,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
-poe2_currencies,deferred,poe2_currencies,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_currencies,import,poe2_currencies,"Preserve real source config JSON and typed limits, prices and timestamp."
 poe2_economy_currency,deferred,poe2_economy_currency,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
-poe2_economy_meta,deferred,poe2_economy_meta,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
-poe2_meta_build,deferred,poe2_meta_build,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_economy_meta,import,poe2_economy_meta,"Preserve both currencies, conversion rates and source time."
+poe2_meta_build,import,poe2_meta_build,Link each ranking to its source league and preserve the typed ranking fields.
 poe2_meta_history,deferred,poe2_meta_history,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
-poe2_meta_league,deferred,poe2_meta_league,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_meta_league,import,poe2_meta_league,Import the real league key and population metadata.
 poe2_mod_exclusions,deferred,poe2_mod_exclusions,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
-poe2_mods,deferred,poe2_mods,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
-poe2_omens,deferred,poe2_omens,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_mods,import,poe2_mods,Preserve typed reference fields and the legacy numeric identity.
+poe2_omens,import,poe2_omens,"Preserve source names, effects and affected currency in typed columns."
 poe2_recipes,deferred,poe2_recipes,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
-poe2_trade_stats,deferred,poe2_trade_stats,Source uses a text stat key. Target requires a numeric primary key and a reviewed group mapping.
+poe2_trade_stats,import,poe2_trade_stats,Preserve the source text key. Keep a deterministic numeric surrogate for the reference reader.
 poe_build_snapshots,deferred,poe_build_snapshots,"Validate game/league namespace and reconcile reference IDs, ownership and price types."
 poe_builds,deferred,poe_builds,"Validate game/league namespace and reconcile reference IDs, ownership and price types."
 poe_price_history,deferred,poe_price_history,"Validate game/league namespace and reconcile reference IDs, ownership and price types."
@@ -127,9 +127,9 @@ privacy_erasure_log,deferred,privacy_erasure_log,Map event identity and privacy-
 reaction_role_messages,deferred,reaction_role_bindings,"Reconcile message/role identities, activation policy and target permissions."
 reaction_roles,deferred,reaction_role_bindings,"Reconcile message/role identities, activation policy and target permissions."
 reminders,deferred,scheduled_jobs,"Review source fields, destination behavior, retention and subject attribution before mapping."
-reputation,deferred,member_progress,Merge guild totals into existing progression rows with checked integer ranges.
-reputation_events,deferred,reputation_events,"Reconcile giver, recipient, reason and event identity."
-scheduled_tasks,filtered,noctis_pending_jobs / scheduled_jobs,Skip completed and failed tasks. Pending jobs need a consumer and trusted guild/subject attribution per task kind.
+reputation,import,member_progress,Merge totals by guild and user and preserve the source modification timestamp.
+reputation_events,import,reputation_events,"Preserve both subjects, reason and event identity. The source has no numeric event amount."
+scheduled_tasks,filtered,noctis_pending_jobs / scheduled_jobs,Terminal history remains excluded. Active legacy rows are recurring maintenance and delivery jobs. Require a destination-owned schedule and verified handoff for each kind.
 schema_version,excluded,,Track PostgreSQL migrations through SQLx and imports through noctis_etl_runs.
 script_packages,deferred,guild_module_settings,Map host settings and policy actions explicitly and validate legacy authorization.
 script_state,deferred,guild_module_settings,Map host settings and policy actions explicitly and validate legacy authorization.
@@ -142,14 +142,14 @@ starboard_settings,deferred,,"Reconcile message/role identities, activation poli
 temp_voice_acl_reconciliation,deferred,temp_voice_acl_reconciliation,Resolve creator/channel relations and review role and member ACLs before activation.
 temp_voice_action_overrides,deferred,temp_voice_action_overrides,Resolve creator/channel relations and review role and member ACLs before activation.
 temp_voice_action_policies,deferred,temp_voice_action_policies,Resolve creator/channel relations and review role and member ACLs before activation.
-temp_voice_channels,deferred,temp_voice_channels,"Reconcile ownerless rooms, creator links and waiting-room state."
-temp_voice_creators,deferred,temp_voice_creators,Map internal creator IDs to channel IDs and review interface/default/ACL behavior before activation.
+temp_voice_channels,import,temp_voice_channels,Resolve creator identity without guessing. Preserve owner and last-empty metadata. Unsupported waiting rooms block apply.
+temp_voice_creators,import,temp_voice_creators,Map the operational config keys the current TempVoice creator reads. Unsupported ownerless mode blocks apply.
 temp_voice_events,deferred,temp_voice_events,Resolve creator/channel relations and review role and member ACLs before activation.
-temp_voice_interface_messages,deferred,temp_voice_interface_messages,Preserve legacy channel/message identity and author attribution in storage and privacy.
+temp_voice_interface_messages,import,temp_voice_interface_messages,Preserve channel and message IDs. Include creator attribution in export and erasure.
 temp_voice_permissions,deferred,temp_voice_permissions,Resolve creator/channel relations and review role and member ACLs before activation.
 temp_voice_staff_roles,deferred,temp_voice_staff_roles,Resolve creator/channel relations and review role and member ACLs before activation.
 temp_voice_text_chats,deferred,temp_voice_text_chats,Resolve creator/channel relations and review role and member ACLs before activation.
-temp_voice_user_profiles,deferred,temp_voice_user_profiles,Legacy profiles are keyed per creator and user. Runtime stores one profile per guild and user.
+temp_voice_user_profiles,import,temp_voice_user_profiles,Require exactly one creator for the guild because the current consumer reads one profile per guild and user.
 thread_registry,deferred,,"Review source fields, destination behavior, retention and subject attribution before mapping."
 ticket_panels,deferred,ticket_panels,Define UUID mappings and validate active panel permissions and channel IDs.
 tickets,deferred,tickets / ticket_transcripts,Map numeric ticket keys and validate reference files before storing transcripts with TranscriptCrypto.
