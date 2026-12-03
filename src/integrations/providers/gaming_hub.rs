@@ -181,11 +181,13 @@ pub struct EconomyData<T> {
     pub value: Arc<T>,
     pub status: CatalogStatus,
     pub observed_at: Timestamp,
+    confirmed_at: Timestamp,
 }
 
 struct CachedEconomy<T> {
     value: Arc<T>,
     observed_at: Timestamp,
+    confirmed_at: Timestamp,
     validated_at: Instant,
     etag: Option<HeaderValue>,
 }
@@ -211,6 +213,7 @@ impl<T> CachedEconomy<T> {
         EconomyData {
             value: Arc::clone(&self.value),
             observed_at: self.observed_at,
+            confirmed_at: self.confirmed_at,
             status,
         }
     }
@@ -463,16 +466,18 @@ async fn refresh<T>(
     let result = fetch(client, url, etag, parse).await;
     match result {
         Ok(Some((value, etag))) => {
+            let confirmed_at = Timestamp::now();
             slot.cached = Some(CachedEconomy {
                 value: Arc::new(value),
-                observed_at: Timestamp::now(),
+                observed_at: confirmed_at,
+                confirmed_at,
                 validated_at: Instant::now(),
                 etag,
             });
         }
         Ok(None) => {
             let cached = slot.cached.as_mut().ok_or(EconomyError::InvalidData)?;
-            cached.observed_at = Timestamp::now();
+            cached.confirmed_at = Timestamp::now();
             cached.validated_at = Instant::now();
         }
         Err(error) => {
@@ -1315,6 +1320,7 @@ mod tests {
                     name: league.into(),
                 }]),
                 observed_at: Timestamp::now(),
+                confirmed_at: Timestamp::now(),
                 validated_at: Instant::now(),
                 etag: None,
             });
@@ -1340,6 +1346,7 @@ mod tests {
                     )]),
                 }),
                 observed_at: Timestamp::now(),
+                confirmed_at: Timestamp::now(),
                 validated_at: Instant::now(),
                 etag: None,
             });
@@ -1589,6 +1596,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(first.observed_at, second.observed_at);
+        assert!(second.confirmed_at >= first.confirmed_at);
         assert_eq!(second.status, CatalogStatus::Fresh);
         let third = refresh(
             &client,
@@ -1623,7 +1631,14 @@ mod tests {
         );
         assert!(link.show(&storage, other_user).await.unwrap().is_none());
         assert!(link.show(&storage, other_guild).await.unwrap().is_none());
-        assert!(link.save(&storage, owner, "Different#1234").await.is_err());
+        link.save(&storage, owner, "Different#1234").await.unwrap();
+        assert_eq!(
+            link.show(&storage, owner).await.unwrap().unwrap().subject,
+            "Different#1234"
+        );
+        assert!(link.show(&storage, other_user).await.unwrap().is_none());
+        assert!(link.remove(&storage, owner).await.unwrap());
+        assert!(link.show(&storage, owner).await.unwrap().is_none());
         let ninja = MemberLinkProvider::PoeNinja;
         assert!(
             ninja

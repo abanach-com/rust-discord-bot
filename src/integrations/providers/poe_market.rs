@@ -273,7 +273,7 @@ pub(crate) async fn record(pool: &PgPool, data: &EconomyData<PriceSnapshot>) -> 
     )
     .bind(game)
     .bind(&league)
-    .bind(data.observed_at)
+    .bind(data.confirmed_at)
     .bind(&keys)
     .bind(&prices)
     .execute(&mut *tx)
@@ -288,7 +288,7 @@ pub(crate) async fn record(pool: &PgPool, data: &EconomyData<PriceSnapshot>) -> 
          FROM unnest($4::text[], $5::float8[]) AS q(item_key, price)
          WHERE w.game = $1 AND w.league = $2 AND w.item_key = q.item_key AND w.enabled
            AND w.created_at <= $3 AND (w.last_checked_at IS NULL OR w.last_checked_at < $3)",
-    ).bind(game).bind(&league).bind(data.observed_at).bind(&keys).bind(&prices)
+    ).bind(game).bind(&league).bind(data.confirmed_at).bind(&keys).bind(&prices)
     .execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
@@ -362,6 +362,7 @@ mod tests {
         let sample = |price, time, status| EconomyData {
             status,
             observed_at: time,
+            confirmed_at: time,
             value: Arc::new(PriceSnapshot {
                 game,
                 league: "Standard".into(),
