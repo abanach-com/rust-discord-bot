@@ -470,7 +470,10 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
                        WHERE state->>'parent_id' = '301' AND NOT state ? 'permission_overwrites')
            AND EXISTS (SELECT 1 FROM logging_guild_state
                        WHERE state->>'verification_level' = '2' AND NOT state ? 'owner_id')"#,
-    ).fetch_one(&target).await.unwrap();
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
     assert!(normalized_log_state);
     let archive_envelope: String =
         sqlx::query_scalar("SELECT content FROM noctis_unscoped_archive WHERE message_id = '880'")

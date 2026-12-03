@@ -97,6 +97,10 @@ jobs:
               --set ON_ERROR_STOP=1 \
               --file "${migration}"
           done
+          for fixture in m02_parity_fixture m04_fixture m05_community_fixture; do
+            createdb --host 127.0.0.1 --username zuckerbot --template zuckerbot_migration_check "$fixture"
+          done
+          createdb --host 127.0.0.1 --username zuckerbot noctis_parity
           psql --host 127.0.0.1 --port 5432 --username zuckerbot --dbname template1 --set ON_ERROR_STOP=1 -c "DROP DATABASE zuckerbot_migration_check;"
 
       - name: Run tests (including PostgreSQL integration tests)
@@ -106,6 +110,16 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --all-features --no-fail-fast 2>&1 | tee tests.log
+
+      - name: Run isolated Discord, PoB and XP parity tests
+        env:
+          M02_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m02_parity_fixture
+          M04_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m04_fixture
+          M05_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m05_community_fixture
+          NOCTIS_PARITY_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/noctis_parity
+        run: |
+          cargo test --locked --all-features --lib -- --ignored --test-threads=1 database_ planner_and_reference_paths_use_the_m03_schema
+          cargo test --locked --all-features --test noctis_parity -- --ignored --exact current_message_xp_cooldown_postgres
 
       - name: Validate Docker Compose configuration
         shell: bash
