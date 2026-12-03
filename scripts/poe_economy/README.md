@@ -62,7 +62,7 @@ See the [GGG third-party policies](https://www.pathofexile.com/developer/docs#th
 
 ### M-02 supervisor integration
 
-The domain adapter lives in `gaming_hub::poe2_recurring`. Keep the import staged. The scheduler should consult `source_status(job_kind)` for the four kinds when displaying status and validating activate/resume, with only `Ready` eligible. No domain code changes the imported schedule, registers a second worker or enables a task. Treat the absence of an approved feed as a block before the first network request.
+The domain adapter lives in `gaming_hub::poe2_recurring`. Keep the import staged. The [central supervisor](../../docs/noctis-recurring.md) checks `source_status(job_kind)` for status and operator activation. The approved economy source is eligible for takeover. The other three kinds stay staged until their sources are approved.
 
 After the supervisor checks that the occurrence is due and one worker owns it, call `prepare_economy().await`. It performs read-only, cached preparation with an 18-second time limit. Do this only in a live, enabled worker. The existing price-history timer may still use the same cache and writes to different tables. It does not publish to the imported PoE2 exchange catalogue.
 

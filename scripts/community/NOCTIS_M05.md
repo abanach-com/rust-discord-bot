@@ -108,14 +108,14 @@ cases in `src/services/scheduler_service.cpp` and the recipient ordering in
 [source handoff](../../tools/noctis-migrator/ACTIVE-HANDOFF.md#recurring-schedules) defines the
 staged timestamps and the operator's cutover responsibilities. PostgreSQL
 remains the only scheduler backend for imported work. Configuration and
-activation require the integrated central supervisor from #442.
+activation use the [central supervisor and operator commands](../../docs/noctis-recurring.md).
 
 | Job | Supervisor integration and effect |
 | --- | --- |
-| `voice_xp_tick` | Call `CommunityDiscord::voice_tick(tx, VoiceTick::Xp)` in the claim savepoint. Complete with a 60-second interval from execution. The guild Progression or `levels` module must be enabled and set a positive `voice_xp_per_minute`. Award one current minute, including the active XP boost, and update the rank and UTC snapshot together. |
-| `voice_affinity_tick` | Call `CommunityDiscord::voice_tick(tx, VoiceTick::Affinity)` in the claim savepoint. Complete with a 60-second interval from execution. Enable `voice_affinity_enabled` in the guild Progression or `levels` module. Track pairs sharing a channel, independent of the XP rate. |
-| `tempvoice_cleanup` | Call `CommunityDiscord::tempvoice_cleanup(tx, now)` while the supervisor owns the occurrence. Advance by its returned interval. The adapter uses the staged guild scope, age and batch limit, with defaults of 300 seconds, 600 seconds and 25 rooms and the legacy floors of 60 seconds. It checks live occupancy, respects a later creator expiry, and reconciles missing voice/companion channels by immutable Discord ID. |
-| `daily_blessing` | Call `CommunityDiscord::daily_blessing(pool, due_at, now)` while the supervisor still owns the original occurrence. It uses a separate database connection so its reservation commits before Discord receives a request. Advance to the exact returned civil deadline on `Complete`. Persist a paused state without advancing `due_at` or issuing an automatic retry on `NeedsReconciliation`. |
+| `voice_xp_tick` | Call `CommunityDiscord::voice_tick(tx, VoiceTick::Xp, guild)` in the claim savepoint. Complete with a 60-second interval from execution. The guild Progression or `levels` module must be enabled and set a positive `voice_xp_per_minute`. Award one current minute, including the active XP boost, and update the rank and UTC snapshot together. |
+| `voice_affinity_tick` | Call `CommunityDiscord::voice_tick(tx, VoiceTick::Affinity, guild)` in the claim savepoint. Complete with a 60-second interval from execution. Enable `voice_affinity_enabled` in the guild Progression or `levels` module. Track pairs sharing a channel, independent of the XP rate. |
+| `tempvoice_cleanup` | Call `CommunityDiscord::tempvoice_cleanup(tx, now, guild)` while the supervisor owns the occurrence. Advance by its returned interval. The adapter uses the staged guild scope, age and batch limit, with defaults of 300 seconds, 600 seconds and 25 rooms and the legacy floors of 60 seconds. It checks live occupancy, respects a later creator expiry, and reconciles missing voice/companion channels by immutable Discord ID. |
+| `daily_blessing` | Call `CommunityDiscord::daily_blessing(pool, guild, due_at, now)` while the supervisor still owns the original occurrence. It uses a separate database connection so its reservation commits before Discord receives a request. Advance to the exact returned civil deadline on `Complete`. Persist a paused state without advancing `due_at` or issuing an automatic retry on `NeedsReconciliation`. |
 
 Supply the live Serenity cache, HTTP client and shard manager from the same
 application instance. Wait for healthy shards and snapshots. Keep the
@@ -129,7 +129,7 @@ whose bot status is unknown are excluded from the two accruals. Cleanup counts
 all occupants, including bots. Discord has no atomic check-and-delete for an
 empty channel. The last gateway check occurs immediately before the REST call.
 
-For imported Blessing, enable one verified destination guild and set
+For imported Blessing, bind the job to its verified destination guild and set
 `daily_blessing_config.settings.use_global_catalog` to true. Use its configured
 civil time and IANA zone, and preserve the imported `last_post_on` date. The
 source uses Warsaw civil time. The adapter accepts additional configured zones
@@ -144,11 +144,11 @@ cohort can be smaller than the legacy roster until Discord fills the cache.
 A confirmed Blessing changes the global message and recipient totals and the
 civil-date marker in one transaction. A lost Discord response, ambiguous
 receipt or process crash leaves a durable reservation. The operator must
-locate the message in the stored channel before using `reconcile_blessing`.
+locate the message in the stored channel before using the operator command.
 The adapter verifies the bot author and unique receipt footer before counting
 it. The posting channel requires permission to send and embed links. Keep the
-job paused if Discord cannot prove the result. The public CLI action to provide
-the message ID and resume belongs in #442's integration. The adapter preserves
+job paused if Discord cannot prove the result. The operator command `confirm-blessing` verifies the original bot and
+commits the receipt and deadline together. The adapter preserves
 the settled occurrence and its next deadline until another delivery replaces
 it, so a further crash between the receipt and scheduler commit cannot send
 the same occurrence again. The privacy registry clears the pending recipient

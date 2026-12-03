@@ -82,24 +82,21 @@ impl CommunityDiscord<'_> {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         now: Timestamp,
+        guild: &str,
     ) -> Result<i64> {
         self.ensure_ready().await?;
-        let occupied = self
-            .cache
-            .guilds()
-            .into_iter()
-            .filter_map(|id| {
-                let guild = self.cache.guild(id)?;
-                let channels = guild
-                    .voice_states
-                    .values()
-                    .filter_map(|state| state.channel_id)
-                    .map(|channel| channel.to_string())
-                    .collect::<Vec<_>>();
-                Some((id.to_string(), channels))
-            })
-            .collect::<Occupied>();
-        cleanup(tx, now, &occupied, self).await
+        let channels = {
+            let live = self
+                .cache
+                .guild(GuildId::new(snowflake(guild)?))
+                .ok_or_else(|| anyhow::anyhow!("TempVoice cleanup guild cache unavailable"))?;
+            live.voice_states
+                .values()
+                .filter_map(|state| state.channel_id)
+                .map(|channel| channel.to_string())
+                .collect()
+        };
+        cleanup(tx, now, &vec![(guild.to_owned(), channels)], self).await
     }
 }
 

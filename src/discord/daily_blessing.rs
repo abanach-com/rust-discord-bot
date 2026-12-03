@@ -20,9 +20,20 @@ fn due(now: Timestamp, time: Time, timezone: &str) -> Result<Option<String>> {
 
 pub(super) async fn tick(ctx: &Context, pool: &PgPool, scope: Option<GuildId>) -> Result<()> {
     for guild in guilds(ctx, scope) {
+        let mut takeover = pool.begin().await?;
+        if !super::noctis_recurring::native_gate(
+            &mut takeover,
+            "daily_blessing",
+            &guild.to_string(),
+        )
+        .await?
+        {
+            continue;
+        }
         let config: Option<Schedule> = sqlx::query_as(
             "SELECT guild_id, channel_id, local_time, timezone
-             FROM daily_blessing_config WHERE guild_id = $1 AND enabled AND channel_id IS NOT NULL",
+             FROM daily_blessing_config WHERE guild_id = $1 AND enabled AND channel_id IS NOT NULL
+               AND settings->'use_global_catalog' IS DISTINCT FROM 'true'::JSONB",
         )
         .bind(guild.to_string())
         .fetch_optional(pool)
@@ -33,6 +44,7 @@ pub(super) async fn tick(ctx: &Context, pool: &PgPool, scope: Option<GuildId>) -
         {
             tracing::warn!(guild_id = %guild, %error, "Daily Blessing failed");
         }
+        takeover.commit().await?;
     }
     Ok(())
 }

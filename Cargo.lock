@@ -3739,6 +3739,7 @@ dependencies = [
  "reqwest 0.12.28",
  "reqwest 0.13.4",
  "resvg",
+ "rustybot-credential-crypto",
  "serde",
  "serde_json",
  "serenity",
@@ -3766,6 +3767,17 @@ dependencies = [
  "futures-channel",
  "futures-executor",
  "num_cpus",
+]
+
+[[package]]
+name = "rustybot-credential-crypto"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "hex",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

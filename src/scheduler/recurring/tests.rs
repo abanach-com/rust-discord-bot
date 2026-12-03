@@ -67,7 +67,7 @@ async fn recurring_workers_preserve_schedule_across_failure_and_restart() {
             }
         );
         if !kind.has_executor() {
-            assert!(activate(&first, kind, false).await.is_err());
+            assert!(activate(&first, kind, false, None).await.is_err());
         }
     }
     assert_eq!(
@@ -79,8 +79,8 @@ async fn recurring_workers_preserve_schedule_across_failure_and_restart() {
     );
     sqlx::query("INSERT INTO public.member_xp_details (guild_id, user_id, text_xp) VALUES ('101', '901', 42), ('102', '901', 24)")
         .execute(&first).await.unwrap();
-    activate(&first, XP, false).await.unwrap();
-    activate(&second, XP, false).await.unwrap();
+    activate(&first, XP, false, None).await.unwrap();
+    activate(&second, XP, false, None).await.unwrap();
     assert_eq!(runtime(&second, XP).await, (due, 0, 1, None));
     assert_eq!(
         run_due_kind(&second, XP, due - SignedDuration::from_secs(1))
@@ -157,7 +157,7 @@ async fn recurring_workers_preserve_schedule_across_failure_and_restart() {
         RunOutcome::Idle
     );
 
-    activate(&restarted, XP, true).await.unwrap();
+    activate(&restarted, XP, true, None).await.unwrap();
     let (a, b) = tokio::join!(
         run_due_kind(&restarted, XP, retry),
         run_due_kind(&second, XP, retry)
@@ -169,7 +169,7 @@ async fn recurring_workers_preserve_schedule_across_failure_and_restart() {
             .count(),
         1
     );
-    activate(&second, XP, false).await.unwrap();
+    activate(&second, XP, false, None).await.unwrap();
     assert_eq!(
         runtime(&second, XP).await,
         (retry + SignedDuration::from_secs(86_400), 1, 0, None)
@@ -227,7 +227,7 @@ async fn test_retention(first: &PgPool, second: &PgPool, due: Timestamp) {
     .execute(first)
     .await
     .unwrap();
-    let blocked = activate(first, RETENTION, false).await.unwrap_err();
+    let blocked = activate(first, RETENTION, false, None).await.unwrap_err();
     assert!(blocked.to_string().contains("modmail_days"));
     sqlx::query("UPDATE public.noctis_recurring_schedules SET modmail_days = NULL, archived_attachments_days = 7 WHERE job_kind = 'data_retention'")
         .execute(first).await.unwrap();
@@ -289,7 +289,7 @@ async fn test_retention(first: &PgPool, second: &PgPool, due: Timestamp) {
     .execute(first)
     .await
     .unwrap();
-    activate(first, RETENTION, false).await.unwrap();
+    activate(first, RETENTION, false, None).await.unwrap();
     assert_eq!(
         run_due_kind(first, RETENTION, due).await.unwrap(),
         RunOutcome::RetryScheduled
