@@ -135,6 +135,98 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  noctis-etl:
+    name: Noctis migrator and database round trip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustc --version
+
+      - name: Check migrator formatting
+        run: cargo fmt --manifest-path tools/noctis-migrator/Cargo.toml -- --check
+
+      - name: Cache migrator build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/noctis-migrator
+
+      - name: Install workspace build dependencies
+        run: bash scripts/install-ci-dependencies.sh
+
+      - name: Run migrator Clippy
+        run: cargo clippy --locked --manifest-path tools/noctis-migrator/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: Run migrator tests
+        run: cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml --all-features
+
+      - name: Run synthetic MariaDB to PostgreSQL round trip
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          containers=()
+          cleanup() {
+            if ((${#containers[@]})); then
+              docker rm --force --volumes "${containers[@]}" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          MARIADB_ROOT_PASSWORD=$(openssl rand -hex 32)
+          POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          export MARIADB_ROOT_PASSWORD POSTGRES_PASSWORD
+          printf '::add-mask::%s\n' "$MARIADB_ROOT_PASSWORD" "$POSTGRES_PASSWORD"
+
+          loopback=127.0.0.1
+          mariadb=$(docker run --detach --rm --publish "$loopback::3306" \
+            --env MARIADB_ROOT_PASSWORD --env MARIADB_DATABASE=m03_fixture \
+            --health-cmd 'healthcheck.sh --connect --innodb_initialized' \
+            --health-interval 2s --health-timeout 5s --health-retries 60 \
+            mariadb:11.8.10)
+          containers+=("$mariadb")
+          postgres=$(docker run --detach --rm --publish "$loopback::5432" \
+            --env POSTGRES_PASSWORD --env POSTGRES_DB=m03_fixture \
+            --health-cmd 'pg_isready --hostname 127.0.0.1 --username postgres --dbname m03_fixture' \
+            --health-interval 2s --health-timeout 5s --health-retries 60 \
+            postgres:18.6)
+          containers+=("$postgres")
+
+          wait_for_database() {
+            local container=$1 name=$2 deadline=$((SECONDS + 120)) status
+            while ((SECONDS < deadline)); do
+              status=$(docker inspect --format '{{.State.Health.Status}}' "$container")
+              case "$status" in
+                healthy) return 0 ;;
+                unhealthy) break ;;
+              esac
+              sleep 2
+            done
+            printf '%s fixture database did not become healthy\n' "$name" >&2
+            return 1
+          }
+          wait_for_database "$mariadb" MariaDB
+          wait_for_database "$postgres" PostgreSQL
+
+          mariadb_address=$(docker port "$mariadb" 3306/tcp)
+          postgres_address=$(docker port "$postgres" 5432/tcp)
+          if [[ ! "$mariadb_address" =~ ^127\.0\.0\.1:[0-9]+$ || ! "$postgres_address" =~ ^127\.0\.0\.1:[0-9]+$ ]]; then
+            echo 'Fixture databases must be published on IPv4 loopback only' >&2
+            exit 1
+          fi
+          export NOCTIS_FIXTURE_MYSQL_URL="mysql://root:${MARIADB_ROOT_PASSWORD}@${mariadb_address}/m03_fixture"
+          export NOCTIS_FIXTURE_POSTGRES_URL="postgres://postgres:${POSTGRES_PASSWORD}@${postgres_address}/m03_fixture"
+          unset MARIADB_ROOT_PASSWORD POSTGRES_PASSWORD
+
+          cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml --all-features \
+            --test synthetic -- --ignored --exact synthetic_mariadb_to_postgres_round_trip
+
   container:
     name: Build production container
     runs-on: ubuntu-latest
