@@ -1372,8 +1372,7 @@ mod tests {
             assert_eq!(body["quotes"][0]["change"]["counter_currency"], counter);
         }
         let wrong = client
-            .get(format!("{base}/poe1"))
-            .query(&[("league", "Fixture Two")])
+            .get(format!("{base}/poe1?league=Fixture%20Two"))
             .send()
             .await
             .unwrap();
