@@ -22084,6 +22084,62 @@ async fn poe_planner_and_craft_routes(pool: &sqlx::PgPool) {
         assert_eq!(points[0]["price"], price);
     }
 
+    let market_url = "/api/public/poe2/meta/economy?league=Fixture";
+    sqlx::query(
+        "INSERT INTO poe2_currencies (legacy_id, currency_key, name)
+                 VALUES (901, 'fallback-orb', 'Fallback Orb')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO poe2_economy_currency (league, currency_id, sampled_at, price)
+                 VALUES ('Fixture', 901, NOW(), 9)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let quotes = check_poe_status(
+        fixture.request(Method::GET, market_url, None, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(quotes[0]["key"], "fallback-orb");
+    assert_eq!(quotes[0]["price"], 9.0);
+
+    sqlx::query(
+        "INSERT INTO poe2_economy_meta (league, market, primary_currency, rate_chaos)
+                 VALUES ('Fixture', 'poe_ninja_currency', 'divine', 100),
+                        ('Other', 'divine', 'divine', 999)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO noctis_poe2_economy_quotes
+                 (league_name, currency_id, name, divine, volume, updated_at)
+                 VALUES ('Fixture', 'fixture-orb', 'Fixture Orb', 0.4, 10, NOW()),
+                        ('Other', 'other-orb', 'Other Orb', 0.8, 999, NOW())",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let quotes = check_poe_status(
+        fixture.request(Method::GET, market_url, None, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(quotes.as_array().unwrap().len(), 1);
+    assert_eq!(quotes[0]["key"], "fixture-orb");
+    assert_eq!(quotes[0]["price"], 40.0);
+    assert_eq!(quotes[0]["divine"], 0.4);
+
     let class = "synthetic-ring";
     let item = json!({"level":50,"rarity":"magic","corrupted":false,"modifiers":[]});
     let body = json!({"item":item,"steps":[{"action":"augment"}],"seed":42});
