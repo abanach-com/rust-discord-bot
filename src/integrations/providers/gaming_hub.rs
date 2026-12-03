@@ -25,6 +25,8 @@ pub mod member_routes;
 pub mod pob;
 #[path = "../../poe2/mod.rs"]
 pub mod poe2;
+#[path = "../../poe2/recurring.rs"]
+pub mod poe2_recurring;
 
 const NINJA_HOST: &str = "poe.ninja";
 const USER_AGENT: &str = "rusty-discord-bot (+https://github.com/abanach-com/rust-discord-bot)";
@@ -104,6 +106,8 @@ pub struct PriceSnapshot {
     pub league: String,
     pub category: EconomyCategory,
     prices: BTreeMap<String, CurrencyQuote>,
+    #[serde(skip)]
+    exchange: Option<ExchangeOverview>,
 }
 
 impl PriceSnapshot {
@@ -344,15 +348,23 @@ impl PoeEconomy {
             .entry((league.id.clone(), category))
             .or_default();
         refresh(&self.client, slot, url, game.ttl(), |bytes| {
-            let prices = match game {
-                PoeGame::Poe1 => parse_poe1(bytes, category),
-                PoeGame::Poe2 => parse_poe2(bytes),
-            }?;
+            let (prices, exchange) = match game {
+                PoeGame::Poe1 => (parse_poe1(bytes, category)?, None),
+                PoeGame::Poe2 => {
+                    let overview = decode(bytes)?;
+                    let prices = parse_poe2(&overview)?;
+                    (
+                        prices,
+                        (category == EconomyCategory::Currency).then_some(overview),
+                    )
+                }
+            };
             Ok(PriceSnapshot {
                 game,
                 league: league.id.clone(),
                 category,
                 prices,
+                exchange,
             })
         })
         .await
@@ -563,7 +575,7 @@ async fn fetch<T>(
     Ok(Some((parse(&body)?, etag)))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Change {
     #[serde(rename = "totalChange")]
     percent: f64,
@@ -600,8 +612,8 @@ fn parse_poe1(
     category: EconomyCategory,
 ) -> Result<BTreeMap<String, CurrencyQuote>, EconomyError> {
     let response: StashOverview = decode(bytes)?;
-    let mut quotes = collect_quotes(response.lines, |line| {
-        let line: StashCurrency = serde_json::from_value(line).ok()?;
+    let mut quotes = collect_quotes(&response.lines, |line| {
+        let line = StashCurrency::deserialize(line).ok()?;
         let change = line
             .receive_spark_line
             .and_then(|change| change.measured("chaos"));
@@ -616,43 +628,46 @@ fn parse_poe1(
     Ok(quotes)
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ExchangeCore {
     primary: String,
+    secondary: Option<String>,
     rates: HashMap<String, f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ExchangeItem {
     id: String,
     name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExchangeLine {
     id: String,
     primary_value: f64,
+    volume_primary_value: Option<f64>,
     max_volume_currency: Option<String>,
     sparkline: Option<Change>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ExchangeOverview {
     core: ExchangeCore,
     items: Vec<ExchangeItem>,
     lines: Vec<serde_json::Value>,
 }
 
-fn parse_poe2(bytes: &[u8]) -> Result<BTreeMap<String, CurrencyQuote>, EconomyError> {
-    let response: ExchangeOverview = decode(bytes)?;
+fn parse_poe2(
+    response: &ExchangeOverview,
+) -> Result<BTreeMap<String, CurrencyQuote>, EconomyError> {
     if response.items.len() > MAX_PRICES {
         return Err(EconomyError::InvalidData);
     }
     let items: HashMap<_, _> = response
         .items
-        .into_iter()
-        .map(|item| (item.id, item.name))
+        .iter()
+        .map(|item| (item.id.as_str(), item.name.as_str()))
         .collect();
     if response.lines.is_empty() {
         return Ok(BTreeMap::new());
@@ -671,9 +686,9 @@ fn parse_poe2(bytes: &[u8]) -> Result<BTreeMap<String, CurrencyQuote>, EconomyEr
     if !rate.is_finite() || rate <= 0.0 {
         return Err(EconomyError::InvalidData);
     }
-    collect_quotes(response.lines, |line| {
-        let line: ExchangeLine = serde_json::from_value(line).ok()?;
-        let name = items.get(&line.id)?;
+    collect_quotes(&response.lines, |line| {
+        let line = ExchangeLine::deserialize(line).ok()?;
+        let name = items.get(line.id.as_str())?;
         let change = line.sparkline.and_then(|change| {
             let counter = line.max_volume_currency.as_deref()?;
             if !valid_counter_currency(counter) {
@@ -686,7 +701,7 @@ fn parse_poe2(bytes: &[u8]) -> Result<BTreeMap<String, CurrencyQuote>, EconomyEr
         } else {
             line.primary_value * rate
         };
-        quote(name.clone(), chaos, change)
+        quote((*name).to_owned(), chaos, change)
     })
 }
 
@@ -715,15 +730,15 @@ fn quote(name: String, chaos: f64, change: Option<TrendChange>) -> Option<Curren
 }
 
 fn collect_quotes(
-    lines: Vec<serde_json::Value>,
-    parse: impl Fn(serde_json::Value) -> Option<CurrencyQuote>,
+    lines: &[serde_json::Value],
+    parse: impl Fn(&serde_json::Value) -> Option<CurrencyQuote>,
 ) -> Result<BTreeMap<String, CurrencyQuote>, EconomyError> {
     if lines.len() > MAX_PRICES {
         return Err(EconomyError::InvalidData);
     }
     let had_lines = !lines.is_empty();
     let mut quotes = BTreeMap::new();
-    for quote in lines.into_iter().filter_map(parse) {
+    for quote in lines.iter().filter_map(parse) {
         quotes
             .entry(quote.name.to_ascii_lowercase())
             .or_insert(quote);
@@ -1333,6 +1348,7 @@ mod tests {
                     game,
                     league: league.into(),
                     category: EconomyCategory::Currency,
+                    exchange: None,
                     prices: BTreeMap::from([(
                         "divine orb".into(),
                         CurrencyQuote {
@@ -1516,7 +1532,7 @@ mod tests {
             "lines":[{"id":"divine","primaryValue":1.0,"maxVolumeCurrency":"exalted",
             "sparkline":{"totalChange":2.0,"data":[0.0,2.0]}}]}"#;
         let one = parse_poe1(stash, EconomyCategory::Currency).unwrap();
-        let two = parse_poe2(exchange).unwrap();
+        let two = parse_poe2(&decode(exchange).unwrap()).unwrap();
         assert_eq!(one["divine orb"].chaos, 173.0);
         assert_eq!(
             one["divine orb"].change.as_ref().unwrap().counter_currency,
@@ -1527,13 +1543,14 @@ mod tests {
             two["divine orb"].change.as_ref().unwrap().counter_currency,
             "exalted"
         );
-        assert!(parse_poe2(stash).is_err());
+        assert!(decode::<ExchangeOverview>(stash).is_err());
         assert!(parse_poe1(exchange, EconomyCategory::Currency).is_err());
         let snapshot = PriceSnapshot {
             game: PoeGame::Poe2,
             league: "Fixture league".into(),
             category: EconomyCategory::Currency,
             prices: two,
+            exchange: None,
         };
         let quote = snapshot.lookup(" div ").unwrap();
         assert!(WatchDirection::Below.matches(quote.chaos, 14.0));

@@ -367,6 +367,7 @@ mod tests {
                 game,
                 league: "Standard".into(),
                 category: EconomyCategory::Currency,
+                exchange: None,
                 prices: BTreeMap::from([(
                     "divine orb".into(),
                     CurrencyQuote {
