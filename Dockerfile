@@ -21,6 +21,7 @@ COPY web ./web
 COPY translations ./translations
 
 RUN cargo build --locked --release \
+    && bash scripts/check-dalek-build.sh release \
     && test -x target/release/rusty-discord-bot
 
 FROM debian:${DEBIAN_SUITE}-slim AS runtime
