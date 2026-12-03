@@ -7,7 +7,10 @@ mod memory;
 
 mod postgres;
 
+mod noctis;
 mod progression;
+
+pub use noctis::{MemberXpSnapshot, NoctisUserData};
 
 use std::collections::HashMap;
 

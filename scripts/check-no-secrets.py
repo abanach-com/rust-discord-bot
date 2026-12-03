@@ -144,7 +144,7 @@ ID_FIXTURES = {
     # These parity cases exercise the upper bound of a string-backed unsigned ID.
     "tests/fixtures/noctis/mariadb_member_xp.json": {2**64 - 1, 2**64 - 2},
     "tests/fixtures/noctis/message_xp.json": {2**64 - 2},
-    "tools/noctis-migrator/tests/source_fixture.sql": {2**64 - i for i in range(1, 5)},
+    "tools/noctis-migrator/tests/source_fixture.sql": {2**64 - i for i in range(1, 8)},
 }
 
 # Exact dummy values used by existing Rust tests.
