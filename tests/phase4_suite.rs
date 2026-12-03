@@ -91,7 +91,9 @@ async fn test_web_state() -> (
 
 #[tokio::test]
 async fn test_phase4_integrations_and_extensibility_suite() {
-    let (state, _) = test_web_state().await;
+    let (mut state, _) = test_web_state().await;
+    // Exercise the HTTP fallback for both games without contacting the live provider.
+    state.poe_league_provider = None;
     let guild_id = "111000000000000001";
     let guild_id_2 = "111000000000000002";
     let user_id = "user_phase4_operator";

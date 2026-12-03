@@ -1029,10 +1029,16 @@ pub async fn list_game_statuses(
     Ok(Json(list))
 }
 
-pub async fn get_poe_leagues(Path(version): Path<String>) -> Result<Json<Value>, ApiError> {
-    let res = crate::integrations::providers::gaming_hub::live_league_catalog(&version)
-        .await
-        .map_err(ApiError::bad_request)?;
+pub async fn get_poe_leagues(
+    State(state): State<WebState>,
+    Path(version): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let res = crate::integrations::providers::gaming_hub::league_catalog(
+        &version,
+        state.poe_league_provider.as_deref(),
+    )
+    .await
+    .map_err(ApiError::bad_request)?;
     Ok(Json(
         serde_json::to_value(res).map_err(|e| ApiError::internal(e.to_string()))?,
     ))

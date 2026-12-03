@@ -375,9 +375,13 @@ impl PoeEconomy {
 }
 
 pub fn global_poe_economy() -> Result<&'static PoeEconomy, EconomyError> {
-    static INSTANCE: OnceLock<Result<PoeEconomy, EconomyError>> = OnceLock::new();
+    shared_poe_economy().map(Arc::as_ref)
+}
+
+pub(crate) fn shared_poe_economy() -> Result<&'static Arc<PoeEconomy>, EconomyError> {
+    static INSTANCE: OnceLock<Result<Arc<PoeEconomy>, EconomyError>> = OnceLock::new();
     INSTANCE
-        .get_or_init(PoeEconomy::new)
+        .get_or_init(|| PoeEconomy::new().map(Arc::new))
         .as_ref()
         .map_err(|e| *e)
 }
@@ -717,10 +721,17 @@ fn collect_quotes(
 }
 
 pub async fn live_league_catalog(version: &str) -> Result<LeagueCatalogResponse, &'static str> {
+    league_catalog(version, global_poe_economy().ok()).await
+}
+
+pub(crate) async fn league_catalog(
+    version: &str,
+    economy: Option<&PoeEconomy>,
+) -> Result<LeagueCatalogResponse, &'static str> {
     let game = PoeGame::parse(version)?;
     let legacy_catalog = global_poe_catalog();
     let mut result = legacy_catalog.get_leagues(game.namespace(), Timestamp::now())?;
-    if let Ok(economy) = global_poe_economy()
+    if let Some(economy) = economy
         && let Ok(data) = economy.leagues(game).await
     {
         result.leagues = data

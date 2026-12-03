@@ -122,6 +122,7 @@ pub struct WebState {
     pub permissions_cache: Arc<DashMap<(String, String), auth::CachedGuildPermission>>,
     pub sse_global_slots: Arc<tokio::sync::Semaphore>,
     pub sse_quota: Arc<SseQuota>,
+    pub poe_league_provider: Option<Arc<crate::integrations::providers::gaming_hub::PoeEconomy>>,
 }
 
 impl WebState {
@@ -137,6 +138,9 @@ impl WebState {
             permissions_cache,
             sse_global_slots: Arc::new(tokio::sync::Semaphore::new(256)),
             sse_quota: Arc::new(SseQuota::default()),
+            poe_league_provider: crate::integrations::providers::gaming_hub::shared_poe_economy()
+                .ok()
+                .cloned(),
         }
     }
 }
