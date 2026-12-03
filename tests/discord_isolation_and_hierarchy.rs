@@ -48,6 +48,8 @@ use tokio::sync::{Mutex, oneshot};
 struct MockServerState {
     port: u16,
 
+    allow_application_commands: Arc<std::sync::atomic::AtomicBool>,
+
     modifying_requests_count: Arc<AtomicUsize>,
 
     recorded_calls: Arc<Mutex<Vec<(Method, String)>>>,
@@ -469,6 +471,13 @@ async fn mock_discord_handler(
         return StatusCode::NO_CONTENT.into_response();
     }
 
+    if method == Method::POST
+        && path.starts_with("/api/v10/interactions/")
+        && path.ends_with("/callback")
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
     // Send Message: POST /api/v10/channels/{channel_id}/messages
 
     if method == Method::POST && path.contains("/messages") {
@@ -576,7 +585,10 @@ async fn mock_discord_handler(
                     "id": "100",
                     "name": "@everyone",
                     "position": 0,
-                    "permissions": "274877926400", // VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS | SEND_MESSAGES_IN_THREADS
+                    "permissions": (274877926400_u64
+                        | if mock.allow_application_commands.load(Ordering::SeqCst) {
+                            serenity::all::Permissions::USE_APPLICATION_COMMANDS.bits()
+                        } else { 0 }).to_string(),
                     "color": 0,
                     "colors": {
                         "primary_color": 0
@@ -994,6 +1006,149 @@ async fn create_test_state_with_port(port: u16) -> AppState {
     AppState::bootstrap(config)
         .await
         .expect("bootstrap should succeed")
+}
+
+#[tokio::test]
+async fn noctis_trade_prefix_and_slash_dispatch_share_rules_and_tenancy() {
+    use rusty_discord_bot::policy::{CommandPolicyRule, PolicyEffect, PolicyResource};
+    use serenity::all::{GuildCreateEvent, Interaction, Permissions};
+
+    let (ctx, mock, shard_manager) = start_mock_discord_environment().await;
+    mock.allow_application_commands
+        .store(true, Ordering::SeqCst);
+    let state = create_test_state_with_port(mock.port).await;
+    let handler = Handler::new(state.clone());
+    let guild_id = GuildId::new(100);
+    let partial = ctx.http.get_guild(guild_id).await.unwrap();
+    let mut guild = serde_json::to_value(partial).unwrap();
+    guild["channels"] = json!([{
+        "id": "101", "guild_id": "100", "name": "general", "type": 0, "permission_overwrites": [],
+    }]);
+    guild["joined_at"] = json!("2026-01-01T00:00:00Z");
+    guild["large"] = json!(false);
+    guild["member_count"] = json!(1);
+    for field in [
+        "members",
+        "voice_states",
+        "threads",
+        "presences",
+        "stage_instances",
+        "guild_scheduled_events",
+    ] {
+        guild[field] = json!([]);
+    }
+    let mut event = serde_json::from_value::<GuildCreateEvent>(guild).unwrap();
+    ctx.cache.update(&mut event);
+
+    let actor = "2".repeat(18);
+    let user = json!({"id": actor, "username": "Synthetic", "discriminator": "0000", "bot": false});
+    let message = |id, content| {
+        serde_json::from_value::<Message>(json!({
+            "id": id, "guild_id": "100", "channel_id": "101", "author": user, "content": content,
+            "timestamp": "2026-01-01T00:00:00Z", "tts": false, "mention_everyone": false,
+            "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "pinned": false, "type": 0,
+        })).unwrap()
+    };
+    let slash = |id, item| {
+        let permissions = Permissions::all().bits().to_string();
+        serde_json::from_value::<Interaction>(json!({
+            "type": 2, "id": id, "application_id": "91", "token": "synthetic-interaction",
+            "version": 1, "guild_id": "100", "channel_id": "101", "locale": "en-US",
+            "app_permissions": permissions,
+            "entitlements": [], "attachment_size_limit": 10485760,
+            "member": {"user": user, "roles": [], "permissions": permissions,
+                "flags": 0, "deaf": false, "mute": false},
+            "data": {"id": "92", "type": 1, "name": "poe", "options": [
+                {"type": 1, "name": "wts", "options": [
+                    {"type": 3, "name": "item", "value": item},
+                    {"type": 3, "name": "price", "value": "2 chaos"}
+                ]}
+            ]}
+        }))
+        .unwrap()
+    };
+    for (module, config) in [
+        ("host.command_router", json!({})),
+        ("poe_economy", json!({"trade_channel_id": "101"})),
+    ] {
+        state
+            .storage
+            .update_module_settings_with_audit(UpdateModuleSettingsParams {
+                guild_id: "100",
+                module_id: module,
+                enabled: true,
+                config,
+                actor_id: Some(&actor),
+                audit_event: "synthetic_setup",
+                audit_data: json!({}),
+            })
+            .await
+            .unwrap();
+    }
+    handler
+        .message(ctx.clone(), message("400", "!wts Prefix sample | 2 chaos"))
+        .await;
+    handler
+        .interaction_create(ctx.clone(), slash("401", "Slash sample"))
+        .await;
+
+    let rule = CommandPolicyRule::new_user_rule(
+        "100".to_owned(),
+        actor.clone(),
+        PolicyResource::Command {
+            module_id: "poe_economy".to_owned(),
+            command_name: "poe_wts".to_owned(),
+        },
+        PolicyEffect::Deny,
+        0,
+        actor.clone(),
+    )
+    .unwrap();
+    state.storage.upsert_policy_rule(rule, None).await.unwrap();
+    handler
+        .message(ctx.clone(), message("402", "!wts Denied prefix | 2 chaos"))
+        .await;
+    handler
+        .interaction_create(ctx.clone(), slash("403", "Denied slash"))
+        .await;
+
+    state
+        .storage
+        .reset_policy_rules("100", Some(&actor))
+        .await
+        .unwrap();
+    state
+        .storage
+        .update_module_settings_with_audit(UpdateModuleSettingsParams {
+            guild_id: "100",
+            module_id: "poe_economy",
+            enabled: true,
+            config: json!({"trade_channel_id": "201"}),
+            actor_id: Some(&actor),
+            audit_event: "synthetic_setup",
+            audit_data: json!({}),
+        })
+        .await
+        .unwrap();
+    handler
+        .message(ctx.clone(), message("404", "!wts Foreign sample | 2 chaos"))
+        .await;
+
+    let calls = mock.recorded_calls.lock().await.clone();
+    shard_manager.shutdown_all().await;
+    let offers = calls
+        .iter()
+        .filter(|(method, path)| {
+            *method == Method::POST && path.starts_with("/api/v10/channels/101/messages|")
+        })
+        .map(|(_, path)| path)
+        .collect::<Vec<_>>();
+    assert_eq!(offers.len(), 2, "{calls:?}");
+    assert!(offers.iter().any(|offer| offer.contains("Prefix sample")));
+    assert!(offers.iter().any(|offer| offer.contains("Slash sample")));
+    assert!(offers.iter().all(|offer| offer.contains("\"parse\":[]")));
+    assert!(!calls.iter().any(|(method, path)| *method == Method::POST
+        && path.starts_with("/api/v10/channels/201/messages|")));
 }
 
 #[tokio::test]

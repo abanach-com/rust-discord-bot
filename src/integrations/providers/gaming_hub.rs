@@ -1610,7 +1610,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(actions.as_slice(), [LuaAction::Reply { content, ephemeral: false }] if content.contains("PoE 1 · WTB"))
+            matches!(actions.as_slice(), [LuaAction::SendMessage { channel_id: None, content }] if content.contains("PoE 1 · WTB"))
         );
 
         ctx.guild_id = None;

@@ -384,6 +384,11 @@ impl EventHandler for Handler {
         let Interaction::Command(command) = interaction else {
             return;
         };
+        if let Some(dev_guild) = self.state.config.discord_dev_guild_id
+            && command.guild_id.map(GuildId::get) != Some(dev_guild)
+        {
+            return;
+        }
 
         if let Err(error) = handle_command(&ctx, &self.state, &command).await {
             self.state
@@ -462,7 +467,14 @@ impl EventHandler for Handler {
         };
 
         if message.content.starts_with('!')
-            && let Err(error) = prefix::handle(&ctx, &self.state, &message, guild_id).await
+            && let Err(error) = prefix::handle(
+                &ctx,
+                &self.state,
+                &message,
+                guild_id,
+                self.noctis_pool(guild_id),
+            )
+            .await
         {
             tracing::warn!(?error, "Prefix command could not be handled");
         }
@@ -577,7 +589,7 @@ impl EventHandler for Handler {
 
         if let Some(pool) = self.noctis_pool(guild_id) {
             noctis_community::warn_if_failed(
-                super::custom_commands::respond(&ctx, &self.state, pool, guild_id, &message),
+                super::custom_commands::respond_to_text(&ctx, pool, guild_id, &message),
                 "custom_command",
             )
             .await;
@@ -1720,7 +1732,55 @@ async fn resolve_thread_parent_id(
     Ok(None)
 }
 
-async fn command_denial(
+pub(super) async fn actor_policy_context(
+    ctx: &Context,
+    origin: &ActionOrigin,
+    guild_id: GuildId,
+) -> anyhow::Result<crate::policy::PolicyContext> {
+    use anyhow::Context as _;
+    let user = origin.actor_id.context("missing actor for access policy")?;
+    let channel = origin
+        .channel_id
+        .context("missing channel for access policy")?;
+
+    let (owner, roles, voice) = {
+        let guild = ctx.cache.guild(guild_id).context("server is unavailable")?;
+        let roles = origin
+            .actor_roles
+            .iter()
+            .map(|id| {
+                let role = guild.roles.get(id).context("server role is unavailable")?;
+                Ok((id.to_string(), i64::from(role.position)))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let voice = guild
+            .voice_states
+            .get(&user)
+            .and_then(|state| state.channel_id)
+            .map(|channel| channel.to_string());
+        (guild.owner_id == user, roles, voice)
+    };
+    // Modmail intake supplies a verified DM channel paired with a separate guild membership.
+    let thread_parent_id = if origin.enforce_actor_permissions {
+        resolve_thread_parent_id(ctx, guild_id, channel).await?
+    } else {
+        None
+    };
+    Ok(crate::policy::PolicyContext {
+        guild_id: guild_id.to_string(),
+        user_id: user.to_string(),
+        roles,
+        channel_id: channel.to_string(),
+        thread_parent_id,
+        voice_channel_id: voice,
+        is_guild_owner: owner,
+        is_administrator: origin
+            .actor_permissions
+            .contains(Permissions::ADMINISTRATOR),
+    })
+}
+
+pub(super) async fn command_denial(
     ctx: &Context,
     state: &AppState,
     origin: &ActionOrigin,
@@ -1728,7 +1788,7 @@ async fn command_denial(
     command_name: &str,
     locale: &str,
 ) -> Option<String> {
-    let (Some(user), Some(channel)) = (origin.actor_id, origin.channel_id) else {
+    let (Some(user), Some(_)) = (origin.actor_id, origin.channel_id) else {
         return Some("Command actor or channel is unavailable.".to_owned());
     };
     let user_id = user.to_string();
@@ -1762,45 +1822,8 @@ async fn command_denial(
     if let Some(guild_id) = origin.guild_id {
         let guild_id_str = guild_id.get().to_string();
 
-        let unavailable =
-            || "Server context for access policy is temporarily unavailable.".to_owned();
-        let (is_guild_owner, roles_with_pos, voice_channel_id) = {
-            let Some(guild) = ctx.cache.guild(guild_id) else {
-                return Some(unavailable());
-            };
-            let roles = origin
-                .actor_roles
-                .iter()
-                .map(|id| {
-                    let role = guild.roles.get(id)?;
-                    Some((id.to_string(), i64::from(role.position)))
-                })
-                .collect::<Option<Vec<_>>>();
-            let Some(roles) = roles else {
-                return Some(unavailable());
-            };
-            let voice = guild
-                .voice_states
-                .get(&user)
-                .and_then(|state| state.channel_id)
-                .map(|channel| channel.to_string());
-            (guild.owner_id == user, roles, voice)
-        };
-        let is_administrator = origin
-            .actor_permissions
-            .contains(Permissions::ADMINISTRATOR);
-        let Ok(thread_parent_id) = resolve_thread_parent_id(ctx, guild_id, channel).await else {
-            return Some(unavailable());
-        };
-        let policy_ctx = crate::policy::PolicyContext {
-            guild_id: guild_id_str.clone(),
-            user_id: user_id.clone(),
-            roles: roles_with_pos,
-            channel_id: channel.to_string(),
-            thread_parent_id,
-            voice_channel_id,
-            is_guild_owner,
-            is_administrator,
+        let Ok(policy_ctx) = actor_policy_context(ctx, origin, guild_id).await else {
+            return Some("Server context for access policy is temporarily unavailable.".to_owned());
         };
 
         let db_revision = match state.storage.get_policy_revision(&guild_id_str).await {
@@ -1974,7 +1997,10 @@ pub(super) enum LuaCommandResult {
     Actions(Vec<LuaAction>),
 }
 
-fn allows_command_permissions(definition: &LuaCommandDefinition, actual: Permissions) -> bool {
+pub(super) fn allows_command_permissions(
+    definition: &LuaCommandDefinition,
+    actual: Permissions,
+) -> bool {
     definition
         .default_member_permissions
         .as_ref()

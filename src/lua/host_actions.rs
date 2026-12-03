@@ -4,6 +4,60 @@ use super::model::validate_snowflake;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NoctisCatalogOperation {
+    Help { selection: Option<String> },
+    Scripts,
+}
+
+impl NoctisCatalogOperation {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if let Self::Help {
+            selection: Some(value),
+        } = self
+        {
+            valid_text(value, 64)?;
+            if value.chars().any(char::is_control) {
+                return Err("invalid catalog selection".to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PoeOperation {
+    Price {
+        item: Option<String>,
+        league: Option<String>,
+    },
+    Trend {
+        item: String,
+        league: Option<String>,
+    },
+    League {
+        league: Option<String>,
+    },
+    PlannerList,
+}
+
+impl PoeOperation {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        let (item, league) = match self {
+            Self::Price { item, league } => (item.as_deref(), league.as_deref()),
+            Self::Trend { item, league } => (Some(item.as_str()), league.as_deref()),
+            Self::League { league } => (None, league.as_deref()),
+            Self::PlannerList => (None, None),
+        };
+        for text in [item, league].into_iter().flatten() {
+            valid_text(text, 120)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TempVoiceOperation {
     Create {
         name: String,
@@ -12,6 +66,10 @@ pub enum TempVoiceOperation {
     },
     Edit {
         channel_id: String,
+        name: Option<String>,
+        user_limit: Option<u8>,
+    },
+    EditOwned {
         name: Option<String>,
         user_limit: Option<u8>,
     },
@@ -71,13 +129,10 @@ impl TempVoiceOperation {
                 user_limit,
             } => {
                 validate_snowflake(channel_id)?;
-                if let Some(name) = name {
-                    valid_text(name, 100)?;
-                }
-                if name.is_none() && user_limit.is_none() {
-                    return Err("voice edit requires a name or user limit".to_owned());
-                }
-                validate_user_limit(*user_limit)
+                validate_voice_edit(name.as_deref(), *user_limit)
+            }
+            Self::EditOwned { name, user_limit } => {
+                validate_voice_edit(name.as_deref(), *user_limit)
             }
             Self::Delete { channel_id } => validate_snowflake(channel_id),
             Self::Move {
@@ -107,6 +162,19 @@ impl TempVoiceOperation {
             }
         }
     }
+}
+
+fn validate_voice_edit(name: Option<&str>, user_limit: Option<u8>) -> Result<(), String> {
+    if let Some(name) = name {
+        valid_text(name, 100)?;
+        if name.chars().any(char::is_control) {
+            return Err("voice name contains a control character".to_owned());
+        }
+    }
+    if name.is_none() && user_limit.is_none() {
+        return Err("voice edit requires a name or user limit".to_owned());
+    }
+    validate_user_limit(user_limit)
 }
 
 fn validate_user_limit(limit: Option<u8>) -> Result<(), String> {
@@ -194,6 +262,7 @@ impl LogEmbed {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModmailOperation {
+    Setup { staff_channel_id: String },
     Open { content: String },
     Relay { thread_id: String, content: String },
     Reply { content: String },
@@ -203,6 +272,7 @@ pub enum ModmailOperation {
 impl ModmailOperation {
     pub(super) fn validate(&self) -> Result<(), String> {
         match self {
+            Self::Setup { staff_channel_id } => validate_snowflake(staff_channel_id),
             Self::Open { content } | Self::Reply { content } => valid_text(content, 1500),
             Self::Relay { thread_id, content } => {
                 validate_snowflake(thread_id)?;

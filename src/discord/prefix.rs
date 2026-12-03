@@ -9,15 +9,17 @@ use serenity::{
 use crate::{
     AppState,
     lua::{
-        LuaCommandOption, LuaCommandRoute, LuaEngine, LuaInstallationContext,
+        LuaAction, LuaCommandOption, LuaCommandRoute, LuaEngine, LuaInstallationContext,
         LuaInteractionContext, LuaOptionKind,
     },
     storage::{Storage, UpdateModuleSettingsParams},
 };
 
 use super::{
+    commands::HOST_COMMAND_NAMES,
+    custom_commands,
     executor::{self, ActionOrigin, CommandDelivery},
-    handler::{LuaCommandResult, LuaInvocation, invoke_lua_command},
+    handler::{LuaCommandResult, LuaInvocation, command_denial, invoke_lua_command},
     scheduler::{DeliveryAccessContext, calculate_effective_channel_permissions},
 };
 
@@ -55,6 +57,7 @@ pub(super) async fn handle(
     state: &AppState,
     message: &Message,
     guild: GuildId,
+    custom_pool: Option<&sqlx::PgPool>,
 ) -> Result<()> {
     if state
         .config
@@ -68,22 +71,27 @@ pub(super) async fn handle(
     };
     let root_end = input.find(char::is_whitespace).unwrap_or(input.len());
     let root = input[..root_end].to_ascii_lowercase();
-    if root.is_empty() || root.len() > 32 {
+    if !valid_prefix_name(&root) {
         return Ok(());
     }
 
     let tail = input[root_end..].trim_start();
-    let Some((route, arguments)) = resolve_route(&state.scripts, &root, tail).await else {
-        return Ok(());
-    };
-    let definition = route.definition();
-
-    if !definition
-        .resolved_contexts()
-        .contains(&LuaInteractionContext::Guild)
-        || !definition
-            .resolved_integration_types()
-            .contains(&LuaInstallationContext::Guild)
+    let resolved = resolve_route(&state.scripts, &root, tail).await;
+    if let Some((route, _)) = &resolved {
+        let definition = route.definition();
+        if !definition
+            .resolved_contexts()
+            .contains(&LuaInteractionContext::Guild)
+            || !definition
+                .resolved_integration_types()
+                .contains(&LuaInstallationContext::Guild)
+        {
+            return Ok(());
+        }
+    } else if custom_pool.is_none()
+        || HOST_COMMAND_NAMES.contains(&root.as_str())
+        || matches!(root.as_str(), "remindme" | "claim" | "close")
+        || state.scripts.is_prefix_reserved(&root).await
     {
         return Ok(());
     }
@@ -98,6 +106,16 @@ pub(super) async fn handle(
         return Ok(());
     }
 
+    let custom_response = match (&resolved, custom_pool) {
+        (None, Some(pool)) => {
+            let Some(response) = custom_commands::exact_response(pool, &guild_id, &root).await?
+            else {
+                return Ok(());
+            };
+            Some(response)
+        }
+        _ => None,
+    };
     let access = DeliveryAccessContext::fetch(&ctx.http, guild, message.author.id).await?;
     let channel = guild_channel(&ctx.http, guild, message.channel_id).await?;
     let parent = permission_channel(&ctx.http, &channel).await?;
@@ -105,7 +123,10 @@ pub(super) async fn handle(
     if !actor_permissions
         .contains(Permissions::VIEW_CHANNEL | Permissions::USE_APPLICATION_COMMANDS)
         || !app_permissions.contains(Permissions::VIEW_CHANNEL)
-        || (definition.nsfw && !parent.nsfw)
+        || (resolved
+            .as_ref()
+            .is_some_and(|(route, _)| route.definition().nsfw)
+            && !parent.nsfw)
     {
         return Ok(());
     }
@@ -122,6 +143,32 @@ pub(super) async fn handle(
     };
     let locale = &access.guild.preferred_locale;
     let delivery = CommandDelivery::Prefix(message);
+    let Some((route, arguments)) = resolved else {
+        let Some(content) = custom_response else {
+            return Ok(());
+        };
+        if let Some(reason) =
+            command_denial(ctx, state, &origin, "custom_commands", &root, locale).await
+        {
+            return delivery.reply(ctx, &reason, true).await;
+        }
+        let action = LuaAction::SendMessage {
+            channel_id: None,
+            content,
+        };
+        action.validate().map_err(anyhow::Error::msg)?;
+        return executor::run_command_actions(
+            ctx,
+            state,
+            &delivery,
+            "custom_commands",
+            &origin,
+            &[action],
+            None,
+        )
+        .await;
+    };
+    let definition = route.definition();
     let options = match arguments.parse(&definition.options) {
         Ok(options) => options,
         Err(_) => {
@@ -171,15 +218,111 @@ pub(super) async fn handle(
     }
 }
 
+fn valid_prefix_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
 enum PrefixArguments<'a> {
     Manifest(&'a str),
     NoctisReminder(&'a str),
+    NoctisTrade(&'a str),
+    NoctisMarket(&'a str),
+    NoctisPlanner(&'a str),
+    TicketSubject(&'a str),
+    TicketBranch(&'static str, &'a str),
+    ModmailReply(&'a str),
 }
 
 impl PrefixArguments<'_> {
     fn parse(self, definitions: &[LuaCommandOption]) -> Result<Value> {
         match self {
             Self::Manifest(input) => parse_options(definitions, &tokenize(input)?),
+            Self::NoctisTrade(input) => {
+                if let Some((item, price)) = input.split_once('|') {
+                    return named_options(
+                        definitions,
+                        [("item", item.trim()), ("price", price.trim())],
+                    );
+                }
+                let words = tokenize(input)?;
+                let [game, item, price] = words.as_slice() else {
+                    anyhow::bail!("expected an item and price separated by |");
+                };
+                named_options(
+                    definitions,
+                    [
+                        ("game", game.to_ascii_lowercase().as_str()),
+                        ("item", item.as_str()),
+                        ("price", price.as_str()),
+                    ],
+                )
+            }
+            Self::NoctisMarket(input) => {
+                let words = tokenize(input)?;
+                let (game, item) = match words.split_first() {
+                    Some((game, rest)) if is_poe_game(game) => {
+                        (Some(game.to_ascii_lowercase()), rest)
+                    }
+                    _ => (None, words.as_slice()),
+                };
+                let item = item.join(" ");
+                let options = named_options(
+                    definitions,
+                    [
+                        game.as_deref().map(|value| ("game", value)),
+                        (!item.is_empty()).then_some(("item", item.as_str())),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                )?;
+                Ok(options)
+            }
+            Self::NoctisPlanner(input) => {
+                let words = tokenize(input)?;
+                let game = match words.as_slice() {
+                    [] => None,
+                    [word] if word.eq_ignore_ascii_case("list") => None,
+                    [verb, version] if verb.eq_ignore_ascii_case("list") => {
+                        let game =
+                            crate::integrations::providers::gaming_hub::PoeGame::parse(version)
+                                .map_err(anyhow::Error::msg)?;
+                        Some(game.namespace())
+                    }
+                    _ => anyhow::bail!("expected !pob list [poe1|poe2]"),
+                };
+                named_options(definitions, game.map(|value| ("game", value)))
+            }
+            Self::TicketSubject(input) => {
+                let subject = tokenize(input)?.join(" ");
+                let subject = if subject.is_empty() {
+                    "Support ticket"
+                } else {
+                    &subject
+                };
+                let short = subject.chars().take(100).collect::<String>();
+                let branch = require_branch(definitions, "open")?;
+                Ok(json!({ "open": named_options(&branch.options, [
+                    ("subject", short.as_str()), ("description", subject),
+                ])? }))
+            }
+            Self::TicketBranch(branch, input) => {
+                let definition = require_branch(definitions, branch)?;
+                Ok(json!({ (branch): parse_options(&definition.options, &tokenize(input)?)? }))
+            }
+            Self::ModmailReply(input) => {
+                let words = tokenize(input)?;
+                // Legacy SQL case IDs have no safe implicit mapping to the active thread.
+                ensure!(
+                    !words
+                        .first()
+                        .is_some_and(|word| executor::parse_snowflake(word).is_ok()),
+                    "use the slash command inside the current Modmail case"
+                );
+                parse_options(definitions, &words)
+            }
             Self::NoctisReminder(input) => {
                 ensure!(
                     matches!(definitions, [when, message, mention]
@@ -202,6 +345,61 @@ impl PrefixArguments<'_> {
     }
 }
 
+fn is_poe_game(value: &str) -> bool {
+    value.eq_ignore_ascii_case("poe1") || value.eq_ignore_ascii_case("poe2")
+}
+
+fn named_options<'a>(
+    definitions: &[LuaCommandOption],
+    inputs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<Value> {
+    let mut options = Map::new();
+    for (name, value) in inputs {
+        let option = definitions
+            .iter()
+            .find(|option| option.name == name)
+            .context("legacy argument has no matching command option")?;
+        options.insert(name.to_owned(), parse_value(option, value)?);
+    }
+    ensure!(
+        definitions
+            .iter()
+            .all(|option| !option.required || options.contains_key(&option.name)),
+        "a required argument is missing"
+    );
+    Ok(Value::Object(options))
+}
+
+fn require_branch<'a>(
+    definitions: &'a [LuaCommandOption],
+    name: &str,
+) -> Result<&'a LuaCommandOption> {
+    definitions
+        .iter()
+        .find(|option| option.name == name && matches!(option.kind, LuaOptionKind::Subcommand))
+        .context("legacy ticket operation has no matching subcommand")
+}
+
+fn prefix_arguments<'a>(
+    route: &LuaCommandRoute,
+    root: &str,
+    leaf: &str,
+    input: &'a str,
+) -> PrefixArguments<'a> {
+    match (route.module_id(), root, leaf) {
+        ("poe_economy", "wts" | "wtb", _) => PrefixArguments::NoctisTrade(input),
+        ("poe_economy", "price" | "trend" | "league", _) => PrefixArguments::NoctisMarket(input),
+        ("poe_economy", "pob", _) => PrefixArguments::NoctisPlanner(input),
+        ("modmail", "modmail", "reply") => PrefixArguments::ModmailReply(input),
+        ("tickets", "ticket", leaf)
+            if require_branch(&route.definition().options, leaf).is_err() =>
+        {
+            PrefixArguments::TicketSubject(input)
+        }
+        _ => PrefixArguments::Manifest(input),
+    }
+}
+
 async fn resolve_route<'a>(
     scripts: &LuaEngine,
     root: &str,
@@ -215,10 +413,30 @@ async fn resolve_route<'a>(
         } else {
             tail
         };
-        return Some((route, PrefixArguments::Manifest(arguments)));
+        let arguments = prefix_arguments(&route, root, &leaf, arguments);
+        return Some((route, arguments));
     }
     if let Some(route) = scripts.command_route(root, None, true).await {
-        return Some((route, PrefixArguments::Manifest(tail)));
+        let arguments = prefix_arguments(&route, root, &leaf, tail);
+        return Some((route, arguments));
+    }
+    if let Some(branch) = match root {
+        "claim" => Some("claim"),
+        "close" => Some("close"),
+        _ => None,
+    } {
+        let route = scripts.command_route("ticket", None, true).await?;
+        if route.module_id() == "tickets"
+            && require_branch(&route.definition().options, branch).is_ok()
+        {
+            return Some((route, PrefixArguments::TicketBranch(branch, tail)));
+        }
+    }
+    if root == "help" {
+        let route = scripts.command_route("legacy", Some("help"), true).await?;
+        if route.module_id() == "noctis_compat" && route.definition().name == "legacy_help" {
+            return Some((route, PrefixArguments::Manifest(tail)));
+        }
     }
     if root == "remindme" {
         let route = scripts.command_route("remind", None, true).await?;
@@ -570,6 +788,205 @@ mod tests {
             serde_json::to_value(prefix_actions).unwrap(),
             serde_json::to_value(slash_actions).unwrap(),
         );
+    }
+
+    #[tokio::test]
+    async fn installed_noctis_aliases_reach_the_same_lua_effect_as_slash() {
+        use crate::lua::{LuaExecutionContext, LuaLimits};
+
+        let engine = LuaEngine::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"),
+            LuaLimits {
+                memory_bytes: 8 * 1024 * 1024,
+                instruction_limit: 250_000,
+                hook_granularity: 1000,
+            },
+        )
+        .unwrap();
+        let roots = engine.slash_command_definitions().await;
+        assert!(roots.len() <= crate::discord::commands::MAX_LUA_COMMANDS);
+        assert!(roots.iter().all(|root| root.options.len() <= 25));
+        assert!(engine.is_prefix_reserved("poe").await);
+        assert!(engine.is_prefix_reserved("wts").await);
+
+        for (root, leaf, alias, args, expected_options, expected_effect) in [
+            (
+                "legacy",
+                "help",
+                "help",
+                "2",
+                json!({"selection": "2"}),
+                "noctis_catalog",
+            ),
+            (
+                "legacy",
+                "scripts",
+                "scripts",
+                "",
+                json!({}),
+                "noctis_catalog",
+            ),
+            (
+                "legacy",
+                "echo",
+                "echo",
+                "hello world",
+                json!({"text": "hello world"}),
+                "reply",
+            ),
+            ("legacy", "whoami", "whoami", "", json!({}), "reply"),
+            (
+                "poe",
+                "wts",
+                "wts",
+                "Sample Orb | 2 chaos",
+                json!({"item": "Sample Orb", "price": "2 chaos"}),
+                "send_message",
+            ),
+            (
+                "poe",
+                "wtb",
+                "wtb",
+                "poe2 \"Sample Orb\" \"2 chaos\"",
+                json!({"item": "Sample Orb", "price": "2 chaos", "game": "poe2"}),
+                "send_message",
+            ),
+            (
+                "poe",
+                "price",
+                "price",
+                "poe2 divine orb",
+                json!({"game": "poe2", "item": "divine orb"}),
+                "poe_read",
+            ),
+            (
+                "poe",
+                "trend",
+                "trend",
+                "divine",
+                json!({"item": "divine"}),
+                "poe_read",
+            ),
+            (
+                "poe",
+                "league",
+                "league",
+                "poe1",
+                json!({"game": "poe1"}),
+                "poe_read",
+            ),
+            (
+                "poe",
+                "pob",
+                "pob",
+                "list poe2",
+                json!({"game": "poe2"}),
+                "poe_read",
+            ),
+            ("poe", "help", "poeinfo", "", json!({}), "reply"),
+            (
+                "voice",
+                "name",
+                "voice",
+                "name My test room",
+                json!({"name": "My test room"}),
+                "temp_voice",
+            ),
+            (
+                "voice",
+                "limit",
+                "voice",
+                "limit 12",
+                json!({"limit": 12}),
+                "temp_voice",
+            ),
+            (
+                "modmail",
+                "setup",
+                "modmail",
+                "setup <#44>",
+                json!({"channel": "44"}),
+                "modmail",
+            ),
+            (
+                "modmail",
+                "reply",
+                "modmail",
+                "reply Synthetic reply",
+                json!({"message": "Synthetic reply"}),
+                "modmail",
+            ),
+            ("modmail", "close", "modmail", "close", json!({}), "modmail"),
+        ] {
+            let (prefix, arguments) = resolve_route(&engine, alias, args).await.unwrap();
+            let slash = engine.command_route(root, Some(leaf), false).await.unwrap();
+            assert_eq!(prefix.module_id(), slash.module_id());
+            assert_eq!(prefix.definition().name, slash.definition().name);
+            if root == "modmail" {
+                assert_eq!(
+                    slash.definition().default_member_permissions.as_deref(),
+                    Some("8")
+                );
+            }
+            let parsed = arguments.parse(&prefix.definition().options).unwrap();
+            assert_eq!(parsed, expected_options);
+            let invoke = |options| LuaExecutionContext {
+                guild_id: Some("42".to_owned()),
+                channel_id: "43".to_owned(),
+                user_id: "44".to_owned(),
+                user_name: "test".to_owned(),
+                member_roles: Vec::new(),
+                member_permissions: "8".to_owned(),
+                locale: "en".to_owned(),
+                options,
+                config: prefix.default_config(),
+            };
+            let prefix_actions = engine
+                .execute_routed_command(&prefix, invoke(parsed))
+                .await
+                .unwrap();
+            let slash_actions = engine
+                .execute_routed_command(&slash, invoke(expected_options))
+                .await
+                .unwrap();
+            assert_eq!(prefix_actions.len(), 1);
+            assert_eq!(prefix_actions[0].policy_action_key(), expected_effect);
+            assert_eq!(
+                serde_json::to_value(prefix_actions).unwrap(),
+                serde_json::to_value(slash_actions).unwrap()
+            );
+        }
+
+        for (root, args) in [
+            ("voice", "limit 100"),
+            ("wts", "Sample Orb |"),
+            ("modmail", "reply 123 legacy case"),
+            ("trend", "poe2"),
+            ("pob", "note 12 text"),
+        ] {
+            let (route, args) = resolve_route(&engine, root, args).await.unwrap();
+            assert!(args.parse(&route.definition().options).is_err());
+        }
+
+        for (root, args, expected) in [
+            (
+                "ticket",
+                "",
+                json!({"open": {"subject": "Support ticket", "description": "Support ticket"}}),
+            ),
+            (
+                "ticket",
+                "My issue",
+                json!({"open": {"subject": "My issue", "description": "My issue"}}),
+            ),
+            ("claim", "", json!({"claim": {}})),
+            ("close", "", json!({"close": {}})),
+        ] {
+            let (route, args) = resolve_route(&engine, root, args).await.unwrap();
+            assert_eq!(route.module_id(), "tickets");
+            assert_eq!(route.definition().name, "ticket");
+            assert_eq!(args.parse(&route.definition().options).unwrap(), expected);
+        }
     }
 
     #[test]

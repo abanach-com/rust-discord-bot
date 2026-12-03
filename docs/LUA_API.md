@@ -126,20 +126,44 @@ A failed DM has no public fallback.
 
 ### Noctis migration coverage
 
-The local Noctis source registers 143 distinct Lua command names through
-`bot.command` and `rev:command`. Its C++ host provides ten additional names,
-and `slashsync` registers `ping`, `status` and `tasks` as slash commands.
-Guild-defined custom commands are data and are outside the static count.
+The source inventory covers 143 distinct Lua registrations under
+`data/scripts`, using both `bot.command` and `rev:command`, and the ten host
+names in `src/bot/noctis_bot.cpp`. Legacy `slashsync` registers `ping`,
+`status` and `tasks` as slash entries. Guild-authored trigger names are
+database records outside the static inventory.
 
-The bundled registry has 86 Lua slash roots before the five Rust commands are
-added. The table records the Lua names found in the Noctis source. The middle
-column identifies direct name matches. Review those matches for argument,
-authorization and behavior parity before enabling the bridge on migrated
-guilds. For example, Noctis `coinflip` stakes coins, while RustyBot's
-`/coinflip` is a free game. Likewise, Noctis `!ticket` opens directly,
-while RustyBot `/ticket open` requires a subcommand.
+#### Wired entries and effects
 
-| Noctis package | Name also present in the bundled RustyBot registry | Other legacy Lua names |
+| Legacy Lua input | RustyBot entry and canonical policy resource | Effect and rollout requirements |
+| --- | --- | --- |
+| `ping` | `!ping`, `/ping` · `core/ping` | The bundled core callback replies on both surfaces. |
+| `echo`, `whoami` | `!echo`, `!whoami`, `/legacy echo`, `/legacy whoami` · `noctis_compat/echo`, `noctis_compat/whoami` | The reply disables mentions. The identity reply is private and uses host-supplied Discord IDs. |
+| `remindme` | `!remindme <seconds> <message>`, `/remind` · `scheduler/remind` | Both return the scheduler create action. RustyBot enforces its reminder bounds and mention preferences. |
+| `ticket`, `claim`, `close` | Legacy spelling and `/ticket open`, `/ticket claim`, `/ticket close` · `tickets/ticket` | Use the native ticket configuration, private channel and support guards. Free-form legacy subjects also supply the required description. Close follows the RustyBot archive policy. Merge legacy policy rows deliberately because the existing ticket policy resource covers all its subcommands. |
+| `wts`, `wtb` | `!wts <item> \| <price>`, `!wtb <item> \| <price>`, `/poe wts or wtb` · `poe_economy/poe_wts`, `poe_economy/poe_wtb` | Both validate text and dispatch the same mention-disabled action. The configured destination must be usable by the actor and the application in the current guild. Empty destination uses the current channel. Existing explicit-game prefix syntax remains supported. |
+| `price`, `trend`, `league` | Legacy spelling with optional leading `poe1` or `poe2`, `/poe price, trend or league` · `poe_economy/poe_price`, `poe_economy/poe_trend`, `poe_economy/poe_league` | The host reads only from the fixed M-04 provider. `default_game` and `league_poe1` or `league_poe2` select the market. An unset league uses the provider catalog. The current snapshot is bounded. The trend labels its counter currency. Durable history, dated league descriptions, countdown and item-level search require M-04. |
+| `poehelp`, `poeinfo` | Legacy spelling and `/poe help` · `poe_economy/poe_help` | Shows the economy routes available in this package. |
+| `pob` | `!pob [list [game]]`, `/poe pob` · `poe_economy/poe_pob` | PostgreSQL returns builds visible to the requesting member in that guild and game. Creation, show metadata, notes and legacy data require the M-04 and M-03 contracts. |
+| `voice name`, `voice limit` | Same prefix syntax and `/voice name or limit` · `tempvoice/voice_name`, `tempvoice/voice_limit` | With M-05 enabled and M-03 tables installed, Rust locks the current guild's room record for the owner, verifies the live voice channel and application permission, updates Discord, and persists room settings after Discord confirms. ACL, privacy, deletion, owner overrides, creator management and panel commands require M-05. |
+| `modmail` setup, in-thread reply, in-thread close | `/modmail setup, reply or close` and corresponding `!modmail` routes · `modmail/modmail_setup`, `modmail/modmail_reply`, `modmail/modmail_close` | The application owner must also have Discord staff access in the current guild. The host checks the private destination and the case binding. Legacy numeric SQL case IDs and staff-initiated `open` require an M-03/M-05 binding and workflow. Reply and close operate inside the active case. |
+| Explicitly addressed Modmail DM | `!modmail <guild> open <message>`, `!modmail <guild> <thread> <message>` · `modmail/modmail_dm` | Rust verifies the sender's DM and guild membership before policy evaluation. The Lua event can only return the requested operation. The host verifies the case owner for each relay. |
+| Guild-defined exact trigger | `!<name>` · `custom_commands/<name>` | The opted-in M-05 router reserves bundled routes and binds each lookup to the invoking guild. It evaluates the command and send-action policies before dispatch. Ordinary contains triggers only inspect regular message text. Management, counts and import need M-05/M-03. |
+
+The PoE package is registered by the installer and disabled by default per
+guild. Configure it through the guild module settings. Prefix access remains
+an opt-in. Translate legacy command policy keys to the canonical resources
+above before enabling the bridge for an imported guild. Interactive action
+rules use the same verified channel, thread-parent, voice and role context
+as command rules. The policy key for market and planner reads is `poe_read`.
+
+#### Source inventory by package
+
+The base registry contains 21 direct name matches. Several implement different
+behavior, such as the free `coinflip` game versus Noctis's wallet wager.
+The table accounts for all 143 source names. The wired entries above take
+precedence when reading the outstanding dependencies below.
+
+| Noctis package | Same-name root in the base registry | Other names in the Noctis source |
 | --- | --- | --- |
 | admin | — | moduleconfig, whoami |
 | ai | ai | resetai |
@@ -169,26 +193,26 @@ while RustyBot `/ticket open` requires a subcommand.
 | webhooks | — | webhook |
 | welcome | — | autorole, goodbye, welcome, welcometest |
 
-`/ping` and `!ping` reach the bundled core callback. `!remindme <seconds>
-<message>` adapts to the bundled `/remind` callback with the same
-`scheduler/remind` policy resource and scheduler action, subject to RustyBot's
-minimum and maximum delay, quota and author-mention settings. The adapter
-accepts whole positive seconds. Prefix invocations and slash invocations
-share the canonical command quota. Retarget migrated policy rows for legacy
-aliases to the canonical resource before enabling the bridge.
+#### Remaining domain and authorization work
 
-The ten Noctis host names are `help`, `scripts`, `status`, `metrics`,
-`reloadscripts`, `reloadlua`, `loadscript`, `unloadscript`, `loadlua` and
-`unloadlua`. RustyBot's reserved `/help` closes a Help Forum post. The
-Noctis host's privileged script-management commands require a separate
-administrative workflow.
+| Packages | Integration still required |
+| --- | --- |
+| admin, interactions, policy, privacy, scheduler | `moduleconfig` and `slashsync` require an administrative registration and configuration workflow. Legacy command ACLs and cooldown keys need M-03 translation. Privacy actions require the existing authenticated export/deletion workflow and migrated datasets. `saylater` and `runtasks` were bot-owner operations. `tasks` also had a legacy staff-gated slash entry. Keep these owner or staff boundaries before exposing equivalents. |
+| ai, roles, reaction_roles, welcome, social, webhooks, threads | Compare actual handlers and scope. Role assignment and configured channels require guild tenancy and role hierarchy. Privileged configuration, webhooks and cross-service integrations require migrated settings and authorized Rust adapters. The same-name `ai` and `role` commands have distinct input contracts. |
+| moderation, logging, tickets, verification | The Rust moderation and ticket actions provide tenant and role checks. Legacy staff role mappings, review of action-specific permission and case semantics, ticket panels, verification, transcript settings and ProBot log lanes need M-03/M-05. Name matches such as `case`, `kick` and `warn` still need a behavior comparison. |
+| community, custom_commands, economy, levels, noctis, modmail, tempvoice | M-05 owns LFG/Carry, member and application workflows, bank transactions, wagers, XP/tier data, reputation history, schedules and the unported voice and Modmail branches. The existing `apply`, `games`, `daily`, `pay`, `balance`, `rank`, `leaderboard` and launcher commands need their domain data and behavior checks. Legacy bank wagering remains separate from the free coin flip. |
+| memberlinks, poe_economy, poe_planner | M-04 owns atomic replacement/unlink, typed price history and watchlist delivery, full content and permissions for PoB, and crafting. M-03 supplies guild/game data and watchlist state. Legacy `links` is an identity-management workflow. The existing `/links` displays server links. |
+| M-08 rehearsal | Exercise the wired commands against an isolated Discord guild after module settings, roles and command rules have been imported. The gateway mock covers both trade entries, a command-policy denial and a foreign delivery target. |
 
-Use M-03 for stored policies and domain data, M-04 for PoE and PoB commands,
-M-05 for TempVoice, ProBot logging, Modmail, Blessing and community handlers,
-and M-08 for a Discord rehearsal. Each domain manifest must declare and
-register its own routes before the bridge can dispatch them. Review the
-remaining platform, moderation and other legacy commands against the
-matching typed host contracts before cutover.
+#### Host entries
+
+| Noctis host names | Target or gap |
+| --- | --- |
+| `help` | `!help [page-or-module]` and `/legacy help` list installed guild commands by page or module under `noctis_compat/legacy_help`. The catalog uses the guild settings and manifest permissions. The Rust host still reserves `/help` for help-forum workflows. |
+| `scripts` | `!scripts` and `/legacy scripts` show installed modules and effective guild enablement under `noctis_compat/scripts`. |
+| `status`, `metrics` | The runtime and metrics endpoints expose service diagnostics under their own access policy. A Discord runtime-status view remains open. |
+| `reloadscripts`, `reloadlua` | The legacy bot-owner check needs an equivalent authenticated administration path. Reload in Rust keeps the previous registry when validation fails. |
+| `loadscript`, `unloadscript`, `loadlua`, `unloadlua` | Use an authorized install and configuration workflow with confined paths. Legacy owner-only runtime load aliases remain unavailable. |
 
 ### Installation and interaction contexts
 
@@ -296,6 +320,8 @@ See [`purge`](lua/actions.md#purge) for count, age and permission constraints.
 | `progression` | `progression` | Guild and actor; staff adjustment also requires interactive authorization |
 | `scheduler` | `scheduler` | Interactive command, guild and actor |
 | `ticket` | `tickets` | Interactive command, guild, channel and actor |
+| `poe` | `poe_economy` | Interactive guild command. The action specifies `game` and an operation `price`, `trend`, `league` or `planner_list`. Market operations accept a configured league and use the fixed Rust provider. The planner uses authenticated guild and actor IDs. |
+| `noctis_catalog` | `noctis_compat` | Interactive guild command. `operation.op` selects `help` with an optional `selection`, or `scripts`. |
 
 These service actions use nested `operation` tables. Rust renders their results after Lua returns; a callback cannot synchronously query a service result. The [service guide](lua/services.md) explains these boundaries. [#129](https://github.com/abanach-com/rust-discord-bot/issues/129) documents invalid progression operations and module identities in two shipped modules.
 
@@ -308,6 +334,7 @@ The `temp_voice` action is available to interactive commands in the trusted
 | --- | --- |
 | `create` | `name`, optional `category_id` and `user_limit` |
 | `edit` | `channel_id` and at least one of `name` or `user_limit` |
+| `edit_owned` | At least one of `name` or `user_limit`. Rust derives the live channel from the actor and requires the tracked room owner. |
 | `delete` | `channel_id` |
 | `move` | `user_id`, `channel_id` |
 | `disconnect` | `user_id` |
@@ -320,7 +347,9 @@ Move Members, and overwrites require Manage Roles and the affected permissions.
 Voice overwrites can target ordinary roles and members below the actor and
 bot in the role hierarchy. The voice overwrite mask permits View Channel,
 Connect, Speak, Stream, and Use Voice Activity. Existing bits outside that mask are preserved. User limits
-are integers from 0 to 99, with 0 meaning unlimited.
+are integers from 0 to 99, with 0 meaning unlimited. An owned room edit is
+scoped by the persisted guild, channel and owner. This path requires the
+actor to have View Channel and Connect, and the bot to have Manage Channels.
 
 ### Rich logs
 
@@ -352,9 +381,13 @@ members. The `!modmail <guild-id> open <message>` and
 exact operation as `{ type = "modmail", operation = ctx.data }`. Other outputs
 from this DM event are ignored.
 
+The Discord application owner or team owner can configure the server inbox
+with `{ type = "modmail", operation = { op = "setup", staff_channel_id = "..." } }`.
+The host also requires access to the private staff text channel.
+
 A staff command uses `{ type = "modmail", operation = { op = "reply",
 content = "..." } }` or `{ type = "modmail", operation = { op = "close" } }`.
-The host derives the case from the invoking private thread. It verifies guild,
+The same owner requirement applies to staff replies and closure. The host derives the case from the invoking private thread. It verifies guild,
 configured parent and bot ownership and retrieves the bot-authored binding
 message inside that thread. The binding selects the DM recipient for replies
 and authorizes the sender for incoming relays. Keep the case thread name and
@@ -372,7 +405,7 @@ Convert lettering to paths. The restricted profile rejects SVG text, scripts,
 image references, embedded CSS, filters and external resources. Rendering
 uses a bounded worker pool and never invokes an external process.
 
-The policy action keys are `temp_voice`, `log_embed`, `modmail`, and
+The policy action keys are `temp_voice`, `log_embed`, `modmail`, `poe_read`, `noctis_catalog`, and
 `render_card`. Host action audits record the action and result without
 payloads, and Discord mentions are disabled on generated messages.
 
