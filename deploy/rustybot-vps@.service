@@ -1,0 +1,22 @@
+[Unit]
+Description=RustyBot Compose stack on %f
+BindsTo=%i.mount docker.service
+Wants=network-online.target
+After=%i.mount docker.service network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/rustybot
+EnvironmentFile=/etc/rustybot/vps.env
+ExecStartPre=/bin/bash deploy/require-data-mount.sh %f
+ExecStart=/usr/bin/env DATA_MOUNT=%f /usr/bin/docker compose --env-file /dev/null -f deploy/compose.vps.yaml up --no-build --pull never --abort-on-container-exit
+ExecStop=/usr/bin/env DATA_MOUNT=%f /usr/bin/docker compose --env-file /dev/null -f deploy/compose.vps.yaml stop
+SuccessExitStatus=130
+Restart=always
+RestartSec=10s
+TimeoutStopSec=90s
+
+[Install]
+WantedBy=multi-user.target docker.service

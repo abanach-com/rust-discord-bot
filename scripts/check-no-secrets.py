@@ -80,6 +80,9 @@ POLICY_ADDRESSES = {
     "fc00::1", "fe80::1",
 }
 NETWORK_FIXTURES = {
+    # Docker bridge defaults in the example and its isolated recovery test.
+    "deploy/vps.env.example": {"172.30.240.0", "172.30.240.1"},
+    "tests/vps-backup-rehearsal.sh": {"172.31.253.0", "172.31.253.1"},
     "tests/web.rs": {"10.0.0.5"},
     "src/storage/mod.rs": {"10.0.0.5"},
     "src/config.rs": {"10.0.0.1"},
@@ -134,6 +137,7 @@ SYNTHETIC_ID = re.compile(
     r"[0-9]{0,3}(?:1234567890|9876543210)[0-9]{5,9})"
 )
 ID_FIXTURES = {
+    "tests/vps-backup-rehearsal.sh": {2**63, 2**64 - 1},
     # JavaScript safe-integer boundary tests and Steam ID parser examples.
     "docs/lua/testing.md": {2**53 * 100 + 101},
     "src/storage/mod.rs": {2**53 * 100 + 791},
@@ -149,6 +153,9 @@ ID_FIXTURES = {
 
 # Exact dummy values used by existing Rust tests.
 CREDENTIAL_FIXTURES = {
+    "tests/vps-backup-rehearsal.sh": {
+        ("discord_token", "offline"), ("discord_client_secret", "offline"),
+    },
     "src/config.rs": {
         ("discord_client_secret", "fixture-discord-client-secret-67890"),
         ("discord_client_secret", "secret"),
@@ -335,6 +342,8 @@ def scan_text(text: str, path: str) -> set[str]:
             if not (example_host(host) or placeholder(host)) and ("." in host or has_role):
                 findings.add("Possible infrastructure hostname")
     if any(not example_host(m[0]) and not m[0].lower().endswith(CONFIG_FILE_SUFFIX)
+           and not (m[0].endswith(".sh")
+                    and re.search(r"""(?:^|[\s`'"])tests/$""", text[max(0, m.start() - 7):m.start()]))
            for m in PROVIDER_NAME.finditer(text)):
         findings.add("Possible infrastructure hostname")
     if any(not example_host(m[0].rsplit("@", 1)[1])
