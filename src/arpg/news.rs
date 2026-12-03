@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use jiff::Timestamp;
 use serde::Deserialize;
 use serenity::all::{ChannelType, Context, CreateAllowedMentions, CreateEmbed, CreateMessage};
@@ -15,7 +15,6 @@ const STEAM_NEWS: &str = "https://api.steampowered.com/ISteamNews/GetNewsForApp/
 struct Source {
     legacy_id: i64,
     steam_app_id: i64,
-    watermark: Option<String>,
     game_key: String,
 }
 
@@ -83,7 +82,7 @@ pub(crate) async fn tick(
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     let sources: Vec<Source> = sqlx::query_as(
-        "SELECT s.legacy_id, g.steam_app_id, s.watermark, s.game_key
+        "SELECT s.legacy_id, g.steam_app_id, s.game_key
          FROM arpg_network_sources s JOIN arpg_games g USING (game_key)
          WHERE s.source_key = 'steam_news' AND g.steam_app_id IS NOT NULL AND EXISTS (
              SELECT 1 FROM arpg_network_monitors m
@@ -109,9 +108,6 @@ async fn process_source(
     source: &Source,
     guilds: &[String],
 ) -> Result<()> {
-    // An opaque imported cursor needs an explicit conversion. Do not silently
-    // replace it and then start publishing against a different baseline.
-    read_watermark(source)?;
     let app_id = u32::try_from(source.steam_app_id)?;
     let mut response = client
         .get(format!("{STEAM_NEWS}?appid={app_id}&count=20&maxlength=1"))
@@ -144,120 +140,125 @@ async fn process_source(
         .filter(|post| post.published_at <= now)
         .collect::<Vec<_>>();
     posts.sort_unstable_by_key(|post| post.published_at);
-    let monitors: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT guild_id, channel_id FROM arpg_network_monitors
+    let monitors: Vec<Monitor> = sqlx::query_as(
+        "SELECT guild_id, legacy_id AS id, channel_id FROM arpg_network_monitors
          WHERE guild_id = ANY($1) AND enabled AND settings->>'game_key' = $2
-         ORDER BY guild_id, channel_id LIMIT 25",
+         ORDER BY guild_id, legacy_id",
     )
     .bind(guilds)
     .bind(&source.game_key)
     .fetch_all(pool)
     .await?;
-    let mut channels = Vec::new();
-    for (guild, id) in monitors {
-        match discord_channel(ctx, &guild, &id).await {
-            Ok(channel) if matches!(channel.kind, ChannelType::Text | ChannelType::News) => {
-                channels.push(channel.id)
-            }
-            Ok(_) => tracing::warn!("Steam news monitor requires a text or announcement channel"),
-            Err(error) => tracing::warn!(%error, "Steam news destination could not be verified"),
+    for monitor in monitors {
+        if let Err(error) = process_monitor(ctx, pool, source, &monitor, &posts, now).await {
+            tracing::warn!(monitor_id = monitor.id, %error, "Steam news monitor failed");
         }
     }
-    if channels.is_empty() {
-        return Ok(());
-    }
+    sqlx::query("UPDATE arpg_network_sources SET polled_at = NOW() WHERE legacy_id = $1")
+        .bind(source.legacy_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
 
-    let accepted = claim_news(pool, source, &posts, now).await?;
-    for (key, post) in accepted {
-        let mut delivered = 0;
-        for channel in &channels {
-            let embed = CreateEmbed::new()
-                .title(post.item.title.chars().take(256).collect::<String>())
-                .url(post.url.as_str())
-                .footer(serenity::all::CreateEmbedFooter::new("Steam news"));
-            let message = CreateMessage::new()
-                .embed(embed)
-                .allowed_mentions(CreateAllowedMentions::new());
-            match channel.send_message(&ctx.http, message).await {
-                Ok(_) => delivered += 1,
-                Err(error) => tracing::warn!(%error, "Steam news delivery failed"),
-            }
+#[derive(sqlx::FromRow)]
+struct Monitor {
+    guild_id: String,
+    id: i64,
+    channel_id: String,
+}
+
+async fn process_monitor(
+    ctx: &Context,
+    pool: &PgPool,
+    source: &Source,
+    monitor: &Monitor,
+    posts: &[Post],
+    now: Timestamp,
+) -> Result<()> {
+    let channel = discord_channel(ctx, &monitor.guild_id, &monitor.channel_id).await?;
+    ensure!(
+        matches!(channel.kind, ChannelType::Text | ChannelType::News),
+        "Steam news monitor requires a text or announcement channel"
+    );
+    for post in claim_news(pool, source.legacy_id, monitor, posts, now).await? {
+        let embed = CreateEmbed::new()
+            .title(post.item.title.chars().take(256).collect::<String>())
+            .url(post.url.as_str())
+            .footer(serenity::all::CreateEmbedFooter::new("Steam news"));
+        let message = CreateMessage::new()
+            .embed(embed)
+            .allowed_mentions(CreateAllowedMentions::new());
+        if let Err(error) = channel.id.send_message(&ctx.http, message).await {
+            tracing::warn!(monitor_id = monitor.id, %error, "Steam news delivery failed");
         }
-        sqlx::query(
-            "UPDATE arpg_network_items
-             SET payload = payload || jsonb_build_object('state', 'attempted', 'delivered_count', $3::INTEGER)
-             WHERE source_id = $1 AND item_key = $2",
-        )
-        .bind(source.legacy_id).bind(key.as_slice()).bind(delivered).execute(pool).await?;
     }
     Ok(())
 }
 
-fn read_watermark(source: &Source) -> Result<Option<Timestamp>> {
-    source
-        .watermark
-        .as_deref()
-        .map(str::parse::<Timestamp>)
-        .transpose()
-        .context("Steam news watermark is not a UTC timestamp")
-}
-
 async fn claim_news<'a>(
     pool: &PgPool,
-    source: &Source,
+    source: i64,
+    monitor: &Monitor,
     posts: &'a [Post],
     now: Timestamp,
-) -> Result<Vec<([u8; 32], &'a Post)>> {
-    let watermark = read_watermark(source)?;
-
+) -> Result<Vec<&'a Post>> {
     let mut tx = pool.begin().await?;
-    let current: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT watermark FROM arpg_network_sources WHERE legacy_id = $1 FOR UPDATE",
+    let inserted = sqlx::query(
+        "INSERT INTO arpg_monitor_source_cursors
+             (guild_id, monitor_id, source_id, initialized_at, watermark_at)
+         VALUES ($1, $2, $3, $4, $4) ON CONFLICT DO NOTHING",
     )
-    .bind(source.legacy_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if current.as_ref() != Some(&source.watermark) {
-        return Ok(Vec::new());
-    }
-
-    let mut accepted = Vec::new();
-    for post in posts {
-        let key = network_item_key("steam_news", &post.item.gid, &post.item.url);
-        let fresh = should_publish_news(watermark, post.published_at, now);
-        let inserted = sqlx::query(
-            "INSERT INTO arpg_network_items (source_id, item_key, payload, published_at)
-             VALUES ($1, $2, $3, to_timestamp($4::BIGINT)) ON CONFLICT DO NOTHING",
-        )
-        .bind(source.legacy_id)
-        .bind(key.as_slice())
-        .bind(
-            serde_json::json!({"title": post.item.title.chars().take(256).collect::<String>(),
-            "url": post.url.as_str(), "state": if fresh { "claimed" } else { "baseline" }}),
-        )
-        .bind(post.item.date)
-        .execute(&mut *tx)
-        .await?;
-        if fresh && inserted.rows_affected() != 0 {
-            accepted.push((key, post));
-        }
-    }
-    let next_watermark = match (watermark, posts.last()) {
-        (None, _) => now,
-        (Some(previous), None) => previous,
-        (Some(previous), Some(post)) => previous.max(post.published_at),
-    };
-    sqlx::query(
-        "UPDATE arpg_network_sources SET watermark = $2, polled_at = NOW() WHERE legacy_id = $1",
-    )
-    .bind(source.legacy_id)
-    .bind(next_watermark.to_string())
+    .bind(&monitor.guild_id)
+    .bind(monitor.id)
+    .bind(source)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .execute(&mut *tx)
     .await?;
-    // Commit the legacy identity before Discord I/O. Any uncertain prior
-    // delivery stays claimed across a restart and will never replay.
-    tx.commit().await?;
+    let baseline = inserted.rows_affected() != 0;
+    let previous: jiff_sqlx::Timestamp = sqlx::query_scalar(
+        "SELECT watermark_at FROM arpg_monitor_source_cursors
+         WHERE guild_id = $1 AND monitor_id = $2 AND source_id = $3 FOR UPDATE",
+    )
+    .bind(&monitor.guild_id)
+    .bind(monitor.id)
+    .bind(source)
+    .fetch_one(&mut *tx)
+    .await?;
 
+    let mut accepted = Vec::new();
+    let mut next = previous.to_jiff();
+    for post in posts.iter().filter(|post| post.published_at <= now) {
+        next = next.max(post.published_at);
+        let key = network_item_key("steam_news", &post.item.gid, &post.item.url);
+        let inserted = sqlx::query(
+            "INSERT INTO arpg_monitor_seen_items (guild_id, monitor_id, item_key)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(&monitor.guild_id)
+        .bind(monitor.id)
+        .bind(key.as_slice())
+        .execute(&mut *tx)
+        .await?;
+        if !baseline
+            && inserted.rows_affected() != 0
+            && should_publish_news(Some(previous.to_jiff()), post.published_at, now)
+        {
+            accepted.push(post);
+        }
+    }
+    sqlx::query(
+        "UPDATE arpg_monitor_source_cursors SET watermark_at = $4
+         WHERE guild_id = $1 AND monitor_id = $2 AND source_id = $3",
+    )
+    .bind(&monitor.guild_id)
+    .bind(monitor.id)
+    .bind(source)
+    .bind(jiff_sqlx::Timestamp::from(next))
+    .execute(&mut *tx)
+    .await?;
+    // Claim before Discord I/O. An ambiguous delivery cannot replay after restart.
+    tx.commit().await?;
     Ok(accepted)
 }
 
@@ -269,22 +270,13 @@ mod tests {
     #[ignore = "requires the isolated M-05 PostgreSQL fixture"]
     async fn database_news_resumes_after_watermark_without_replaying_known_items() {
         let pool = crate::discord::noctis_community::test_pool().await;
-        let mut source = Source {
-            legacy_id: 5108,
-            steam_app_id: 1,
-            watermark: None,
-            game_key: "fixture".into(),
+        let monitor = |id| Monitor {
+            guild_id: "5108".into(),
+            id,
+            channel_id: "12".into(),
         };
-        sqlx::query("INSERT INTO arpg_games (game_key, name, steam_app_id) VALUES ($1, $2, $3)")
-            .bind(&source.game_key)
-            .bind("Synthetic game")
-            .bind(source.steam_app_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO arpg_network_sources (legacy_id, game_key, source_key) VALUES ($1, $2, 'steam_news')")
-            .bind(source.legacy_id).bind(&source.game_key).execute(&pool).await.unwrap();
-
+        let existing = monitor(1);
+        let added = monitor(2);
         let post = |gid: &str, time: &str| {
             let time = time.parse::<Timestamp>().unwrap();
             Post::from_news(SteamNews {
@@ -298,26 +290,55 @@ mod tests {
         let observed_at = "2026-03-29T21:00:00Z".parse::<Timestamp>().unwrap();
         let old = [post("old", "2026-03-29T20:59:00Z")];
         assert!(
-            claim_news(&pool, &source, &old, observed_at)
+            claim_news(&pool, 3, &existing, &old, observed_at)
                 .await
                 .unwrap()
                 .is_empty()
         );
 
-        source.watermark = Some(observed_at.to_string());
         let next_poll = "2026-03-29T21:10:00Z".parse::<Timestamp>().unwrap();
         let new = [
             post("old", "2026-03-29T21:01:00Z"),
             post("new", "2026-03-29T21:02:00Z"),
         ];
-        let eligible = claim_news(&pool, &source, &new, next_poll).await.unwrap();
-        assert_eq!(eligible.len(), 1);
-        assert_eq!(eligible[0].1.item.gid, "new");
+        let eligible = claim_news(&pool, 3, &existing, &new, next_poll)
+            .await
+            .unwrap();
+        assert_eq!(
+            eligible
+                .iter()
+                .map(|p| p.item.gid.as_str())
+                .collect::<Vec<_>>(),
+            ["new"]
+        );
         assert!(
-            claim_news(&pool, &source, &new, next_poll)
+            claim_news(&pool, 3, &existing, &new, next_poll)
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        assert!(
+            claim_news(&pool, 3, &added, &new, next_poll)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let latest = [post("latest", "2026-03-29T21:11:00Z")];
+        let now = "2026-03-29T21:12:00Z".parse().unwrap();
+        assert_eq!(
+            claim_news(&pool, 3, &existing, &latest, now)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            claim_news(&pool, 3, &added, &latest, now)
+                .await
+                .unwrap()
+                .len(),
+            1
         );
     }
 

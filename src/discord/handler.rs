@@ -422,6 +422,35 @@ impl EventHandler for Handler {
             return;
         }
 
+        if let Some(runtime) = &self.noctis
+            && message.guild_id.is_none()
+        {
+            match super::noctis_modmail::handle_dm(&ctx, &self.state, &runtime.pool, &message).await
+            {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(_) => {
+                    tracing::warn!("Imported Modmail could not relay DM");
+                    return;
+                }
+            }
+        }
+
+        if let Some(guild_id) = message.guild_id
+            && let Some(pool) = self.noctis_pool(guild_id)
+        {
+            match super::noctis_modmail::handle_staff(&ctx, &self.state, pool, guild_id, &message)
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(_) => {
+                    tracing::warn!("Imported Modmail staff operation failed");
+                    return;
+                }
+            }
+        }
+
         let Some(guild_id) = message.guild_id else {
             if super::modmail::handle_dm(&ctx, &self.state, &message)
                 .await

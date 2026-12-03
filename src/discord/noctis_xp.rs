@@ -28,8 +28,18 @@ pub(super) async fn tick(ctx: &Context, pool: &PgPool, scope: Option<GuildId>) -
         if occupants.is_empty() {
             continue;
         }
-        if let Err(error) = record_minute(pool, &guild_key, rate, &occupants).await {
-            tracing::warn!(guild_id = %guild, %error, "Noctis voice XP tick failed");
+        match record_minute(pool, &guild_key, rate, &occupants).await {
+            Ok(()) => {
+                let users = occupants
+                    .values()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                if let Err(error) = super::noctis_tiers::reconcile(ctx, pool, guild, &users).await {
+                    tracing::warn!(guild_id = %guild, %error, "Noctis voice tier reconciliation failed");
+                }
+            }
+            Err(error) => tracing::warn!(guild_id = %guild, %error, "Noctis voice XP tick failed"),
         }
     }
     Ok(())
@@ -99,45 +109,54 @@ async fn record_minute(
         return Ok(());
     }
 
+    let rate =
+        crate::storage::community_progression::boosted_amount(&mut tx, guild_id, "voice", rate)
+            .await?;
     let mut users = occupants
         .values()
         .flatten()
         .map(String::as_str)
         .collect::<Vec<_>>();
     users.sort_unstable();
+    let cubic = crate::storage::community_progression::cubic_enabled(&mut *tx, guild_id).await?;
     sqlx::query(
         "INSERT INTO member_progress (guild_id, user_id, xp, level)
          SELECT $1, user_id, $3::BIGINT,
-             floor((sqrt($3::NUMERIC * 8 + 100) - 10) / 20)::INTEGER
+             CASE WHEN $4::BOOLEAN THEN noctis_xp_level($3::BIGINT)
+                  ELSE floor((sqrt($3::NUMERIC * 8 + 100) - 10) / 20)::INTEGER END
          FROM unnest($2::TEXT[]) AS member(user_id)
          ON CONFLICT (guild_id, user_id) DO UPDATE SET
-             xp = LEAST(member_progress.xp::NUMERIC + EXCLUDED.xp, 9223372036854775807)::BIGINT,
-             level = floor((sqrt(
-                 LEAST(member_progress.xp::NUMERIC + EXCLUDED.xp, 9223372036854775807) * 8
-                 + 100) - 10) / 20)::INTEGER,
+             xp = LEAST(member_progress.xp::NUMERIC + EXCLUDED.xp, $5::BIGINT)::BIGINT,
+             level = CASE WHEN $4::BOOLEAN THEN noctis_xp_level(LEAST(member_progress.xp::NUMERIC + EXCLUDED.xp, $5::BIGINT)::BIGINT)
+                 ELSE floor((sqrt(
+                 LEAST(member_progress.xp::NUMERIC + EXCLUDED.xp, $5::BIGINT) * 8
+                 + 100) - 10) / 20)::INTEGER END,
              updated_at = NOW()",
     )
     .bind(guild_id)
     .bind(&users)
     .bind(rate)
+    .bind(cubic)
+    .bind(i64::MAX)
     .execute(&mut *tx)
     .await?;
 
     sqlx::query(
         "INSERT INTO member_xp_details (guild_id, user_id, voice_xp, voice_seconds, level)
-         SELECT $1, user_id, $3::BIGINT, 60, floor(cbrt($3::BIGINT::DOUBLE PRECISION) + 0.000001)::INTEGER
+         SELECT $1, user_id, $3::BIGINT, 60, noctis_xp_level($3::BIGINT)
          FROM unnest($2::TEXT[]) AS member(user_id)
          ON CONFLICT (guild_id, user_id) DO UPDATE SET
-             voice_xp = LEAST(member_xp_details.voice_xp::NUMERIC + EXCLUDED.voice_xp, 9223372036854775807)::BIGINT,
-             voice_seconds = LEAST(member_xp_details.voice_seconds::NUMERIC + 60, 9223372036854775807)::BIGINT,
+             voice_xp = LEAST(member_xp_details.voice_xp::NUMERIC + EXCLUDED.voice_xp, $4::BIGINT)::BIGINT,
+             voice_seconds = LEAST(member_xp_details.voice_seconds::NUMERIC + 60, $4::BIGINT)::BIGINT,
              level = GREATEST(member_xp_details.level,
-                 floor(cbrt((member_xp_details.text_xp::NUMERIC + member_xp_details.voice_xp
-                             + EXCLUDED.voice_xp)::DOUBLE PRECISION) + 0.000001)::INTEGER),
+                 noctis_xp_level(LEAST(member_xp_details.text_xp::NUMERIC + member_xp_details.voice_xp
+                             + EXCLUDED.voice_xp, $4::BIGINT)::BIGINT)),
              updated_at = NOW()",
     )
     .bind(guild_id)
     .bind(&users)
     .bind(rate)
+    .bind(i64::MAX)
     .execute(&mut *tx)
     .await?;
 
@@ -147,12 +166,13 @@ async fn record_minute(
          SELECT $1, first_user_id, second_user_id, 60
          FROM unnest($2::TEXT[], $3::TEXT[]) AS pair(first_user_id, second_user_id)
          ON CONFLICT (guild_id, first_user_id, second_user_id) DO UPDATE SET
-             shared_seconds = LEAST(voice_affinity.shared_seconds::NUMERIC + 60, 9223372036854775807)::BIGINT,
+             shared_seconds = LEAST(voice_affinity.shared_seconds::NUMERIC + 60, $4::BIGINT)::BIGINT,
              updated_at = NOW()",
     )
     .bind(guild_id)
     .bind(&first)
     .bind(&second)
+    .bind(i64::MAX)
     .execute(&mut *tx)
     .await?;
 
@@ -170,6 +190,29 @@ mod tests {
     async fn database_voice_tick_is_idempotent_and_updates_details_rank_and_snapshots() {
         let pool = super::super::noctis_community::test_pool().await;
         let guild = "5101";
+
+        sqlx::query(
+            "INSERT INTO noctis_xp_boost_windows
+                (guild_id, legacy_id, name, scope, multiplier_pct, starts_at, ends_at)
+             VALUES ($1, 1, 'Voice fixture', 'voice', 200, NOW() - INTERVAL '1 hour', NOW() + INTERVAL '1 hour'),
+                    ($1, 2, 'Shared fixture', 'both', 150, NOW() - INTERVAL '1 hour', NOW() + INTERVAL '1 hour'),
+                    ($1, 3, 'Expired fixture', 'both', 500, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour')",
+        ).bind(guild).execute(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            crate::storage::community_progression::boosted_amount(&mut tx, guild, "text", 20)
+                .await
+                .unwrap(),
+            30
+        );
+        assert_eq!(
+            crate::storage::community_progression::boosted_amount(&mut tx, guild, "voice", 20)
+                .await
+                .unwrap(),
+            40
+        );
+        tx.commit().await.unwrap();
+
         let occupants = BTreeMap::from([
             ("11".into(), vec!["100".into(), "8".into()]),
             ("12".into(), vec!["92".into()]),
@@ -183,7 +226,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(rank, (100, 1));
+        assert_eq!(rank, (200, 1));
         let snapshot: (i64, i64, i32) = sqlx::query_as(
             "SELECT voice_xp, voice_seconds, level FROM member_xp_snapshots
              WHERE guild_id = $1 AND user_id = '8'",
@@ -192,7 +235,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(snapshot, (100, 60, 4));
+        assert_eq!(snapshot, (200, 60, 5));
         let pairs: Vec<(String, String, i64)> = sqlx::query_as(
             "SELECT first_user_id, second_user_id, shared_seconds FROM voice_affinity WHERE guild_id = $1",
         )

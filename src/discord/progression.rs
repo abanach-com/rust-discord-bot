@@ -10,7 +10,9 @@ use crate::{
     lua::{ProgressionMetric as LuaProgressionMetric, ProgressionOperation},
     storage::{
         AdjustMemberProgressParams, CoinTransferOutcome, DailyClaimOutcome, ProgressMetric,
-        ReputationGrantOutcome, total_xp_for_level,
+        ReputationGrantOutcome, Storage,
+        noctis_economy::{self, BankMove, ReputationGive},
+        total_xp_for_level,
     },
 };
 
@@ -137,6 +139,13 @@ pub(super) fn is_operation_permitted(module_id: &str, operation: &ProgressionOpe
     is_progression || is_economy_allowed
 }
 
+fn noctis_economy_pool<'a>(state: &'a AppState, guild: &str) -> Option<&'a sqlx::PgPool> {
+    let Storage::Postgres(store) = &state.storage else {
+        return None;
+    };
+    crate::storage::community_progression::enabled_for_guild(guild).then(|| store.pool())
+}
+
 pub async fn execute(
     ctx: &Context,
     state: &AppState,
@@ -192,8 +201,18 @@ pub async fn execute(
                 return Ok(None);
             }
 
+            let imported_tiers =
+                if crate::storage::community_progression::enabled_for_guild(&guild_key)
+                    && let crate::storage::Storage::Postgres(store) = &state.storage
+                {
+                    super::noctis_tiers::reconcile(ctx, store.pool(), guild_id, &[&actor_key])
+                        .await?
+                } else {
+                    false
+                };
+
             let mut candidate_rewards: Vec<(&crate::lua::LevelRoleReward, RoleId)> = Vec::new();
-            for reward in role_rewards {
+            for reward in role_rewards.iter().filter(|_| !imported_tiers) {
                 if reward.level <= award.profile.level
                     && let Ok(role_id) = reward.role_id.parse::<u64>()
                 {
@@ -352,15 +371,29 @@ pub async fn execute(
                 .storage
                 .get_member_progress(&guild_key, target)
                 .await?;
-            let level_floor = total_xp_for_level(profile.level);
-            let next_level = total_xp_for_level(profile.level.saturating_add(1));
+            let uses_cubic = match noctis_economy_pool(state, &guild_key) {
+                Some(pool) => {
+                    crate::storage::community_progression::cubic_enabled(pool, &guild_key).await?
+                }
+                None => false,
+            };
+            let (level, threshold): (i32, fn(i32) -> i64) = if uses_cubic {
+                (
+                    crate::storage::community_progression::cubic_level(profile.xp),
+                    crate::storage::community_progression::cubic_threshold,
+                )
+            } else {
+                (profile.level, total_xp_for_level)
+            };
+            let level_floor = threshold(level);
+            let next_level = threshold(level.saturating_add(1));
             let current_progress = profile.xp.saturating_sub(level_floor);
             let required_progress = next_level.saturating_sub(level_floor).max(1);
             let bar = render_progress_bar(current_progress, required_progress, 10);
 
             Ok(Some(format!(
                 "👤 **Profile of <@{target}>**\nLevel: **{}** {bar}\nXP: **{}** / **{}** to next level (**{}** XP remaining)\nCoins: **{}**\nReputation: **{}**\nMessages: **{}**\nDaily streak: **{}**",
-                profile.level,
+                level,
                 current_progress,
                 required_progress,
                 required_progress.saturating_sub(current_progress),
@@ -376,6 +409,16 @@ pub async fn execute(
                 .storage
                 .get_member_progress(&guild_key, target)
                 .await?;
+            if target == actor_key
+                && let Some(pool) = noctis_economy_pool(state, &guild_key)
+            {
+                let bank = noctis_economy::bank_balance(pool, &guild_key, target).await?;
+                return Ok(Some(format!(
+                    "Wallet **{}** coins, bank **{bank}**.",
+                    profile.coins
+                )));
+            }
+
             Ok(Some(format!(
                 "🪙 **Saldo <@{target}>:** {} monet\nSeria daily: **{}**",
                 profile.coins, profile.daily_streak,
@@ -492,11 +535,108 @@ pub async fn execute(
                 }
             }
         }
+        ProgressionOperation::BankMove { deposit, amount } => {
+            anyhow::ensure!(command_context, "bank moves require an interactive command");
+            let Some(pool) = noctis_economy_pool(state, &guild_key) else {
+                return Ok(Some(
+                    "Bank storage is unavailable on this server.".to_owned(),
+                ));
+            };
+            let amount = amount.map(i64::try_from).transpose()?;
+            match noctis_economy::move_bank(pool, &guild_key, &actor_key, *deposit, amount).await? {
+                BankMove::Applied {
+                    amount,
+                    wallet,
+                    bank,
+                } => Ok(Some(format!(
+                    "Moved **{amount}** coins. Wallet **{wallet}**, bank **{bank}**."
+                ))),
+                BankMove::Insufficient { available } => Ok(Some(format!(
+                    "Insufficient funds. Available **{available}**."
+                ))),
+            }
+        }
+        ProgressionOperation::ReputationHistory => {
+            anyhow::ensure!(
+                command_context,
+                "reputation history requires an interactive command"
+            );
+            let Some(pool) = noctis_economy_pool(state, &guild_key) else {
+                return Ok(Some(
+                    "Reputation history is unavailable on this server.".to_owned(),
+                ));
+            };
+            let rows = noctis_economy::reputation_history(pool, &guild_key, &actor_key).await?;
+            if rows.is_empty() {
+                return Ok(Some("You have no recorded reputation grants.".to_owned()));
+            }
+            let lines = rows
+                .into_iter()
+                .map(|row| {
+                    let reason = row
+                        .reason
+                        .unwrap_or_default()
+                        .chars()
+                        .filter(|ch| {
+                            !ch.is_control()
+                                && !matches!(
+                                    ch,
+                                    '<' | '>' | '@' | '`' | '*' | '_' | '~' | '|' | '[' | ']'
+                                )
+                        })
+                        .take(100)
+                        .collect::<String>();
+                    format!(
+                        "<t:{}:d> · <@{}> · {reason}",
+                        row.created_at.as_second(),
+                        row.giver_user_id
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok(Some(lines.join("\n")))
+        }
         ProgressionOperation::GiveReputation {
             user_id,
+            reason,
             amount,
             cooldown_seconds,
         } => {
+            anyhow::ensure!(
+                command_context,
+                "giving reputation requires an interactive command"
+            );
+            if let Some(pool) = noctis_economy_pool(state, &guild_key) {
+                let target = UserId::new(super::noctis_community::snowflake(user_id)?);
+                if target != actor_id && guild_id.member(&ctx.http, target).await?.user.bot {
+                    return Ok(Some(
+                        "You can give reputation to server members only.".to_owned(),
+                    ));
+                }
+                return Ok(Some(
+                    match noctis_economy::give_reputation(
+                        pool,
+                        &guild_key,
+                        &actor_key,
+                        user_id,
+                        i64::from(*amount),
+                        *cooldown_seconds,
+                        reason.as_deref(),
+                    )
+                    .await?
+                    {
+                        ReputationGive::Granted(total) => format!(
+                            "Added **{amount}** reputation to <@{user_id}>. Total **{total}**."
+                        ),
+                        ReputationGive::Cooldown(next) => format!(
+                            "You can give reputation to this member again <t:{}:R>.",
+                            next.as_second()
+                        ),
+                        ReputationGive::SameAccount => {
+                            "You cannot give reputation to yourself.".to_owned()
+                        }
+                    },
+                ));
+            }
             match state
                 .storage
                 .give_reputation(

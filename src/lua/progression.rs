@@ -43,8 +43,15 @@ pub enum ProgressionOperation {
         user_id: String,
         amount: u64,
     },
+    BankMove {
+        deposit: bool,
+        amount: Option<u64>,
+    },
+    ReputationHistory,
     GiveReputation {
         user_id: String,
+        #[serde(default)]
+        reason: Option<String>,
         #[serde(default = "default_reputation_amount")]
         amount: u16,
         #[serde(default = "default_reputation_cooldown")]
@@ -133,11 +140,25 @@ impl ProgressionOperation {
                 }
                 Ok(())
             }
+            Self::BankMove { amount, .. } => {
+                if amount.is_some_and(|value| !(1..=1_000_000_000_000).contains(&value)) {
+                    return Err("bank amount must be between 1 and 1000000000000".to_owned());
+                }
+                Ok(())
+            }
+            Self::ReputationHistory => Ok(()),
             Self::GiveReputation {
                 user_id,
+                reason,
                 amount,
                 cooldown_seconds,
             } => {
+                if reason
+                    .as_ref()
+                    .is_some_and(|reason| reason.chars().count() > 200)
+                {
+                    return Err("reputation reason cannot exceed 200 characters".to_owned());
+                }
                 validate_snowflake(user_id)?;
                 if !(1..=100).contains(amount) {
                     return Err("reputation amount must be between 1 and 100".to_owned());

@@ -12,7 +12,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::{arpg, storage::Storage};
 
-use super::{daily_blessing, noctis_xp, probot_log, tempvoice};
+use super::{daily_blessing, noctis_xp, probot_log, tempvoice, tempvoice_acl};
 
 pub(super) struct Runtime {
     pub pool: PgPool,
@@ -185,6 +185,11 @@ async fn run(ctx: Context, pool: PgPool, scope: Option<GuildId>) {
             minute,
             || probot_log::expire_archive(&pool, scope),
             "archive_expiry"
+        ),
+        repeat(
+            minute,
+            || tempvoice_acl::tick(&ctx, &pool, scope),
+            "tempvoice_acl"
         ),
         steam,
     );
