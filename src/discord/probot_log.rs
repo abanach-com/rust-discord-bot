@@ -272,7 +272,7 @@ pub(super) async fn archive_edit(
     let updated = sqlx::query(
         "UPDATE archived_messages SET content = COALESCE($4, content), edited_at = to_timestamp($5::BIGINT)
          WHERE guild_id = $1 AND channel_id = $2 AND message_id = $3
-           AND deleted_at IS NULL AND expires_at > NOW()
+           AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
            AND (edited_at IS NULL OR edited_at <= to_timestamp($5::BIGINT))",
     )
     .bind(&guild_id)
@@ -343,7 +343,7 @@ pub(super) async fn mark_deleted(
         sqlx::query(
             "UPDATE archived_messages SET deleted_at = NOW()
              WHERE guild_id = $1 AND channel_id = $2 AND message_id = $3
-               AND deleted_at IS NULL AND expires_at > NOW()",
+               AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())",
         )
         .bind(guild_id)
         .bind(channel_id)
@@ -456,6 +456,8 @@ mod tests {
         .await
         .unwrap();
         assert!(verified);
+        sqlx::query("UPDATE archived_messages SET expires_at = NULL WHERE guild_id = '5117' AND message_id = '14'")
+            .execute(&pool).await.unwrap();
         archive_edit(&pool, GuildId::new(5117), &edit(vec![file("16")]))
             .await
             .unwrap();
@@ -475,6 +477,22 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count, 0);
+        mark_deleted(
+            &pool,
+            GuildId::new(5117),
+            serenity::all::ChannelId::new(12),
+            serenity::all::MessageId::new(14),
+        )
+        .await
+        .unwrap();
+        let deleted: bool = sqlx::query_scalar(
+            "SELECT deleted_at IS NOT NULL AND expires_at IS NULL FROM archived_messages
+             WHERE guild_id = '5117' AND message_id = '14'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(deleted);
     }
 
     #[test]
