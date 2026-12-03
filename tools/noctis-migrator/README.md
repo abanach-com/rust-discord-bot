@@ -234,5 +234,5 @@ deliberately modified target row. The fixture checks private and public
 PoB access, wrong-key rejection, global export and erasure after leaving
 all guilds, and durable import sealing. Ten recurring rows are staged.
 Two concurrent XP snapshot attempts result in one commit, and a fresh
-connection observes the advanced schedule. The remaining nine job
-executors require separate integration and restart rehearsals.
+connection observes the advanced schedule. The [runtime readiness matrix](../../docs/noctis-recurring.md#readiness-matrix)
+tracks tested workers and source-specific activation conditions.
