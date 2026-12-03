@@ -180,6 +180,7 @@ return {
                 xp_max = { type = "integer", minimum = 1, maximum = 1000, default = 25 },
                 xp_cooldown_seconds = { type = "integer", minimum = 1, maximum = 86400, default = 60 },
                 voice_xp_per_minute = { type = "integer", minimum = 0, maximum = 10000, default = 0 },
+                voice_affinity_enabled = { type = "boolean", default = false },
                 noctis_xp_curve = { type = "boolean", default = false },
                 minimum_message_length = { type = "integer", minimum = 0, maximum = 2000, default = 3 },
                 excluded_channel_ids = {

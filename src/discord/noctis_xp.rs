@@ -4,23 +4,12 @@ use anyhow::Result;
 use serenity::all::{Context, GuildId};
 use sqlx::PgPool;
 
-type Occupants = BTreeMap<String, Vec<String>>;
+pub(super) type Occupants = BTreeMap<String, Vec<String>>;
 
 pub(super) async fn tick(ctx: &Context, pool: &PgPool, scope: Option<GuildId>) -> Result<()> {
     for guild in super::noctis_community::guilds(ctx, scope) {
         let guild_key = guild.to_string();
-        let rate: Option<i64> = sqlx::query_scalar(
-            "SELECT CASE WHEN config->>'voice_xp_per_minute' ~ '^[0-9]{1,5}$'
-                         THEN LEAST((config->>'voice_xp_per_minute')::BIGINT, 10000)
-                         ELSE 0 END
-             FROM guild_module_settings
-             WHERE guild_id = $1 AND module_id IN ('progression', 'levels') AND enabled
-               AND config ? 'voice_xp_per_minute'
-             ORDER BY (module_id = 'progression') DESC LIMIT 1",
-        )
-        .bind(&guild_key)
-        .fetch_optional(pool)
-        .await?;
+        let rate = voice_rate(pool, &guild_key).await?;
         let Some(rate) = rate.filter(|rate| *rate > 0) else {
             continue;
         };
@@ -45,10 +34,32 @@ pub(super) async fn tick(ctx: &Context, pool: &PgPool, scope: Option<GuildId>) -
     Ok(())
 }
 
+pub(super) async fn voice_rate<'a>(
+    executor: impl sqlx::PgExecutor<'a>,
+    guild_key: &str,
+) -> Result<Option<i64>> {
+    let rate: Option<i64> = sqlx::query_scalar(
+        "SELECT CASE WHEN config->>'voice_xp_per_minute' ~ '^[0-9]{1,5}$'
+                         THEN LEAST((config->>'voice_xp_per_minute')::BIGINT, 10000)
+                         ELSE 0 END
+             FROM guild_module_settings
+             WHERE guild_id = $1 AND module_id IN ('progression', 'levels') AND enabled
+               AND config ? 'voice_xp_per_minute'
+             ORDER BY (module_id = 'progression') DESC LIMIT 1",
+    )
+    .bind(guild_key)
+    .fetch_optional(executor)
+    .await?;
+    Ok(rate)
+}
+
 fn occupants(ctx: &Context, guild_id: GuildId) -> Occupants {
-    let Some(guild) = ctx.cache.guild(guild_id) else {
-        return BTreeMap::new();
-    };
+    ctx.cache
+        .guild(guild_id)
+        .map_or_else(BTreeMap::new, |guild| live_occupants(&guild))
+}
+
+pub(super) fn live_occupants(guild: &serenity::all::Guild) -> Occupants {
     let afk = guild
         .afk_metadata
         .as_ref()
@@ -96,6 +107,13 @@ async fn record_minute(
     occupants: &Occupants,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
+    let native_xp =
+        super::noctis_recurring::native_owns(&mut *tx, "voice_xp_tick", guild_id).await?;
+    let native_affinity =
+        super::noctis_recurring::native_owns(&mut *tx, "voice_affinity_tick", guild_id).await?;
+    if !(native_xp || native_affinity) {
+        return Ok(());
+    }
     let claim = sqlx::query(
         "INSERT INTO module_kv (guild_id, module_id, key, value, updated_at)
          VALUES ($1, 'noctis_community', 'voice_minute', '{}'::JSONB, NOW())
@@ -109,16 +127,31 @@ async fn record_minute(
         return Ok(());
     }
 
+    if native_xp {
+        apply_xp(&mut tx, guild_id, rate, occupants).await?;
+    }
+    if native_affinity {
+        apply_affinity(&mut tx, guild_id, occupants).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn apply_xp(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: &str,
+    rate: i64,
+    occupants: &Occupants,
+) -> Result<()> {
     let rate =
-        crate::storage::community_progression::boosted_amount(&mut tx, guild_id, "voice", rate)
-            .await?;
+        crate::storage::community_progression::boosted_amount(tx, guild_id, "voice", rate).await?;
     let mut users = occupants
         .values()
         .flatten()
         .map(String::as_str)
         .collect::<Vec<_>>();
     users.sort_unstable();
-    let cubic = crate::storage::community_progression::cubic_enabled(&mut *tx, guild_id).await?;
+    let cubic = crate::storage::community_progression::cubic_enabled(&mut **tx, guild_id).await?;
     sqlx::query(
         "INSERT INTO member_progress (guild_id, user_id, xp, level)
          SELECT $1, user_id, $3::BIGINT,
@@ -138,7 +171,7 @@ async fn record_minute(
     .bind(rate)
     .bind(cubic)
     .bind(i64::MAX)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     sqlx::query(
@@ -157,9 +190,17 @@ async fn record_minute(
     .bind(&users)
     .bind(rate)
     .bind(i64::MAX)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
+    crate::storage::community_progression::snapshot(tx, guild_id, &users).await
+}
+
+pub(super) async fn apply_affinity(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: &str,
+    occupants: &Occupants,
+) -> Result<()> {
     let (first, second) = pairs(occupants);
     sqlx::query(
         "INSERT INTO voice_affinity (guild_id, first_user_id, second_user_id, shared_seconds)
@@ -173,11 +214,9 @@ async fn record_minute(
     .bind(&first)
     .bind(&second)
     .bind(i64::MAX)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
-    crate::storage::community_progression::snapshot(&mut tx, guild_id, &users).await?;
-    tx.commit().await?;
     Ok(())
 }
 
