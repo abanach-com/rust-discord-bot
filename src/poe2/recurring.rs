@@ -77,7 +77,7 @@ pub async fn prepare_economy() -> Result<PreparedEconomy> {
         .context("PoE2 economy preparation timed out")?
 }
 
-async fn prepare_from(economy: &PoeEconomy) -> Result<PreparedEconomy> {
+pub(crate) async fn prepare_from(economy: &PoeEconomy) -> Result<PreparedEconomy> {
     let catalog = economy.leagues(PoeGame::Poe2).await?;
     ensure!(
         catalog.status == CatalogStatus::Fresh,
@@ -338,6 +338,9 @@ pub async fn publish_economy(
 }
 
 #[cfg(test)]
+pub(crate) use tests::fixture_economy;
+
+#[cfg(test)]
 mod tests {
     use std::{sync::Arc, time::Instant};
 
@@ -371,8 +374,7 @@ mod tests {
         assert_eq!(source_status("daily_blessing"), SourceStatus::NotPoe2);
     }
 
-    #[tokio::test]
-    async fn uses_shared_cache_and_refuses_a_stale_or_partial_observation() {
+    pub(crate) async fn fixture_economy() -> PoeEconomy {
         let economy = PoeEconomy::new().unwrap();
         let now = Timestamp::now();
         let overview = serde_json::from_str(FIXTURE).unwrap();
@@ -406,6 +408,13 @@ mod tests {
             etag: None,
         });
         drop(state);
+        economy
+    }
+
+    #[tokio::test]
+    async fn uses_shared_cache_and_refuses_a_stale_or_partial_observation() {
+        let economy = fixture_economy().await;
+        let now = Timestamp::now();
         let prepared = prepare_from(&economy).await.unwrap();
         assert_eq!((prepared.rate_chaos, prepared.rate_exalted), (100.0, 200.0));
         assert_eq!(prepared.rows[1].divine, 0.4);

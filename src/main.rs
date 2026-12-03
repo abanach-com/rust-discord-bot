@@ -46,7 +46,11 @@ async fn main() -> Result<()> {
     let ai_metering_janitor_shutdown_rx = shutdown_tx.subscribe();
     let integrations_janitor_shutdown_rx = shutdown_tx.subscribe();
 
-    let mut recurring_handle = state.config.discord_dev_guild_id.is_none().then(|| {
+    // The online Discord service supplies the live adapters to the one
+    // supervisor. Offline execution retains the two database-only effects.
+    let mut recurring_handle = (state.config.is_offline_mode()
+        && state.config.discord_dev_guild_id.is_none())
+    .then(|| {
         tokio::spawn(rusty_discord_bot::scheduler::recurring::run_worker(
             state.storage.clone(),
             shutdown_tx.subscribe(),

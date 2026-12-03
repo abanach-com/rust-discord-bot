@@ -101,6 +101,7 @@ pub async fn run_with_shutdown(
         | GatewayIntents::MESSAGE_CONTENT;
 
     let noctis = noctis_community::migration_pool(&state.storage).await?;
+    let community_enabled = noctis.is_some();
     let (noctis_shutdown, noctis_rx) = tokio::sync::watch::channel(false);
     let handler = handler::Handler::new(state.clone()).with_noctis(noctis, noctis_rx);
     let mut client = Client::builder(&state.config.discord_token, intents)
@@ -119,6 +120,19 @@ pub async fn run_with_shutdown(
         state.clone(),
     ));
 
+    let recurring_worker = state.config.discord_dev_guild_id.is_none().then(|| {
+        let cache = Arc::clone(&client.cache);
+        let http = Arc::clone(&client.http);
+        let shards = Arc::clone(&client.shard_manager);
+        let storage = state.storage.clone();
+        let shutdown = shutdown_rx.resubscribe();
+        tokio::spawn(async move {
+            let community = community_enabled
+                .then(|| noctis_recurring::CommunityDiscord::new(&cache, &http, &shards));
+            crate::scheduler::recurring::run_live_worker(storage, community, shutdown).await;
+        })
+    });
+
     let shard_manager = Arc::clone(&client.shard_manager);
     tokio::spawn(async move {
         let _ = shutdown_rx.recv().await;
@@ -128,6 +142,10 @@ pub async fn run_with_shutdown(
 
     let client_result = client.start_autosharded().await;
     let _ = noctis_shutdown.send(true);
+    if let Some(worker) = recurring_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
     scheduler_worker.abort();
     giveaway_worker.abort();
     client_result?;

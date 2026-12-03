@@ -108,9 +108,9 @@ async fn record_minute(
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     let native_xp =
-        super::noctis_recurring::native_owns(&mut *tx, "voice_xp_tick", guild_id).await?;
+        super::noctis_recurring::native_gate(&mut tx, "voice_xp_tick", guild_id).await?;
     let native_affinity =
-        super::noctis_recurring::native_owns(&mut *tx, "voice_affinity_tick", guild_id).await?;
+        super::noctis_recurring::native_gate(&mut tx, "voice_affinity_tick", guild_id).await?;
     if !(native_xp || native_affinity) {
         return Ok(());
     }

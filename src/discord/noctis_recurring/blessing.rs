@@ -1,8 +1,8 @@
 use anyhow::{Context as _, Result, ensure};
 use jiff::{civil::Date, tz::TimeZone};
 use serenity::all::{
-    ChannelType, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, CreateMessage, Message,
-    MessageId, Nonce, UserId,
+    ChannelType, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, CreateMessage, Http,
+    Message, MessageId, Nonce, UserId,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -30,6 +30,7 @@ struct Pending {
     guild_id: String,
     channel_id: String,
     receipt_key: Uuid,
+    bot_user_id: Option<String>,
 }
 
 fn calendar(config: &Schedule, now: Timestamp) -> Result<(Date, Timestamp, Timestamp)> {
@@ -45,7 +46,7 @@ fn calendar(config: &Schedule, now: Timestamp) -> Result<(Date, Timestamp, Times
 
 async fn pending(pool: &PgPool) -> Result<Option<Pending>> {
     Ok(sqlx::query_as(
-        "SELECT guild_id, channel_id, receipt_key FROM noctis_blessing_pending_delivery WHERE sent_at IS NULL",
+        "SELECT guild_id, channel_id, receipt_key, bot_user_id FROM noctis_blessing_pending_delivery WHERE sent_at IS NULL",
     )
     .fetch_optional(pool)
     .await?)
@@ -53,13 +54,15 @@ async fn pending(pool: &PgPool) -> Result<Option<Pending>> {
 
 async fn prior_outcome<'a>(
     db: impl sqlx::PgExecutor<'a>,
+    guild: &str,
     due_at: Timestamp,
 ) -> Result<Option<BlessingOutcome>> {
     let state: Option<(Option<Timestamp>, Timestamp)> = sqlx::query_as(
         "SELECT sent_at, next_run_at FROM noctis_blessing_pending_delivery
-         WHERE sent_at IS NULL OR scheduled_for = $1",
+         WHERE sent_at IS NULL OR (scheduled_for = $1 AND guild_id = $2)",
     )
     .bind(due_at)
+    .bind(guild)
     .fetch_optional(db)
     .await?;
     Ok(state.map(|(sent_at, next_run_at)| match sent_at {
@@ -71,25 +74,24 @@ async fn prior_outcome<'a>(
 pub(super) async fn run(
     discord: &CommunityDiscord<'_>,
     pool: &PgPool,
+    guild: &str,
     due_at: Timestamp,
     now: Timestamp,
 ) -> Result<BlessingOutcome> {
     ensure!(due_at <= now, "Daily Blessing occurrence is not due");
-    if let Some(outcome) = prior_outcome(pool, due_at).await? {
+    if let Some(outcome) = prior_outcome(pool, guild, due_at).await? {
         return Ok(outcome);
     }
-    let configs: Vec<Schedule> = sqlx::query_as(
+    let config = sqlx::query_as::<_, Schedule>(
         "SELECT guild_id, channel_id, local_time, timezone FROM daily_blessing_config
-         WHERE enabled AND channel_id IS NOT NULL AND settings->'use_global_catalog' = 'true'
-         LIMIT 2",
+         WHERE guild_id = $1 AND enabled AND channel_id IS NOT NULL
+           AND settings->'use_global_catalog' = 'true'",
     )
-    .fetch_all(pool)
-    .await?;
-    ensure!(
-        configs.len() == 1,
-        "configure one guild for the imported Daily Blessing schedule"
-    );
-    let config = &configs[0];
+    .bind(guild)
+    .fetch_optional(pool)
+    .await?
+    .context("enable the global Daily Blessing catalog in the assigned guild")?;
+    let config = &config;
     let (day, today_at, tomorrow_at) = calendar(config, now)?;
     if now < today_at {
         return Ok(BlessingOutcome::Complete {
@@ -140,7 +142,9 @@ pub(super) async fn run(
         (active, members)
     };
 
+    let bot_id = discord.cache.current_user().id;
     let occurrence = Occurrence {
+        bot_id,
         due_at,
         day,
         now,
@@ -154,7 +158,6 @@ pub(super) async fn run(
         &active,
         |message, key| async move {
             let receipt = channel.id.send_message(discord.http, message).await.ok()?;
-            let bot_id = discord.cache.current_user().id;
             verify_receipt(bot_id, &receipt, &config.channel_id, key).ok()?;
             Timestamp::from_second(receipt.timestamp.unix_timestamp()).ok()
         },
@@ -207,6 +210,7 @@ enum Prepared {
 }
 
 struct Occurrence {
+    bot_id: UserId,
     due_at: Timestamp,
     day: Date,
     now: Timestamp,
@@ -238,7 +242,7 @@ async fn prepare(
     if valid.is_none() {
         return Ok(Prepared::NoPost);
     }
-    if let Some(outcome) = prior_outcome(&mut *tx, occurrence.due_at).await? {
+    if let Some(outcome) = prior_outcome(&mut *tx, &config.guild_id, occurrence.due_at).await? {
         return Ok(Prepared::Existing(outcome));
     }
     let item: Option<(String, String)> = sqlx::query_as(
@@ -257,14 +261,14 @@ async fn prepare(
     let claim = sqlx::query(
         "INSERT INTO noctis_blessing_pending_delivery
             (guild_id, channel_id, scheduled_for, civil_day, catalog_id,
-             recipient_id, receipt_key, next_run_at)
-         VALUES ($1, $2, $3, $4, $5::TEXT::NUMERIC, $6, $7, $8)
+             recipient_id, receipt_key, next_run_at, bot_user_id)
+         VALUES ($1, $2, $3, $4, $5::TEXT::NUMERIC, $6, $7, $8, $9)
          ON CONFLICT (singleton) DO UPDATE SET
              guild_id = EXCLUDED.guild_id, channel_id = EXCLUDED.channel_id,
              scheduled_for = EXCLUDED.scheduled_for, civil_day = EXCLUDED.civil_day,
              catalog_id = EXCLUDED.catalog_id, recipient_id = EXCLUDED.recipient_id,
              receipt_key = EXCLUDED.receipt_key, next_run_at = EXCLUDED.next_run_at,
-             sent_at = NULL, created_at = NOW()
+             bot_user_id = EXCLUDED.bot_user_id, sent_at = NULL, created_at = NOW()
          WHERE noctis_blessing_pending_delivery.sent_at IS NOT NULL
            AND noctis_blessing_pending_delivery.scheduled_for < EXCLUDED.scheduled_for",
     )
@@ -276,11 +280,12 @@ async fn prepare(
     .bind(&recipient)
     .bind(key)
     .bind(occurrence.next_run_at)
+    .bind(occurrence.bot_id.to_string())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     if claim.rows_affected() == 0 {
-        let outcome = prior_outcome(pool, occurrence.due_at)
+        let outcome = prior_outcome(pool, &config.guild_id, occurrence.due_at)
             .await?
             .context("Daily Blessing reservation belongs to a later occurrence")?;
         return Ok(Prepared::Existing(outcome));
@@ -368,25 +373,65 @@ pub async fn reconcile_blessing(
         .channel(&delivery.guild_id, &delivery.channel_id)
         .await?;
     let message = channel.id.message(discord.http, message_id).await?;
-    verify_receipt(
-        discord.cache.current_user().id,
-        &message,
-        &delivery.channel_id,
-        delivery.receipt_key,
-    )?;
+    let bot = discord.cache.current_user().id;
+    ensure!(
+        delivery.bot_user_id.as_deref() == Some(&bot.to_string()),
+        "this application did not reserve the delivery"
+    );
+    ensure!(message.id == message_id, "unexpected Discord message ID");
+    verify_receipt(bot, &message, &delivery.channel_id, delivery.receipt_key)?;
     let sent_at = Timestamp::from_second(message.timestamp.unix_timestamp())?;
     finalize(pool, delivery.receipt_key, sent_at).await
 }
 
+pub(crate) async fn confirm_blessing(
+    tx: &mut Transaction<'_, Postgres>,
+    http: &Http,
+    guild: &str,
+    due_at: Timestamp,
+    message_id: MessageId,
+) -> Result<Timestamp> {
+    let (channel, key, next_run_at, origin_bot): (String, Uuid, Timestamp, Option<String>) = sqlx::query_as(
+        "SELECT channel_id, receipt_key, next_run_at, bot_user_id FROM noctis_blessing_pending_delivery
+         WHERE guild_id = $1 AND scheduled_for = $2 AND sent_at IS NULL FOR UPDATE",
+    )
+    .bind(guild)
+    .bind(due_at)
+    .fetch_optional(&mut **tx)
+    .await?
+    .context("no unresolved Blessing receipt for this guild and occurrence")?;
+    let channel = super::verified_channel(http, guild, &channel).await?;
+    let bot = http.get_current_user().await?;
+    ensure!(
+        origin_bot.as_deref() == Some(&bot.id.to_string()),
+        "this application did not reserve the delivery"
+    );
+    let message = channel.id.message(http, message_id).await?;
+    ensure!(message.id == message_id, "unexpected Discord message ID");
+    verify_receipt(bot.id, &message, &channel.id.to_string(), key)?;
+    let sent_at = Timestamp::from_second(message.timestamp.unix_timestamp())?;
+    ensure!(
+        finalize_in(tx, key, sent_at).await?,
+        "Blessing receipt already settled"
+    );
+    Ok(next_run_at)
+}
+
 async fn finalize(pool: &PgPool, key: Uuid, at: Timestamp) -> Result<bool> {
     let mut tx = pool.begin().await?;
+    let settled = finalize_in(&mut tx, key, at).await?;
+    tx.commit().await?;
+    Ok(settled)
+}
+
+async fn finalize_in(tx: &mut Transaction<'_, Postgres>, key: Uuid, at: Timestamp) -> Result<bool> {
     let info: Option<(String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT guild_id, civil_day::TEXT, catalog_id::TEXT, recipient_id
          FROM noctis_blessing_pending_delivery WHERE receipt_key = $1 AND sent_at IS NULL
          FOR UPDATE",
     )
     .bind(key)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some((guild, day, catalog, recipient)) = info else {
         return Ok(false);
@@ -400,7 +445,7 @@ async fn finalize(pool: &PgPool, key: Uuid, at: Timestamp) -> Result<bool> {
     .bind(catalog)
     .bind(at)
     .bind(i64::MAX)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     if let Some(user) = recipient {
         sqlx::query(
@@ -410,16 +455,15 @@ async fn finalize(pool: &PgPool, key: Uuid, at: Timestamp) -> Result<bool> {
                  times_blessed = LEAST(noctis_global_blessing_recipients.times_blessed::NUMERIC + 1, $3::BIGINT)::BIGINT,
                  last_blessed_at = GREATEST(noctis_global_blessing_recipients.last_blessed_at, $2)",
         )
-        .bind(user).bind(at).bind(i64::MAX).execute(&mut *tx).await?;
+        .bind(user).bind(at).bind(i64::MAX).execute(&mut **tx).await?;
     }
     sqlx::query(
         "UPDATE daily_blessing_config SET settings = jsonb_set(settings, '{last_post_on}', to_jsonb($2::TEXT))
          WHERE guild_id = $1 AND COALESCE(settings->>'last_post_on', '') < $2",
     )
-    .bind(guild).bind(day).execute(&mut *tx).await?;
+    .bind(guild).bind(day).execute(&mut **tx).await?;
     sqlx::query("UPDATE noctis_blessing_pending_delivery SET sent_at = $2, recipient_id = NULL WHERE receipt_key = $1")
-        .bind(key).bind(at).execute(&mut *tx).await?;
-    tx.commit().await?;
+        .bind(key).bind(at).execute(&mut **tx).await?;
     Ok(true)
 }
 
