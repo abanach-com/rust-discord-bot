@@ -120,6 +120,10 @@ jobs:
         run: |
           cargo test --locked --all-features --lib -- --ignored --test-threads=1 database_ planner_and_reference_paths_use_the_m03_schema
           cargo test --locked --all-features --test noctis_parity -- --ignored --exact current_message_xp_cooldown_postgres
+          for guild in '' 701; do
+            NOCTIS_COMMUNITY_ENABLED=true DISCORD_DEV_GUILD_ID="$guild" \
+              cargo test --locked --all-features --test noctis_parity -- --ignored --exact message_xp_boosts_respect_development_guild_scope
+          done
 
       - name: Validate Docker Compose configuration
         shell: bash

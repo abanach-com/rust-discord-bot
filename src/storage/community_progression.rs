@@ -8,8 +8,7 @@ pub(crate) fn enabled() -> bool {
 
 pub(crate) fn enabled_for_guild(guild: &str) -> bool {
     enabled()
-        && std::env::var("DISCORD_DEV_GUILD_ID")
-            .ok()
+        && crate::config::optional_non_empty("DISCORD_DEV_GUILD_ID")
             .is_none_or(|dev_guild| dev_guild == guild)
 }
 

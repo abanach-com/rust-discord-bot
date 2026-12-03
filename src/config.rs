@@ -234,7 +234,7 @@ fn required(name: &str) -> Result<String> {
         })
 }
 
-fn optional_non_empty(name: &str) -> Option<String> {
+pub(crate) fn optional_non_empty(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 

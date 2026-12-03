@@ -59,9 +59,7 @@ async fn current_message_xp_cooldown_memory() {
     .await;
 }
 
-#[tokio::test]
-#[ignore = "requires a disposable local PostgreSQL 18.6 database named noctis_parity"]
-async fn current_message_xp_cooldown_postgres() {
+async fn parity_pool() -> sqlx::PgPool {
     let url = std::env::var("NOCTIS_PARITY_DATABASE_URL")
         .expect("set NOCTIS_PARITY_DATABASE_URL for the disposable local database");
     let options =
@@ -80,7 +78,13 @@ async fn current_message_xp_cooldown_postgres() {
         .unwrap();
     assert_eq!(version, 180_006, "use the pinned PostgreSQL version");
     run_safe_migrations(&pool).await.unwrap();
-    let store = Storage::postgres(pool);
+    pool
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local PostgreSQL 18.6 database named noctis_parity"]
+async fn current_message_xp_cooldown_postgres() {
+    let store = Storage::postgres(parity_pool().await);
     let Storage::Postgres(postgres) = &store else {
         panic!("expected PostgreSQL storage");
     };
@@ -106,4 +110,51 @@ async fn current_message_xp_cooldown_postgres() {
             "text".to_owned()
         )
     );
+}
+
+#[tokio::test]
+#[ignore = "requires noctis_parity with the community runtime enabled and development scope empty or 701"]
+async fn message_xp_boosts_respect_development_guild_scope() {
+    assert_eq!(
+        std::env::var("NOCTIS_COMMUNITY_ENABLED").as_deref(),
+        Ok("true")
+    );
+    let awards = match std::env::var("DISCORD_DEV_GUILD_ID").as_deref() {
+        Ok("") => [20, 30],
+        Ok("701") => [20, 10],
+        _ => panic!("run with a blank development scope or the first fixture guild (701)"),
+    };
+    let pool = parity_pool().await;
+    let store = Storage::postgres(pool.clone());
+    let user = Uuid::new_v4().as_u64_pair().1.to_string();
+    let window = (Uuid::new_v4().as_u64_pair().1 >> 1) as i64;
+    for (guild, multiplier) in [("701", 200_i32), ("702", 300)] {
+        sqlx::query(
+            "INSERT INTO noctis_xp_boost_windows
+             (guild_id, legacy_id, name, scope, multiplier_pct, starts_at, ends_at, enabled)
+             VALUES ($1, $2, 'Fixture boost', 'text', $3, NOW() - INTERVAL '1 hour', NOW() + INTERVAL '1 hour', TRUE)",
+        )
+        .bind(guild)
+        .bind(window)
+        .bind(multiplier)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (guild, expected) in ["701", "702"].into_iter().zip(awards) {
+        let award = store.award_message_xp(guild, &user, 10, 0).await.unwrap();
+        assert_eq!(award.awarded, expected, "guild {guild}");
+        assert_eq!(
+            store.get_member_progress(guild, &user).await.unwrap().xp,
+            expected,
+            "persisted total in guild {guild}"
+        );
+    }
+    sqlx::query(
+        "DELETE FROM noctis_xp_boost_windows WHERE guild_id IN ('701','702') AND legacy_id = $1",
+    )
+    .bind(window)
+    .execute(&pool)
+    .await
+    .unwrap();
 }
