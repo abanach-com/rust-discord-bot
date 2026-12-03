@@ -5,7 +5,9 @@ use std::{
 };
 
 use rusty_discord_bot::{
+    datetime::Timestamp,
     integrations::credentials::CredentialCrypto,
+    session::{DashboardUser, SessionStore},
     storage::{PostgresStore, Storage, run_safe_migrations},
 };
 use serde_json::Value;
@@ -63,9 +65,15 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     run_safe_migrations(&target)
         .await
         .expect("migrate synthetic PostgreSQL database");
-    for statement in include_str!("source_fixture.sql")
-        .split(';')
-        .filter(|sql| !sql.trim().is_empty())
+    for statement in [
+        include_str!("source_fixture.sql"),
+        include_str!("active_source_fixture.sql"),
+        include_str!("global_source_fixture.sql"),
+        include_str!("poe2_source_fixture.sql"),
+    ]
+    .into_iter()
+    .flat_map(|fixture| fixture.split(';'))
+    .filter(|sql| !sql.trim().is_empty())
     {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&mut source)
@@ -231,8 +239,8 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert!(!run("--verify").status.success());
     let apply = success(run("--apply"));
     assert!(apply.contains("member_xp_snapshots: 1001 rows imported and verified"));
-    assert!(apply.contains("1013 destination rows written"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 13);
+    assert!(apply.contains("1062 destination rows written"));
+    assert_eq!(count(&target, "noctis_etl_runs").await, 46);
     assert_log_excludes_values(&apply, &key);
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     assert_eq!(count(&target, "member_xp_details").await, 1);
@@ -251,8 +259,11 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert_eq!(guild, (None, None, "en-US".to_owned(), Some(2), true));
 
     let progress: (i64, i32, i64, bool) = sqlx::query_as(
-        "SELECT xp, level, messages, last_xp_at = '2025-01-02T12:34:56Z'::timestamptz FROM member_progress",
+        "SELECT xp, level, messages, last_xp_at = '2025-01-02T12:34:56Z'::timestamptz
+         FROM member_progress WHERE guild_id = $1 AND user_id = $2",
     )
+    .bind(&guild_id)
+    .bind(&user_id)
     .fetch_one(&target)
     .await
     .unwrap();
@@ -313,6 +324,83 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     .unwrap();
     assert_eq!(season_and_sample, (true, 738));
 
+    let active_user = "2109";
+    let balances: (i64, i64, i64, i64, bool, bool) = sqlx::query_as(
+        "SELECT p.xp, p.coins, b.balance, p.reputation, p.last_daily_at IS NOT NULL,
+                p.noctis_reputation_updated_at = p.updated_at
+         FROM member_progress p JOIN economy_bank_balances b USING (guild_id, user_id)
+         WHERE p.user_id = $1",
+    )
+    .bind(active_user)
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(balances, (0, 130, 800, 6, true, true));
+
+    let roster: (Vec<String>, bool, bool) = sqlx::query_as(
+        "SELECT m.role_ids, r.permissions IS NULL, r.managed IS NULL
+         FROM guild_roster_members m JOIN guild_roster_member_roles mr USING (guild_id, user_id)
+         JOIN guild_roster_roles r USING (guild_id, role_id) WHERE m.user_id = $1",
+    )
+    .bind(active_user)
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(roster, (vec!["2111".into()], true, true));
+
+    let voice: (String, i64, String, String, bool) = sqlx::query_as(
+        "SELECT c.config->>'default_name', (c.config->>'default_user_limit')::BIGINT, p.name,
+                r.privacy_mode, r.owner_user_id = p.user_id
+         FROM temp_voice_creators c
+         JOIN temp_voice_user_profiles p
+              ON p.guild_id = c.guild_id AND p.legacy_creator_channel_id = c.channel_id
+         JOIN temp_voice_channels r
+              ON r.guild_id = c.guild_id AND r.creator_channel_id = c.channel_id",
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(
+        voice,
+        (
+            "Room {user}".into(),
+            4,
+            "Fixture profile".into(),
+            "locked".into(),
+            true
+        )
+    );
+
+    let lfg: (String, bool, bool) = sqlx::query_as(
+        "SELECT r.activity, r.closed_at IS NOT NULL, r.channel_id IS NULL
+         FROM carry_lfg_requests r JOIN carry_lfg_claims c
+           ON c.guild_id = r.guild_id AND c.request_id = r.legacy_id",
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(lfg, ("Fixture campaign".into(), true, true));
+
+    let steam: (String, bool, bool) = sqlx::query_as(
+        "SELECT a.decimal_average::TEXT, m.last_sampled_at IS NULL, r.recorded_at IS NULL
+         FROM arpg_steam_player_aggregates a
+         JOIN arpg_steam_league_memory m USING (game_key)
+         JOIN arpg_steam_player_records r USING (game_key)",
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
+    assert_eq!(steam, ("145.20".into(), true, true));
+    let currency: (i64, f64, Value) =
+        sqlx::query_as("SELECT value_exalt, change_7d, config FROM poe2_currencies")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert_eq!(
+        currency,
+        (-4, -0.125, serde_json::json!({"fixture": [1, true]}))
+    );
+
     let (encrypted, creator, name): (String, String, String) =
         sqlx::query_as("SELECT token, created_by_user_id, name FROM webhook_registry")
             .fetch_one(&target)
@@ -329,9 +417,16 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         "fixture-webhook"
     );
 
+    let global_envelope: String =
+        sqlx::query_scalar("SELECT share_token FROM noctis_global_pob_builds WHERE legacy_id = 1")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert!(CredentialCrypto::is_encrypted(&global_envelope));
+
     let repeat = success(run("--apply"));
     assert!(repeat.contains("0 destination rows written"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 26);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 92);
     success(run("--verify"));
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     let again: String = sqlx::query_scalar("SELECT token FROM webhook_registry")
@@ -339,6 +434,12 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         .await
         .unwrap();
     assert_eq!(again, encrypted);
+    let global_again: String =
+        sqlx::query_scalar("SELECT share_token FROM noctis_global_pob_builds WHERE legacy_id = 1")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert_eq!(global_again, global_envelope);
 
     sqlx::query("UPDATE member_xp_snapshots SET voice_xp = 99 WHERE snapshot_date = '2022-01-01'")
         .execute(&target)
@@ -369,6 +470,31 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert_eq!(found, None);
 
     let store = Storage::Postgres(PostgresStore::new(target.clone()));
+    assert_xp_snapshot_handoff(&store, &target, &target_url).await;
+    let tiers = store
+        .list_noctis_poe2_tiers("fixture-category")
+        .await
+        .unwrap();
+    assert_eq!(tiers.len(), 1);
+    assert_eq!(
+        (tiers[0].required_ilvl, tiers[0].weight, tiers[0].value_min),
+        (25, 16, -1)
+    );
+    let quotes = store
+        .list_noctis_poe2_quotes("fixture-league")
+        .await
+        .unwrap();
+    assert_eq!(quotes[0].currency_id, "market-only-id");
+    assert_eq!(
+        quotes[0].divine.to_bits(),
+        0.12345678901234568_f64.to_bits()
+    );
+    assert_eq!(quotes[0].change7d, None);
+    assert_eq!(quotes[1].change7d, Some(-7.625));
+    let rejected = run("--apply");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("import is sealed"));
+
     let export = store
         .export_noctis_user_data(&guild_id, &user_id)
         .await
@@ -432,6 +558,254 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
             .unwrap();
     assert_eq!(remaining_token, encrypted);
     assert_eq!(creator, None);
+
+    let active_export = store
+        .export_noctis_user_data(&guild_id, active_user)
+        .await
+        .unwrap();
+    assert_eq!(active_export["guild_roster_member_roles"].len(), 1);
+    assert_eq!(active_export["temp_voice_interface_messages"].len(), 1);
+    assert_eq!(active_export["reputation_events"].len(), 1);
+    assert!(
+        active_export["reputation_events"][0]
+            .get("reason")
+            .is_none()
+    );
+    assert_eq!(
+        active_export["carry_lfg_requests"][0]["activity"],
+        "Fixture campaign"
+    );
+    store
+        .erase_guild_user_data(&guild_id, active_user)
+        .await
+        .unwrap();
+    assert_eq!(count(&target, "guild_roster_member_roles").await, 0);
+    assert_eq!(count(&target, "carry_lfg_claims").await, 0);
+    assert_eq!(count(&target, "temp_voice_user_profiles").await, 0);
+    assert_eq!(count(&target, "economy_bank_balances").await, 0);
+    assert_eq!(count(&target, "reputation_events").await, 0);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT posted_by_user_id IS NULL FROM temp_voice_interface_messages"
+        )
+        .fetch_one(&target)
+        .await
+        .unwrap()
+    );
+    assert_eq!(count(&target, "guild_roster_roles").await, 1);
+
+    assert_global_account_access(&store, &crypto, &target).await;
+    // The test operator deactivates the committed schedule so this probe also
+    // exercises the independent GDPR seal.
+    sqlx::query("DELETE FROM noctis_recurring_runtime")
+        .execute(&target)
+        .await
+        .unwrap();
+    let rejected = run("--apply");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("import is sealed"));
+}
+
+async fn assert_xp_snapshot_handoff(store: &Storage, target: &PgPool, target_url: &str) {
+    let due: Timestamp = "2032-01-02T03:04:05Z".parse().unwrap();
+    let before = due - jiff::SignedDuration::from_secs(1);
+    assert!(!store.run_due_noctis_xp_snapshot(due).await.unwrap());
+    assert_eq!(count(target, "noctis_recurring_schedules").await, 10);
+    let params: (i32, i32, Option<String>) = sqlx::query_as(
+        "SELECT age_seconds, batch_size, guild_id FROM noctis_recurring_schedules
+         WHERE job_kind = 'tempvoice_cleanup'",
+    )
+    .fetch_one(target)
+    .await
+    .unwrap();
+    assert_eq!(params, (601, 29, None));
+    sqlx::query(
+        "INSERT INTO noctis_recurring_runtime (job_kind, next_run_at)
+         SELECT job_kind, initial_run_at FROM noctis_recurring_schedules
+         WHERE job_kind = 'member_xp_snapshot'",
+    )
+    .execute(target)
+    .await
+    .unwrap();
+    assert!(!store.run_due_noctis_xp_snapshot(before).await.unwrap());
+    let (a, b) = tokio::join!(
+        store.run_due_noctis_xp_snapshot(due),
+        store.run_due_noctis_xp_snapshot(due)
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+    let restarted = Storage::Postgres(PostgresStore::new(
+        PgPool::connect(target_url).await.unwrap(),
+    ));
+    assert!(!restarted.run_due_noctis_xp_snapshot(due).await.unwrap());
+    let next: (i64, Timestamp) = sqlx::query_as(
+        "SELECT completed_runs, next_run_at FROM noctis_recurring_runtime WHERE job_kind = 'member_xp_snapshot'"
+    ).fetch_one(target).await.unwrap();
+    assert_eq!(next, (1, due + jiff::SignedDuration::from_secs(86400)));
+    assert_eq!(count(target, "member_xp_snapshots").await, 1002);
+    // Keep the remaining guild privacy scenarios on their original fixture baseline.
+    sqlx::query("DELETE FROM member_xp_snapshots WHERE snapshot_date = '2032-01-02'")
+        .execute(target)
+        .await
+        .unwrap();
+}
+
+async fn assert_global_account_access(store: &Storage, crypto: &CredentialCrypto, target: &PgPool) {
+    let sessions = SessionStore::memory();
+    let owner = "1111";
+    let other = "1112";
+    for (session, user_id) in [
+        ("fixture-owner-session", owner),
+        ("fixture-other-session", other),
+    ] {
+        sessions
+            .save_session(
+                session,
+                DashboardUser {
+                    id: user_id.to_owned(),
+                    username: "Synthetic only".to_owned(),
+                    global_name: None,
+                    avatar: None,
+                },
+                Vec::new(), // The subject is absent from every guild.
+                "fixture-csrf".to_owned(),
+                Timestamp::now() + jiff::SignedDuration::from_secs(60),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let private_share = "a".repeat(32);
+    let public_share = "b".repeat(32);
+    assert!(
+        store
+            .read_public_noctis_pob_build(&private_share)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .read_public_noctis_pob_build(&public_share)
+            .await
+            .unwrap()
+            .unwrap()
+            .build_code,
+        "synthetic-public-code"
+    );
+    assert!(
+        store
+            .read_owned_noctis_pob_build(&sessions, "fixture-other-session", 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .read_owned_noctis_pob_build(&sessions, "fixture-owner-session", 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "Fixture private"
+    );
+    assert!(
+        store
+            .restore_noctis_pob_share_token(&sessions, "fixture-other-session", 1, crypto)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .restore_noctis_pob_share_token(&sessions, "fixture-owner-session", 1, crypto)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(private_share.as_str())
+    );
+    let mismatched_key = CredentialCrypto::generate_ephemeral();
+    assert!(
+        store
+            .restore_noctis_pob_share_token(&sessions, "fixture-owner-session", 1, &mismatched_key)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .export_noctis_global_user_data(&sessions, "unknown-session")
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE noctis_global_pob_builds SET visibility = 'private' WHERE legacy_id = 2")
+        .execute(target)
+        .await
+        .unwrap();
+    let narrowed = store
+        .export_noctis_global_user_data(&sessions, "fixture-owner-session")
+        .await
+        .unwrap();
+    assert_eq!(narrowed["noctis_global_pob_builds"].len(), 1);
+    assert_eq!(narrowed["noctis_global_pob_versions"].len(), 1);
+    sqlx::query("UPDATE noctis_global_pob_builds SET visibility = 'public' WHERE legacy_id = 2")
+        .execute(target)
+        .await
+        .unwrap();
+    let export = store
+        .export_noctis_global_user_data(&sessions, "fixture-owner-session")
+        .await
+        .unwrap();
+    assert_eq!(export["noctis_global_users"].len(), 1);
+    assert_eq!(
+        export["noctis_global_blessing_recipients"][0]["times_blessed"],
+        8
+    );
+    assert_eq!(
+        export["noctis_global_pob_storage"][0]["history_bytes"],
+        u64::MAX
+    );
+    assert!(
+        export["noctis_global_pob_builds"][0]
+            .get("share_token")
+            .is_none()
+    );
+    assert!(
+        store
+            .erase_noctis_global_user_data(&sessions, "fixture-owner-session", "wrong")
+            .await
+            .is_err()
+    );
+    assert_eq!(count(target, "noctis_global_pob_builds").await, 2);
+    assert!(
+        store
+            .erase_noctis_global_user_data(&sessions, "fixture-owner-session", "fixture-csrf")
+            .await
+            .unwrap()
+            >= 4
+    );
+    let after = store
+        .export_noctis_global_user_data(&sessions, "fixture-owner-session")
+        .await
+        .unwrap();
+    assert!(after.values().all(Vec::is_empty));
+    assert_eq!(count(target, "noctis_global_pob_builds").await, 1);
+    assert_eq!(count(target, "noctis_global_pob_versions").await, 1);
+    let attribution_cleared: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM noctis_global_pob_builds b JOIN noctis_global_pob_versions v
+          ON v.legacy_id = b.current_version_id
+          WHERE b.legacy_id = 2 AND b.forked_from_user_id IS NULL AND b.parent_build_id IS NULL
+          AND v.author_id IS NULL AND v.note = '')",
+    )
+    .fetch_one(target)
+    .await
+    .unwrap();
+    assert!(attribution_cleared);
+    assert!(
+        store
+            .read_public_noctis_pob_build(&public_share)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 fn local_fixture_url(variable: &str, scheme: &str) -> String {
@@ -469,6 +843,7 @@ fn assert_log_excludes_values(log: &str, key: &str) {
         "fixture-webhook",
         "fixture-reference",
         "fixture-notification",
+        "fixture-private-reputation-reason",
         "Synthetic changed",
     ] {
         assert!(!log.contains(value), "log contains private fixture values");
