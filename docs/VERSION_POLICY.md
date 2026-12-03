@@ -36,8 +36,8 @@ To enforce quality gates before merging into `main`, repository settings should 
 
 ## Voice dependency build policy
 
-The bot and the Noctis migrator compile the locked `curve25519-dalek` 4.1.3
-through Songbird's voice stack. The bot build script requires stable Rust and
+The bot compiles the locked `curve25519-dalek` 4.1.3 through Songbird's voice
+stack. The bot build script requires stable Rust and
 rejects bootstrap and explicit nightly configuration. This preserves the
 unaffected backends documented by
 [RustSec](https://rustsec.org/advisories/RUSTSEC-2026-0620.html#workaround),
@@ -48,6 +48,10 @@ the dependency's effective compiler configuration.
 Cargo's advisory checks continue to report RUSTSEC-2026-0620 for 4.1.3.
 Reassess the build guard and version check when the voice stack adopts a
 patched release recognized by RustSec.
+
+The Noctis migrator has its own lockfile and dependency audit. It shares the
+credential encryption crate with the bot. Its voice-free dependency graph is
+checked independently of the bot build and the end-to-end import test.
 
 ## Date and time dependencies
 

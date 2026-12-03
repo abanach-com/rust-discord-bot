@@ -6,7 +6,7 @@ use std::env;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
-use rusty_discord_bot::integrations::credentials::CredentialCrypto;
+use rustybot_credential_crypto::CredentialCrypto;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{
