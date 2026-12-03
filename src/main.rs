@@ -14,6 +14,11 @@ async fn main() -> Result<()> {
         }))
         .init();
 
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--noctis-recurring") {
+        return rusty_discord_bot::scheduler::recurring::run_operator_command(&args[1..]).await;
+    }
+
     let config = Config::from_env()?;
     let state = AppState::bootstrap(config).await?;
 
@@ -41,6 +46,12 @@ async fn main() -> Result<()> {
     let ai_metering_janitor_shutdown_rx = shutdown_tx.subscribe();
     let integrations_janitor_shutdown_rx = shutdown_tx.subscribe();
 
+    let mut recurring_handle = state.config.discord_dev_guild_id.is_none().then(|| {
+        tokio::spawn(rusty_discord_bot::scheduler::recurring::run_worker(
+            state.storage.clone(),
+            shutdown_tx.subscribe(),
+        ))
+    });
     let mut poe_market_handle = tokio::spawn(
         rusty_discord_bot::integrations::providers::gaming_hub::market::run_worker(
             state.clone(),
@@ -206,6 +217,11 @@ async fn main() -> Result<()> {
         }
         if !delete_janitor_handle.is_finished() {
             let _ = (&mut delete_janitor_handle).await;
+        }
+        if let Some(handle) = &mut recurring_handle
+            && !handle.is_finished()
+        {
+            let _ = handle.await;
         }
         if !poe_market_handle.is_finished() {
             let _ = (&mut poe_market_handle).await;
