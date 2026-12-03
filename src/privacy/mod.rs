@@ -856,6 +856,12 @@ pub fn get_dataset_by_key(key: &str) -> Option<&'static PrivacyDataset> {
     PRIVACY_DATASETS.iter().find(|ds| ds.key == key)
 }
 
+pub(crate) fn guild_datasets() -> impl Iterator<Item = &'static PrivacyDataset> {
+    PRIVACY_DATASETS
+        .iter()
+        .filter(|dataset| !dataset.noctis.as_ref().is_some_and(|rule| rule.global))
+}
+
 pub fn list_exportable_datasets() -> impl Iterator<Item = &'static PrivacyDataset> {
     PRIVACY_DATASETS.iter().filter(|ds| ds.is_exportable)
 }

@@ -210,7 +210,13 @@ async fn test_privacy_dataset_registry_http_workflow() {
     assert_eq!(summary_res.status(), 200);
     let summary_json: Value = summary_res.json().await.unwrap();
     let datasets = summary_json["datasets"].as_array().expect("datasets array");
-    assert_eq!(datasets.len(), PRIVACY_DATASETS.len());
+    let account_export = state
+        .app
+        .storage
+        .export_noctis_global_user_data(&state.app.sessions, session_id)
+        .await
+        .unwrap();
+    assert!(account_export.contains_key("noctis_global_users"));
 
     // 2. Setup user data across multiple datasets
     state
@@ -322,6 +328,23 @@ async fn test_privacy_dataset_registry_http_workflow() {
         );
     }
 
+    for &key in account_export.keys() {
+        assert!(
+            !advertised.contains(key),
+            "Account dataset in guild summary: {key}"
+        );
+        assert!(
+            !noctis.contains_key(key),
+            "Account dataset in guild export: {key}"
+        );
+    }
+    for dataset in PRIVACY_DATASETS {
+        assert!(
+            advertised.contains(dataset.key) || account_export.contains_key(dataset.key),
+            "Missing registered dataset: {}",
+            dataset.key
+        );
+    }
     for key in legacy.map(|(key, _)| key).into_iter().chain(excluded) {
         assert!(
             advertised.contains(key),
