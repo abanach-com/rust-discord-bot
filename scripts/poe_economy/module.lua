@@ -93,7 +93,7 @@ return {
             return { reply("Use /poe price, trend, league, wts, wtb or pob.", true) }
         end
         if action == "pob" then
-            return { { type = "poe", game = options.game or "poe1", operation = { op = "planner_list" } } }
+            return { { type = "poe", game = game, operation = { op = "planner_list" } } }
         end
         if action == "price" or action == "trend" or action == "league" then
             local league = config["league_" .. game]

@@ -96,7 +96,8 @@ async fn persist_room(
 ) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE temp_voice_channels
-         SET name = $4, settings = settings || jsonb_strip_nulls(jsonb_build_object('user_limit', $5::integer))
+         SET name = $4, user_limit = COALESCE($5::integer, user_limit),
+             settings = settings || jsonb_strip_nulls(jsonb_build_object('user_limit', $5::integer))
          WHERE guild_id = $1 AND channel_id = $2 AND owner_user_id = $3",
     )
     .bind(guild)
@@ -184,19 +185,21 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let rows: Vec<(String, serde_json::Value)> =
-            sqlx::query_as("SELECT name, settings FROM temp_voice_channels ORDER BY guild_id")
-                .fetch_all(&mut *tx)
-                .await
-                .unwrap();
+        let rows: Vec<(String, Option<i64>, serde_json::Value)> = sqlx::query_as(
+            "SELECT name, user_limit, settings FROM temp_voice_channels ORDER BY guild_id",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
         assert_eq!(
             rows,
             vec![
                 (
                     "Observed again".to_owned(),
+                    Some(14),
                     serde_json::json!({"acl_version": 2, "user_limit": 14})
                 ),
-                ("Room B".to_owned(), serde_json::json!({})),
+                ("Room B".to_owned(), None, serde_json::json!({})),
             ]
         );
         tx.rollback().await.unwrap();

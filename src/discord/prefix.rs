@@ -941,6 +941,22 @@ mod tests {
                 options,
                 config: prefix.default_config(),
             };
+            if (root, leaf) == ("poe", "pob") {
+                for (options, expected_game) in
+                    [(json!({}), "poe2"), (json!({"game": "poe1"}), "poe1")]
+                {
+                    let mut context = invoke(options);
+                    context.config = json!({"default_game": "poe2"});
+                    let actions = engine
+                        .execute_routed_command(&slash, context)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::to_value(actions).unwrap()[0]["game"],
+                        expected_game
+                    );
+                }
+            }
             let prefix_actions = engine
                 .execute_routed_command(&prefix, invoke(parsed))
                 .await
