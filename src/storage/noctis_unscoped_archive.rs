@@ -35,29 +35,8 @@ impl Storage {
         let Self::Postgres(store) = self else {
             return Ok(Vec::new());
         };
-        let mut messages: Vec<NoctisUnscopedMessage> = sqlx::query_as(
-            "SELECT message_id, content, created_at, edited_at, deleted_at, expires_at
-             FROM public.noctis_unscoped_archive
-             WHERE author_user_id = $1 AND (expires_at IS NULL OR expires_at > NOW())
-             ORDER BY created_at, message_id",
-        )
-        .bind(author)
-        .fetch_all(store.pool())
-        .await?;
-        for message in &mut messages {
-            ensure!(
-                CredentialCrypto::is_encrypted(&message.content),
-                "invalid archive envelope"
-            );
-            message.content = crypto.decrypt_field(
-                "global-archive-author",
-                "noctis_unscoped_archive",
-                &format!("{author}:{}", message.message_id),
-                "content",
-                &message.content,
-            )?;
-        }
-        Ok(messages)
+        let mut connection = store.pool().acquire().await?;
+        read_unscoped_archive(&mut connection, author, Some(crypto)).await
     }
 
     /// Retention worker hook. Expiry is derived from the source creation time.
@@ -75,4 +54,38 @@ impl Storage {
         .await?
         .rows_affected())
     }
+}
+
+pub(super) async fn read_unscoped_archive(
+    connection: &mut sqlx::PgConnection,
+    author: &str,
+    crypto: Option<&CredentialCrypto>,
+) -> Result<Vec<NoctisUnscopedMessage>> {
+    let mut messages: Vec<NoctisUnscopedMessage> = sqlx::query_as(
+        "SELECT message_id, content, created_at, edited_at, deleted_at, expires_at
+         FROM public.noctis_unscoped_archive
+         WHERE author_user_id = $1 AND (expires_at IS NULL OR expires_at > NOW())
+         ORDER BY created_at, message_id",
+    )
+    .bind(author)
+    .fetch_all(connection)
+    .await?;
+    if messages.is_empty() {
+        return Ok(messages);
+    }
+    let crypto = crypto.context("archive encryption keys are unavailable")?;
+    for message in &mut messages {
+        ensure!(
+            CredentialCrypto::is_encrypted(&message.content),
+            "invalid archive envelope"
+        );
+        message.content = crypto.decrypt_field(
+            "global-archive-author",
+            "noctis_unscoped_archive",
+            &format!("{author}:{}", message.message_id),
+            "content",
+            &message.content,
+        )?;
+    }
+    Ok(messages)
 }

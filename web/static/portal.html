@@ -56,6 +56,20 @@
       </div>
       <section id="public-detail" aria-live="polite"></section>
     </section>
+    <section class="portal-card" aria-labelledby="account-heading">
+      <h2 id="account-heading">Dane mojego konta</h2>
+      <a id="account-login" href="/auth/discord">Zaloguj się przez Discord</a>
+      <p id="account-status" role="status" aria-live="polite"></p>
+      <div id="account-tools" hidden>
+        <dl id="account-summary"></dl>
+        <button id="account-export" class="case-action-btn" type="button">Pobierz moje dane</button>
+        <form id="account-erase" class="portal-form">
+          <label><span><input id="account-confirm" type="checkbox" required>
+            Chcę trwale usunąć zaimportowane dane mojego konta, w tym zapisane buildy PoB.</span></label>
+          <button class="case-action-btn">Usuń moje dane</button>
+        </form>
+      </div>
+    </section>
     <section class="portal-card" aria-labelledby="admin-heading">
       <h2 id="admin-heading">Redakcja</h2>
       <p id="admin-status" role="status" aria-live="polite"></p>
@@ -93,13 +107,6 @@
         <form id="editor-form" class="portal-form" hidden>
           <label><span id="editor-slug-label">Slug</span> <input id="editor-slug" class="text-input" required maxlength="80" pattern="[a-z0-9_\-]+"></label>
           <label>Tytuł <input id="editor-title" class="text-input" required maxlength="200"></label>
-          <label id="editor-state-field">Status
-            <select id="editor-state" class="text-input">
-              <option value="draft">Szkic</option>
-              <option value="published">Opublikowany</option>
-              <option value="archived">Zarchiwizowany</option>
-            </select>
-          </label>
           <label id="editor-body-field">Treść <textarea id="editor-body" class="text-input" rows="12" maxlength="65536"></textarea></label>
           <label id="editor-start-field" hidden>Początek (UTC)
             <input id="editor-start" class="text-input" placeholder="2027-01-30T16:00:00Z" maxlength="35">
@@ -107,7 +114,12 @@
           <label id="editor-end-field" hidden>Koniec (UTC)
             <input id="editor-end" class="text-input" placeholder="2027-02-28T16:00:00Z" maxlength="35">
           </label>
-          <button id="editor-save" class="case-action-btn">Zapisz</button>
+          <button id="editor-save" class="case-action-btn">Zapisz szkic</button>
+          <div class="portal-actions" id="editor-publication" hidden>
+            <p id="editor-publication-status"></p>
+            <button type="button" class="case-action-btn" id="editor-publish" hidden>Opublikuj</button>
+            <button type="button" class="case-action-btn" id="editor-unpublish" hidden>Wycofaj publikację</button>
+          </div>
         </form>
         <form id="branding-form" class="portal-form" hidden>
           <label>Nazwa marki <input name="brand_name" class="text-input" maxlength="200"></label>
