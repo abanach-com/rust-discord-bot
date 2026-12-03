@@ -15,6 +15,7 @@ use super::{PageQuery, database, public_guild, store_error};
 pub(super) fn router() -> Router<WebState> {
     Router::new()
         .route("/api/public/poe2/{reference}", get(reference))
+        .route("/api/public/poe2/tiers", get(tiers))
         .route("/api/public/poe2/meta/economy", get(economy))
         .route("/api/public/pob-builds", get(builds))
         .route("/api/public/pob-hub/builds/{id}/versions", get(versions))
@@ -31,6 +32,7 @@ enum Reference {
     Affixes,
     Currencies,
     Omens,
+    Recipes,
     Builds,
     Meta,
 }
@@ -62,6 +64,13 @@ async fn reference(
             "legacy_id",
             "'key', omen_key, 'name', LEFT(name, 200)",
         ),
+        Reference::Recipes => (
+            "poe2_recipes",
+            "legacy_id",
+            "'key', recipe_key, 'name', LEFT(recipe_key, 200),
+             'ingredients', CASE WHEN OCTET_LENGTH(ingredients::TEXT) <= 4096 THEN ingredients END,
+             'result', CASE WHEN OCTET_LENGTH(result::TEXT) <= 4096 THEN result END",
+        ),
         Reference::Builds => (
             "poe2_build",
             "legacy_id",
@@ -76,6 +85,26 @@ async fn reference(
     sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT jsonb_build_object({projection}) FROM {table} ORDER BY {order} LIMIT $1 OFFSET $2",
     )))
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(database(&state)?)
+    .await
+    .map(Json)
+    .map_err(store_error)
+}
+
+async fn tiers(
+    State(state): State<WebState>,
+    Query(page): Query<PageQuery>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let (limit, offset) = page.bounds()?;
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('key', a.affix_key, 'name', LEFT(a.name, 200),
+            'tier', t.tier, 'minimum_item_level', t.minimum_item_level,
+            'stats', CASE WHEN OCTET_LENGTH(t.stats::TEXT) <= 4096 THEN t.stats END)
+         FROM poe2_affix_tiers AS t JOIN poe2_affixes AS a ON a.legacy_id = t.affix_id
+         ORDER BY t.affix_id, t.tier LIMIT $1 OFFSET $2",
+    )
     .bind(limit)
     .bind(offset)
     .fetch_all(database(&state)?)

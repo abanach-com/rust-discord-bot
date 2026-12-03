@@ -2,7 +2,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::HeaderMap,
-    routing::get,
+    routing::{get, post},
 };
 use serde::Deserialize;
 // Dynamic SQL interpolates only fixed application constants. Request values are bound.
@@ -24,6 +24,14 @@ pub(super) fn router() -> Router<WebState> {
         .route(
             "/api/guilds/{guild_id}/portal/{kind}/{slug}",
             get(admin_detail).put(admin_save),
+        )
+        .route(
+            "/api/guilds/{guild_id}/portal/{kind}/{slug}/revisions",
+            get(admin_revisions),
+        )
+        .route(
+            "/api/guilds/{guild_id}/portal/{kind}/{slug}/revisions/{revision}/restore",
+            post(restore_revision),
         )
 }
 
@@ -165,6 +173,84 @@ async fn admin_detail(
     kind.detail(&state, &guild, &slug, false).await
 }
 
+async fn admin_revisions(
+    State(state): State<WebState>,
+    Path((guild, kind, slug)): Path<(String, Content, String)>,
+    headers: HeaderMap,
+    Query(page): Query<PageQuery>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    admin(&state, &headers, &guild, false).await?;
+    validate_slug(&slug)?;
+    let (limit, offset) = page.bounds()?;
+    let table = kind.table();
+    let (revisions, foreign_key) = kind.revisions();
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT jsonb_build_object('revision', r.revision, 'title', LEFT(r.title, 200),
+            'created_at', r.created_at)
+         FROM {table} AS p JOIN {revisions} AS r
+            ON p.guild_id = r.guild_id AND p.legacy_id = r.{foreign_key}
+         WHERE p.guild_id = $1 AND p.slug = $2
+         ORDER BY r.revision DESC LIMIT $3 OFFSET $4"
+    )))
+    .bind(guild)
+    .bind(slug)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(database(&state)?)
+    .await
+    .map(Json)
+    .map_err(store_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreRevision {
+    expected_updated_at: Timestamp,
+}
+
+async fn restore_revision(
+    State(state): State<WebState>,
+    Path((guild, kind, slug, revision)): Path<(String, Content, String, i32)>,
+    headers: HeaderMap,
+    Json(input): Json<RestoreRevision>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = admin(&state, &headers, &guild, true).await?;
+    validate_slug(&slug)?;
+    if revision < 1 {
+        return Err(ApiError::bad_request("Revision must be positive."));
+    }
+    let table = kind.table();
+    let (revisions, foreign_key) = kind.revisions();
+    let (title, body): (String, String) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT r.title, r.body FROM {table} AS p JOIN {revisions} AS r
+            ON p.guild_id = r.guild_id AND p.legacy_id = r.{foreign_key}
+         WHERE p.guild_id = $1 AND p.slug = $2 AND r.revision = $3
+           AND OCTET_LENGTH(r.title) <= 200 AND OCTET_LENGTH(r.body) <= 65536"
+    )))
+    .bind(&guild)
+    .bind(&slug)
+    .bind(revision)
+    .fetch_optional(database(&state)?)
+    .await
+    .map_err(store_error)?
+    .ok_or_else(|| ApiError::not_found("Publishable revision was not found."))?;
+
+    save_content(
+        &state,
+        &guild,
+        kind,
+        &slug,
+        &actor.user.id,
+        SaveContent {
+            title,
+            body,
+            status: Status::Draft,
+            expected_updated_at: Some(input.expected_updated_at),
+        },
+    )
+    .await
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
@@ -199,7 +285,18 @@ async fn admin_save(
     Json(input): Json<SaveContent>,
 ) -> Result<Json<Value>, ApiError> {
     let actor = admin(&state, &headers, &guild, true).await?;
-    validate_slug(&slug)?;
+    save_content(&state, &guild, kind, &slug, &actor.user.id, input).await
+}
+
+async fn save_content(
+    state: &WebState,
+    guild: &str,
+    kind: Content,
+    slug: &str,
+    user_id: &str,
+    input: SaveContent,
+) -> Result<Json<Value>, ApiError> {
+    validate_slug(slug)?;
     let title = input.title.trim();
     if title.is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
         return Err(ApiError::bad_request(
@@ -216,13 +313,13 @@ async fn admin_save(
     }
 
     let table = kind.table();
-    let mut tx = database(&state)?.begin().await.map_err(store_error)?;
+    let mut tx = database(state)?.begin().await.map_err(store_error)?;
     let current: Option<(i64, Timestamp, String, String)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT legacy_id, updated_at, title, body FROM {table}
          WHERE guild_id = $1 AND slug = $2 FOR UPDATE"
     )))
-    .bind(&guild)
-    .bind(&slug)
+    .bind(guild)
+    .bind(slug)
     .fetch_optional(&mut *tx)
     .await
     .map_err(store_error)?;
@@ -240,9 +337,9 @@ async fn admin_save(
              SELECT $1, $2, COALESCE(MAX(revision), 0) + 1, $3, $4, $5
              FROM {revisions} WHERE guild_id = $1 AND {foreign_key} = $2"
         )))
-        .bind(&guild)
+        .bind(guild)
         .bind(id)
-        .bind(&actor.user.id)
+        .bind(user_id)
         .bind(previous_title)
         .bind(previous_body)
         .execute(&mut *tx)
@@ -254,7 +351,7 @@ async fn admin_save(
                 published_at = CASE WHEN $5 = 'published' THEN COALESCE(published_at, NOW()) END
              WHERE guild_id = $1 AND legacy_id = $2"
         )))
-        .bind(&guild)
+        .bind(guild)
         .bind(id)
         .bind(title)
         .bind(&input.body)
@@ -275,13 +372,13 @@ async fn admin_save(
              VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $6 = 'published' THEN NOW() END)
              ON CONFLICT DO NOTHING"
         )))
-        .bind(&guild)
+        .bind(guild)
         .bind(id)
-        .bind(&slug)
+        .bind(slug)
         .bind(title)
         .bind(&input.body)
         .bind(status)
-        .bind(&actor.user.id)
+        .bind(user_id)
         .execute(&mut *tx)
         .await
         .map_err(store_error)?;
@@ -296,8 +393,8 @@ async fn admin_save(
             'status', status, 'updated_at', updated_at)
          FROM {table} WHERE guild_id = $1 AND slug = $2"
     )))
-    .bind(&guild)
-    .bind(&slug)
+    .bind(guild)
+    .bind(slug)
     .fetch_one(&mut *tx)
     .await
     .map_err(store_error)?;

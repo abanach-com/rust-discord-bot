@@ -10,7 +10,8 @@
 <body>
   <main class="portal">
     <header class="portal-header">
-      <h1>Portal</h1>
+      <h1 id="portal-title">Portal</h1>
+      <p id="portal-subtitle" hidden></p>
       <nav class="portal-actions" aria-label="Narzędzia">
         <a href="/">Panel Discord</a>
         <a href="/pob/">Path of Building</a>
@@ -34,6 +35,8 @@
             <option value="economy">Ceny walut PoE2</option>
             <option value="mods">Modyfikatory PoE2</option>
             <option value="affixes">Afiksy PoE2</option>
+            <option value="tiers">Progi afiksów PoE2</option>
+            <option value="recipes">Receptury PoE2</option>
             <option value="currencies">Waluty PoE2</option>
             <option value="omens">Omeny PoE2</option>
             <option value="builds">Buildy PoE2</option>
@@ -65,8 +68,9 @@
               <option value="posts">Wpisy portalu</option>
               <option value="knowledge">Strony wiki</option>
               <option value="timeline/seasons">Sezony aRPG</option>
+              <option value="site-settings">Ustawienia portalu</option>
+              <option value="daily-blessing/messages">Daily Blessing · wiadomości</option>
               <optgroup label="Podgląd danych">
-                <option value="operations/site-settings">Ustawienia portalu</option>
                 <option value="operations/game-pages">Strony gier</option>
                 <option value="operations/taxonomies">Taksonomie</option>
                 <option value="operations/menus">Menu</option>
@@ -76,7 +80,6 @@
                 <option value="operations/tiers">Progi ról</option>
                 <option value="operations/voice-affinity">Aktywność głosowa</option>
                 <option value="operations/blessing-settings">Daily Blessing · harmonogram</option>
-                <option value="operations/blessing-messages">Daily Blessing · wiadomości</option>
               </optgroup>
             </select>
           </label>
@@ -106,6 +109,23 @@
           </label>
           <button id="editor-save" class="case-action-btn">Zapisz</button>
         </form>
+        <form id="branding-form" class="portal-form" hidden>
+          <label>Nazwa marki <input name="brand_name" class="text-input" maxlength="200"></label>
+          <label>Etykieta marki <input name="brand_label" class="text-input" maxlength="200"></label>
+          <label>Tytuł portalu <input name="portal_title" class="text-input" required maxlength="200"></label>
+          <label>Podtytuł portalu <input name="portal_subtitle" class="text-input" maxlength="200"></label>
+          <button id="branding-save" class="case-action-btn">Zapisz ustawienia portalu</button>
+        </form>
+        <form id="blessing-form" class="portal-form" hidden>
+          <label>Wiadomość <textarea id="blessing-body" class="text-input" rows="6" required maxlength="1850"></textarea></label>
+          <label><span><input id="blessing-enabled" type="checkbox"> Dostępna do wysyłki automatycznej</span></label>
+          <button id="blessing-save" class="case-action-btn">Zapisz wiadomość</button>
+        </form>
+        <section id="editor-revisions" aria-labelledby="editor-revisions-heading" hidden>
+          <h3 id="editor-revisions-heading">Historia wersji</h3>
+          <button type="button" class="case-action-btn" id="editor-history">Pokaż wersje</button>
+          <ul id="editor-history-results" class="portal-results"></ul>
+        </section>
       </div>
     </section>
   </main>

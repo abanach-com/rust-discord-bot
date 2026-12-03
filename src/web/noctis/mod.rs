@@ -16,6 +16,8 @@ use super::{
 };
 
 mod assets;
+mod blessing;
+mod branding;
 mod catalogue;
 mod content;
 mod operations;
@@ -26,6 +28,8 @@ pub(super) fn router() -> Router<WebState> {
         .route("/portal", get(static_files::portal))
         .route("/assets/portal.js", get(static_files::portal_javascript))
         .merge(assets::router())
+        .merge(blessing::router())
+        .merge(branding::router())
         .merge(catalogue::router())
         .merge(content::router())
         .merge(operations::router())
