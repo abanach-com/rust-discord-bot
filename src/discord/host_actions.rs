@@ -26,9 +26,10 @@ use crate::{
 use super::{
     card,
     executor::{self, ActionOrigin, parse_snowflake},
-    modmail,
+    modmail, noctis_catalog, poe_commands,
     prefix::{guild_channel, permissions},
     scheduler::{DeliveryAccessContext, ensure_channel_access_with_context},
+    tempvoice_commands,
 };
 
 pub(super) async fn execute(
@@ -50,6 +51,14 @@ pub(super) async fn execute(
         LuaAction::Modmail { .. } => ensure!(
             module_id == "modmail",
             "modmail is restricted to the modmail module"
+        ),
+        LuaAction::Poe { .. } => ensure!(
+            module_id == "poe_economy" && origin.enforce_actor_permissions,
+            "PoE reads require an interactive poe_economy command"
+        ),
+        LuaAction::NoctisCatalog { .. } => ensure!(
+            module_id == "noctis_compat" && origin.enforce_actor_permissions,
+            "catalogue reads require an interactive Noctis compatibility command"
         ),
         LuaAction::RenderCard { .. } => ensure!(
             origin.enforce_actor_permissions,
@@ -75,12 +84,38 @@ pub(super) async fn execute(
         .await?;
 
     let result = match action {
+        LuaAction::TempVoice {
+            operation: TempVoiceOperation::EditOwned { name, user_limit },
+        } => {
+            tempvoice_commands::edit_owned_room(
+                ctx,
+                state,
+                guild_id,
+                interactive_actor(origin)?,
+                name.as_deref(),
+                *user_limit,
+            )
+            .await
+        }
         LuaAction::TempVoice { operation } => execute_voice(ctx, origin, guild_id, operation).await,
         LuaAction::LogEmbed { categories, embed } => {
             dispatch_logs(ctx, state, module_id, origin, guild_id, categories, embed).await
         }
         LuaAction::Modmail { operation } => {
             modmail::execute(ctx, state, module_id, origin, guild_id, operation).await
+        }
+        LuaAction::Poe { game, operation } => {
+            poe_commands::execute(
+                state,
+                guild_id,
+                interactive_actor(origin)?,
+                *game,
+                operation,
+            )
+            .await
+        }
+        LuaAction::NoctisCatalog { operation } => {
+            noctis_catalog::execute(state, guild_id, origin.actor_permissions, operation).await
         }
         LuaAction::RenderCard { svg } => send_card(ctx, origin, guild_id, svg).await,
         _ => unreachable!("executor only dispatches host action variants here"),
@@ -147,6 +182,7 @@ async fn execute_voice(
     use TempVoiceOperation as Op;
 
     match operation {
+        Op::EditOwned { .. } => unreachable!("owner edits use the TempVoice registry"),
         Op::Create {
             name,
             category_id,
