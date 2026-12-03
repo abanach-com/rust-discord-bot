@@ -62,12 +62,17 @@ let selectedSeason = null;
 let selectedBlessing = null;
 let brandingRevision = null;
 
-async function requestJson(path, options = {}) {
+async function request(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: "same-origin", cache: "no-store" });
   if (!response.ok) {
     const problem = await response.json().catch(() => null);
     throw new Error(problem?.error || problem?.message || `Błąd HTTP ${response.status}.`);
   }
+  return response;
+}
+
+async function requestJson(path, options) {
+  const response = await request(path, options);
   return response.status === 201 || response.status === 204 ? null : response.json();
 }
 
@@ -389,11 +394,11 @@ byId("account-export").addEventListener("click", async (event) => {
   const status = byId("account-status");
   button.disabled = true;
   try {
-    const data = await requestJson("/api/account/privacy/export", {
+    const response = await request("/api/account/privacy/export", {
       method: "POST",
       headers: { "x-csrf-token": csrf },
     });
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const blob = await response.blob();
     const link = document.createElement("a");
     const url = URL.createObjectURL(blob);
     link.href = url;
