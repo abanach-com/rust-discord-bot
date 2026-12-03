@@ -1,4 +1,5 @@
 mod datasets;
+mod network_replay;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -116,6 +117,8 @@ async fn run(mode: Mode) -> Result<()> {
         written += changed;
     }
 
+    written += network_replay::sync(&mut tx, mode).await?;
+
     if mode != Mode::DryRun {
         let roles_match: bool = sqlx::query_scalar(
             "SELECT NOT EXISTS (
@@ -196,6 +199,7 @@ async fn setup_source(source: &mut MySqlConnection) -> Result<()> {
         "SET time_zone = '+00:00'",
         "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
         "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+        "SET @noctis_replay_as_of = UTC_TIMESTAMP(6)",
     ] {
         sqlx::query(statement)
             .execute(&mut *source)
@@ -331,14 +335,14 @@ async fn setup_target(target: &mut PgConnection, mode: Mode) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("could not set PostgreSQL session timezone"))?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public._sqlx_migrations WHERE version BETWEEN 70 AND 83 AND success",
+        "SELECT count(*) FROM public._sqlx_migrations WHERE (version BETWEEN 70 AND 83 OR version = 85) AND success",
     )
     .fetch_one(&mut *target)
     .await
     .map_err(|_| anyhow::anyhow!("could not read PostgreSQL migration history"))?;
     ensure!(
-        count == 14,
-        "apply SQLx migrations 0070 through 0083 before running ETL"
+        count == 15,
+        "apply SQLx migrations 0070 through 0083 and 0085 before running ETL"
     );
     if mode == Mode::Apply {
         let sealed: bool = sqlx::query_scalar(

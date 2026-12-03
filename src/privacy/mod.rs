@@ -771,6 +771,20 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         ["legacy_id", "event_kind", "created_at"]
     ),
     noctis_global_dataset!(
+        "noctis_unscoped_archive",
+        "Unscoped archived messages",
+        "archive",
+        ["author_user_id"],
+        [],
+        [
+            "message_id",
+            "created_at",
+            "edited_at",
+            "deleted_at",
+            "expires_at"
+        ]
+    ),
+    noctis_global_dataset!(
         "noctis_global_users",
         "Global Discord profile",
         "accounts",
