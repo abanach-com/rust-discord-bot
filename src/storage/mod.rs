@@ -10,6 +10,7 @@ pub(crate) mod noctis_economy;
 mod postgres;
 
 mod noctis;
+pub(crate) mod noctis_archive_media;
 mod noctis_global;
 mod noctis_poe2;
 mod noctis_recurring;
@@ -18,6 +19,7 @@ mod noctis_unscoped_archive;
 mod progression;
 
 pub use noctis::{MemberXpSnapshot, NoctisUserData};
+pub use noctis_archive_media::NoctisArchiveReply;
 pub use noctis_global::NoctisGlobalPobBuild;
 pub use noctis_poe2::{
     NoctisExclusionSet, NoctisMetaPoint, NoctisPoe2Quote, NoctisPoe2Tier, NoctisReconstructedBuild,

@@ -40,7 +40,7 @@ reconciliation before retrying it.
 | Active sources | Decision or missing contract |
 | --- | --- |
 | Global users, PoB and Daily Blessing | The storage layer uses the approved global account scope. It retains private/public PoB visibility and stable encrypted share tokens. The authorization boundary is a verified Discord session and no guild membership is required. Add the account-only endpoints and wire the global Daily Blessing catalog into its timer before exposing these paths. |
-| `archived_messages`, `archived_attachments`, `message_cache`, `message_backfill_status` | The author-only unscoped subset, plain guild messages and attributed previews preserve Noctis deadlines. Guild replies and embeds still require subject-attributed retention and erasure rules. For stored attachments, reconcile actual length and manifest digest, record the approved size and link scope, and specify deletion of external blobs. Completed guild backfills are separate from live channel cursors. |
+| `archived_messages`, `archived_attachments`, `message_cache`, `message_backfill_status` | Retained messages and previews preserve their original deadlines. Guild reply links require a retained original with matching guild, channel and author. Embeds and unresolved references retain evidence flags without foreign content. Attachment bytes are verified against the private frozen manifest and held in the author-attributed record. Connect the transactional `sweep_noctis_guild_archive` hook to scheduled retention and keep binary exports behind the authenticated author path. |
 | `audit_logs`, `interaction_logs`, `module_setting_audit`, `cms_audit`, `knowledge_audit`, `temp_voice_events` | Establish which subjects can appear in the deferred payloads and which retention policy governs them. The four logging snapshot mappings preserve only the typed fields consumed by M-05. Bind authorization and erasure before migrating remaining diagnostic content. |
 | `arpg_network_monitors`, `arpg_network_sources`, `arpg_network_items` | The importer preserves the original per-monitor hash and seeds #439 history and eligible Steam cursors. Keep migrated monitors disabled until the worker enforces per-monitor source membership, terms, limits and destination authorization. RSS identities that differ from Steam JSON use the no-publication first-poll baseline. Reddit and YouTube are preserved as inactive history and need native consumers. Existing Steam panel IDs still require Discord application ownership verification. |
 | `autoroles`, `module_settings`, `module_state`, `social_feeds` | Confirm a fixed mapping to installed modules and currently authorized roles and channels. Applying stale role masks or assuming outbound destinations from text could activate privileged or external actions. |
@@ -48,6 +48,20 @@ reconciliation before retrying it.
 | Community game catalog | The global catalog imports with original visibility. Any future role or announcement channel requires verified guild attribution. |
 | PoE2 reference data | Source series, pattern sets, recipes, version observations and ordered reconstructed builds now replay. The craft and dashboard workers must read these identities. The asset refresher must independently verify a local file before treating a source freshness observation as a verified cache hit. |
 | `voice_state_cache` | The source contains ephemeral Discord session identifiers. Decide the cutover disposition and session-retention policy before loading a cache that live voice consumers might treat as active. |
+
+### Archive coverage against the reviewed source snapshot
+
+Migration 0097 adds support for one of the 18 previously deferred active
+tables, `archived_attachments`. Its 908 retained rows had matching parent
+scope and author at the read-only review. Of those, 906 require a manifest
+entry and 2 have metadata only. The frozen production bytes were not used
+by the synthetic rehearsal and remain to be verified by the operator.
+
+Of the 1,681 previously deferred guild messages, 1,249 have a verified
+reply link and no embeds. The other 432 preserve the row's own content
+and an evidence flag. Of those original 1,681, 418 had unverified embeds
+and 17 had unresolved replies. Three had both. The CLI recomputes these
+counts on the source snapshot. It never outputs original IDs or content.
 
 The unresolved source rows remain in the matrix and still block a full import.
 The decisions above apply to activation and access to those records. The
