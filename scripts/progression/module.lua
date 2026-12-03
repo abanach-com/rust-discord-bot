@@ -127,7 +127,35 @@ return {
                 contexts = { "guild" },
                 options = {
                     { type = "user", name = "user", description = "User receiving reputation.", required = true },
+                    { type = "string", name = "reason", description = "Optional reason.", required = false, max_length = 200 },
                 },
+            },
+            {
+                name = "bank",
+                description = "Move coins between your wallet and bank.",
+                integration_types = { "guild" },
+                contexts = { "guild" },
+                options = {
+                    {
+                        type = "subcommand", name = "deposit", description = "Move coins into your bank.",
+                        options = {
+                            { type = "integer", name = "amount", description = "Coins to move. Omit to deposit all.", min_value = 1, max_value = 1000000000000 },
+                        },
+                    },
+                    {
+                        type = "subcommand", name = "withdraw", description = "Move coins out of your bank.",
+                        options = {
+                            { type = "integer", name = "amount", description = "Coins to move. Omit to withdraw all.", min_value = 1, max_value = 1000000000000 },
+                        },
+                    },
+                },
+            },
+            {
+                name = "rephistory",
+                description = "Show your recent reputation grants.",
+                integration_types = { "guild" },
+                contexts = { "guild" },
+                options = {},
             },
             {
                 name = "progressadmin",
@@ -151,6 +179,8 @@ return {
                 xp_min = { type = "integer", minimum = 1, maximum = 1000, default = 15 },
                 xp_max = { type = "integer", minimum = 1, maximum = 1000, default = 25 },
                 xp_cooldown_seconds = { type = "integer", minimum = 1, maximum = 86400, default = 60 },
+                voice_xp_per_minute = { type = "integer", minimum = 0, maximum = 10000, default = 0 },
+                noctis_xp_curve = { type = "boolean", default = false },
                 minimum_message_length = { type = "integer", minimum = 0, maximum = 2000, default = 3 },
                 excluded_channel_ids = {
                     type = "array",
@@ -231,10 +261,29 @@ return {
             })
         end
 
+        if command == "bank" then
+            local deposit = ctx.options.deposit
+            local withdrawal = ctx.options.withdraw
+            local operation = deposit or withdrawal
+            if type(operation) ~= "table" then
+                return reply("Choose deposit or withdraw.")
+            end
+            return action({
+                type = "bank_move",
+                deposit = deposit ~= nil,
+                amount = operation.amount,
+            })
+        end
+
+        if command == "rephistory" then
+            return action({ type = "reputation_history" })
+        end
+
         if command == "rep" then
             return action({
                 type = "give_reputation",
                 user_id = ctx.options.user,
+                reason = ctx.options.reason,
                 amount = math.tointeger(ctx.config.reputation_amount or 1) or 1,
                 cooldown_seconds = math.tointeger(ctx.config.reputation_cooldown_seconds or 86400) or 86400,
             })
