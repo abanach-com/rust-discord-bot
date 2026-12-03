@@ -1,0 +1,145 @@
+use super::{Dataset, Kind::*};
+
+pub(super) const DATASETS: &[Dataset] = &[
+    Dataset {
+        source: "arpg_network_monitors",
+        target: "arpg_network_monitors",
+        query: "SELECT CAST(m.guild_id AS CHAR) AS guild_id, CAST(m.id AS CHAR) AS legacy_id,
+                       CAST(m.channel_id AS CHAR) AS channel_id, CAST(0 AS CHAR) AS enabled,
+                       CAST(m.enabled AS CHAR) AS legacy_enabled, g.slug AS legacy_game_key,
+                       JSON_OBJECT('game_key', g.slug) AS settings,
+                       m.include_terms_json AS include_terms, m.exclude_terms_json AS exclude_terms,
+                       CAST(m.max_posts_per_poll AS CHAR) AS max_posts_per_poll,
+                       CAST(m.created_at AS CHAR) AS legacy_created_at,
+                       CAST(m.updated_at AS CHAR) AS updated_at
+                FROM arpg_network_monitors m LEFT JOIN arpg_games g ON g.id = m.game_id
+                ORDER BY m.id LIMIT ? OFFSET ?",
+        keys: &["guild_id", "legacy_id"],
+        fields: &[
+            ("guild_id", Snowflake),
+            ("legacy_id", Bigint),
+            ("channel_id", Snowflake),
+            ("enabled", Boolean),
+            ("legacy_enabled", Boolean),
+            ("legacy_game_key", Text),
+            ("settings", JsonObject),
+            ("include_terms", TextArray),
+            ("exclude_terms", TextArray),
+            ("max_posts_per_poll", TinyUnsigned),
+            ("legacy_created_at", Timestamp),
+            ("updated_at", Timestamp),
+        ],
+    },
+    Dataset {
+        source: "arpg_network_sources",
+        target: "noctis_network_sources",
+        query: "SELECT CAST(s.id AS CHAR) AS legacy_id, CAST(m.guild_id AS CHAR) AS guild_id,
+                       CAST(s.monitor_id AS CHAR) AS monitor_id, s.source_type AS source_type,
+                       s.source AS source, s.source_label AS source_label,
+                       s.relevance_mode AS relevance_mode, CAST(s.enabled AS CHAR) AS enabled,
+                       CAST(s.initialized_at AS CHAR) AS initialized_at,
+                       CAST(s.initialization_started_at AS CHAR) AS initialization_started_at,
+                       CAST(s.initialization_lease_expires_at AS CHAR) AS initialization_lease_expires_at,
+                       CAST(s.last_success_at AS CHAR) AS last_success_at,
+                       CAST(s.last_error_at AS CHAR) AS last_error_at,
+                       CAST(s.next_attempt_at AS CHAR) AS next_attempt_at,
+                       CAST(s.consecutive_failures AS CHAR) AS consecutive_failures,
+                       CAST(s.created_at AS CHAR) AS created_at,
+                       CAST(s.updated_at AS CHAR) AS updated_at
+                FROM arpg_network_sources s LEFT JOIN arpg_network_monitors m ON m.id = s.monitor_id
+                ORDER BY s.id LIMIT ? OFFSET ?",
+        keys: &["legacy_id"],
+        fields: &[
+            ("legacy_id", Bigint),
+            ("guild_id", Snowflake),
+            ("monitor_id", Bigint),
+            ("source_type", Text),
+            ("source", Text),
+            ("source_label", Text),
+            ("relevance_mode", Text),
+            ("enabled", Boolean),
+            ("initialized_at", OptionalTimestamp),
+            ("initialization_started_at", OptionalTimestamp),
+            ("initialization_lease_expires_at", OptionalTimestamp),
+            ("last_success_at", OptionalTimestamp),
+            ("last_error_at", OptionalTimestamp),
+            ("next_attempt_at", OptionalTimestamp),
+            ("consecutive_failures", Integer),
+            ("created_at", Timestamp),
+            ("updated_at", Timestamp),
+        ],
+    },
+    Dataset {
+        source: "arpg_network_items",
+        target: "noctis_network_item_history",
+        query: "SELECT CAST(i.id AS CHAR) AS legacy_id, CAST(m.guild_id AS CHAR) AS guild_id,
+                       CAST(i.monitor_id AS CHAR) AS monitor_id, CAST(s.id AS CHAR) AS source_id,
+                       LOWER(HEX(i.item_key)) AS item_key, i.external_id AS external_id,
+                       i.title AS title, i.url AS url, i.author AS author,
+                       i.published_label AS published_label,
+                       CAST(i.published_at_epoch AS CHAR) AS published_at_epoch,
+                       CAST(i.published_earliest_epoch AS CHAR) AS published_earliest_epoch,
+                       i.state AS state, CAST(i.post_attempts AS CHAR) AS post_attempts,
+                       CAST(i.discord_message_id AS CHAR) AS discord_message_id,
+                       CAST(i.delivery_channel_id AS CHAR) AS delivery_channel_id,
+                       CAST(i.delivery_started_at AS CHAR) AS delivery_started_at,
+                       CAST(i.lease_expires_at AS CHAR) AS lease_expires_at,
+                       CAST(i.discovered_at AS CHAR) AS discovered_at,
+                       CAST(i.last_seen_at AS CHAR) AS last_seen_at,
+                       CAST(i.posted_at AS CHAR) AS posted_at, s.source_type AS hash_source_type
+                FROM arpg_network_items i LEFT JOIN arpg_network_monitors m ON m.id = i.monitor_id LEFT JOIN arpg_network_sources s ON s.id = i.source_id AND s.monitor_id = i.monitor_id
+                ORDER BY i.id LIMIT ? OFFSET ?",
+        keys: &["legacy_id"],
+        fields: &[
+            ("legacy_id", Bigint),
+            ("guild_id", Snowflake),
+            ("monitor_id", Bigint),
+            ("source_id", Bigint),
+            ("item_key", Digest),
+            ("external_id", Text),
+            ("title", Text),
+            ("url", Text),
+            ("author", OptionalText),
+            ("published_label", OptionalText),
+            ("published_at_epoch", OptionalBigint),
+            ("published_earliest_epoch", OptionalBigint),
+            ("state", Text),
+            ("post_attempts", TinyUnsigned),
+            ("discord_message_id", OptionalSnowflake),
+            ("delivery_channel_id", OptionalSnowflake),
+            ("delivery_started_at", OptionalTimestamp),
+            ("lease_expires_at", OptionalTimestamp),
+            ("discovered_at", Timestamp),
+            ("last_seen_at", Timestamp),
+            ("posted_at", OptionalTimestamp),
+        ],
+    },
+    Dataset {
+        source: "archived_messages",
+        target: "noctis_unscoped_archive",
+        query: "WITH policy AS (
+                    SELECT COALESCE(MAX(CAST(JSON_VALUE(payload, '$.archived_messages_days') AS SIGNED)), 0) AS days
+                    FROM scheduled_tasks WHERE task_type = 'data_retention' AND completed_at IS NULL AND failed_at IS NULL
+                ), candidates AS (
+                    SELECT a.*, CASE WHEN p.days > 0 THEN TIMESTAMPADD(DAY, p.days, a.created_at) END AS expires_at
+                    FROM archived_messages a CROSS JOIN policy p
+                    WHERE a.guild_id IS NULL
+                )
+                SELECT CAST(message_id AS CHAR) AS message_id, CAST(author_id AS CHAR) AS author_user_id,
+                       CAST(content AS BINARY) AS content, CAST(created_at AS CHAR) AS created_at,
+                       CAST(edited_at AS CHAR) AS edited_at, CAST(deleted_at AS CHAR) AS deleted_at,
+                       CAST(expires_at AS CHAR) AS expires_at
+                FROM candidates WHERE expires_at IS NULL OR expires_at > @noctis_replay_as_of
+                ORDER BY message_id LIMIT ? OFFSET ?",
+        keys: &["message_id"],
+        fields: &[
+            ("message_id", Snowflake),
+            ("author_user_id", Snowflake),
+            ("content", ArchiveBody),
+            ("created_at", Timestamp),
+            ("edited_at", OptionalTimestamp),
+            ("deleted_at", OptionalTimestamp),
+            ("expires_at", OptionalTimestamp),
+        ],
+    },
+];

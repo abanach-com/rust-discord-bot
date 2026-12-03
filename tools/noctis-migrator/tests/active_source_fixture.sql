@@ -1,4 +1,5 @@
--- Synthetic data for the typed active-domain mappings.
+-- Synthetic data for the typed active-domain mappings. The base fixture contains one guild.
+SET @fixture_guild_id = (SELECT guild_id FROM guilds);
 
 CREATE TABLE economy_wallets (
     guild_id BIGINT UNSIGNED NOT NULL,
@@ -29,12 +30,12 @@ CREATE TABLE reputation_events (
 
 -- This member has no XP row, but wallet and reputation data must still replay.
 INSERT INTO economy_wallets
-VALUES (18446744073709551615, 18446744073709551607, 130, 800,
+VALUES (@fixture_guild_id, 2109, 130, 800,
     '2025-01-02 12:34:56', '2025-01-03 12:34:56');
 INSERT INTO reputation
-VALUES (18446744073709551615, 18446744073709551607, 6, '2025-01-04 12:34:56');
+VALUES (@fixture_guild_id, 2109, 6, '2025-01-04 12:34:56');
 INSERT INTO reputation_events
-VALUES (18, 18446744073709551615, 18446744073709551604, 18446744073709551607,
+VALUES (18, @fixture_guild_id, 2112, 2109,
     'fixture-private-reputation-reason', '2025-01-04 12:34:56');
 
 CREATE TABLE arpg_steam_discord_monitors (
@@ -311,42 +312,42 @@ CREATE TABLE poe2_economy_meta (
 ) ENGINE=InnoDB;
 
 INSERT INTO guild_roles (guild_id, role_id, name, color, position, updated_at)
-VALUES (18446744073709551615, 18446744073709551605, 'Fixture role', 1122867, -1, '2025-01-02 12:34:56');
+VALUES (@fixture_guild_id, 2111, 'Fixture role', 1122867, -1, '2025-01-02 12:34:56');
 
 INSERT INTO guild_members (guild_id, user_id, nickname, joined_at, last_seen_at, left_at)
-VALUES (18446744073709551615, 18446744073709551607, 'Fixture member', '2025-01-02 12:34:56', '2025-01-02 12:34:56', NULL);
+VALUES (@fixture_guild_id, 2109, 'Fixture member', '2025-01-02 12:34:56', '2025-01-02 12:34:56', NULL);
 
 INSERT INTO guild_member_roles (guild_id, user_id, role_id)
-VALUES (18446744073709551615, 18446744073709551607, 18446744073709551605);
+VALUES (@fixture_guild_id, 2109, 2111);
 
 INSERT INTO guild_roster_sync (guild_id, status, last_synced_at, member_count, last_error, updated_at)
-VALUES (18446744073709551615, 'completed', '2025-01-02 12:34:56', 1, '', '2025-01-02 12:34:56');
+VALUES (@fixture_guild_id, 'completed', '2025-01-02 12:34:56', 1, '', '2025-01-02 12:34:56');
 
 INSERT INTO lfg_requests (id, guild_id, requester_id, activity, note, channel_id, message_id, status, created_at, closed_at)
-VALUES (151, 18446744073709551615, 18446744073709551607, 'Fixture campaign', NULL, NULL, NULL, 'closed', '2025-01-02 12:34:56', '2025-01-02 12:34:56');
+VALUES (151, @fixture_guild_id, 2109, 'Fixture campaign', NULL, NULL, NULL, 'closed', '2025-01-02 12:34:56', '2025-01-02 12:34:56');
 
 INSERT INTO lfg_claims (request_id, user_id, claimed_at)
-VALUES (151, 18446744073709551607, '2025-01-02 12:34:56');
+VALUES (151, 2109, '2025-01-02 12:34:56');
 
 INSERT INTO temp_voice_creators (id, guild_id, creator_channel_id, category_id, interface_channel_id, default_name, default_user_limit, ownerless, delete_delay_seconds, enabled)
-VALUES (27, 18446744073709551615, 18446744073709551608, NULL, 18446744073709551603, 'Room {user}', 4, 0, 120, 1);
+VALUES (27, @fixture_guild_id, 2108, NULL, 2113, 'Room {user}', 4, 0, 120, 1);
 
 INSERT INTO temp_voice_channels (channel_id, guild_id, creator_id, owner_id, name, user_limit, privacy_mode, created_at, last_empty_at, waiting_room)
-VALUES (18446744073709551603, 18446744073709551615, 27, 18446744073709551607, 'Fixture room', 4, 'locked', '2025-01-02 12:34:56', '2025-01-02 12:34:56', 0);
+VALUES (2113, @fixture_guild_id, 27, 2109, 'Fixture room', 4, 'locked', '2025-01-02 12:34:56', '2025-01-02 12:34:56', 0);
 
 INSERT INTO temp_voice_user_profiles (guild_id, creator_id, user_id, channel_name, channel_status, updated_at)
-VALUES (18446744073709551615, 27, 18446744073709551607, 'Fixture profile', 'Ready', '2025-01-02 12:34:56');
+VALUES (@fixture_guild_id, 27, 2109, 'Fixture profile', 'Ready', '2025-01-02 12:34:56');
 
 INSERT INTO temp_voice_interface_messages (guild_id, channel_id, message_id, posted_by, created_at, updated_at)
-VALUES (18446744073709551615, 18446744073709551603, 18446744073709551606, 18446744073709551607, '2025-01-02 12:34:56', '2025-01-02 12:34:56');
+VALUES (@fixture_guild_id, 2113, 2110, 2109, '2025-01-02 12:34:56', '2025-01-02 12:34:56');
 
 INSERT INTO arpg_steam_league_memory (season_id, observed_at, player_count, measurement_kind, source, source_url, note, created_at, updated_at)
 VALUES (17, NULL, NULL, 'unavailable', 'fixture', 'https://example.invalid/fixture', 'Fixture note', '2025-01-02 12:34:56.123456', '2025-01-02 12:34:56.123456');
 
 INSERT INTO arpg_steam_discord_monitors (id, guild_id, game_id, channel_id, display_name, enabled,
     panel_message_id, last_panel_at, last_success_at, consecutive_failures, last_error, created_at, updated_at)
-VALUES (42, 18446744073709551615, 41, 18446744073709551604, 'Fixture panel', 1,
-    18446744073709551602, '2025-01-02 12:34:56', '2025-01-02 12:34:56', 0, '',
+VALUES (42, @fixture_guild_id, 41, 2112, 'Fixture panel', 1,
+    2114, '2025-01-02 12:34:56', '2025-01-02 12:34:56', 0, '',
     '2025-01-02 12:34:56.123456', '2025-01-02 12:34:56.123456');
 
 INSERT INTO arpg_steam_player_aggregates (game_id, source, granularity, period_start, period_end, average_players, peak_players, source_url, retrieved_at, source_snapshot_sha256, dataset_sha256, created_at)

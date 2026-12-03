@@ -1,10 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use rusty_discord_bot::integrations::credentials::CredentialCrypto;
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 use sqlx::{Row, mysql::MySqlRow};
 
 mod active;
 mod global;
+mod logging;
+mod network;
 mod poe2;
 mod schedules;
 
@@ -42,6 +45,9 @@ enum Kind {
     OptionalUnsigned,
     PobShare,
     PobSummary,
+    TextArray,
+    Digest,
+    ArchiveBody,
 }
 use Kind::*;
 
@@ -61,6 +67,8 @@ pub(crate) fn mappings() -> impl Iterator<Item = Dataset> {
         .chain(global::DATASETS)
         .chain(poe2::DATASETS)
         .chain([&schedules::DATASET])
+        .chain(network::DATASETS)
+        .chain(logging::DATASETS)
         .copied()
 }
 
@@ -363,6 +371,11 @@ pub(crate) struct DeferredSource {
 
 pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
     DeferredSource {
+        table: "archived_messages",
+        count: "SELECT COUNT(*) FROM archived_messages WHERE guild_id IS NOT NULL",
+        reason: "guild archives still require a combined media and subject-attribution replay",
+    },
+    DeferredSource {
         table: "scheduled_tasks",
         count: schedules::COUNT_UNSUPPORTED,
         reason: "pending jobs need a runtime handoff or trusted subject attribution",
@@ -410,7 +423,7 @@ impl Dataset {
                 continue;
             }
             let value = match kind {
-                Credential | PobShare => row
+                Credential | PobShare | ArchiveBody => row
                     .try_get::<Option<Vec<u8>>, _>(name)
                     .map_err(|_| bad_field(name))?
                     .map(String::from_utf8)
@@ -422,6 +435,27 @@ impl Dataset {
             };
             let value = normalize_source(value, kind).map_err(|_| bad_field(name))?;
             record.insert(name.to_owned(), value);
+        }
+        if self.target == "noctis_network_item_history" {
+            let source: String = row
+                .try_get("hash_source_type")
+                .map_err(|_| bad_field("item_key"))?;
+            let external = record["external_id"]
+                .as_str()
+                .context("invalid news identity")?;
+            let url = record["url"].as_str().context("invalid news identity")?;
+            // Match the source and M-05 identity: provider, LF, and external ID or URL.
+            let identity = if external.is_empty() { url } else { external };
+            let mut hash = Sha256::new();
+            hash.update(source.as_bytes());
+            hash.update(b"\n");
+            hash.update(identity.as_bytes());
+            let key = hash.finalize();
+            let expected = format!("\\x{}", sha_hex(&key));
+            ensure!(
+                record["item_key"] == expected,
+                "legacy monitor item hash does not match"
+            );
         }
         if self.target == "voice_affinity" {
             ensure!(
@@ -441,6 +475,7 @@ impl Dataset {
                 "waiting room needs a runtime mapping"
             );
         }
+        logging::project(self.source, &mut record)?;
         Ok(record)
     }
 
@@ -558,7 +593,7 @@ impl Dataset {
         transform: impl Fn(&str, &str, &str, &'static str, &str) -> Result<String>,
     ) -> Result<Record> {
         for &(field, kind) in self.fields {
-            if !matches!(kind, Credential | PobShare) || row[field].is_null() {
+            if !matches!(kind, Credential | PobShare | ArchiveBody) || row[field].is_null() {
                 continue;
             }
             let value = row[field].as_str().context("invalid credential field")?;
@@ -569,6 +604,20 @@ impl Dataset {
                     .context("invalid PoB build identifier")?;
                 transform(
                     "global-pob-account",
+                    self.target,
+                    &format!("{owner}:{id}"),
+                    field,
+                    value,
+                )?
+            } else if matches!(kind, ArchiveBody) {
+                let owner = row["author_user_id"]
+                    .as_str()
+                    .context("invalid archive owner")?;
+                let id = row["message_id"]
+                    .as_str()
+                    .context("invalid archive message")?;
+                transform(
+                    "global-archive-author",
                     self.target,
                     &format!("{owner}:{id}"),
                     field,
@@ -587,6 +636,15 @@ impl Dataset {
         }
         Ok(row)
     }
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("write hexadecimal into a string");
+    }
+    hex
 }
 
 fn bad_field(field: &str) -> anyhow::Error {
@@ -615,9 +673,9 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
     match kind {
         Snowflake | OptionalSnowflake => {
             ensure!(
-                (15..=22).contains(&value.len())
-                    && value.bytes().all(|byte| byte.is_ascii_digit())
-                    && value.parse::<u64>().is_ok_and(|id| id > 0),
+                value
+                    .parse::<u64>()
+                    .is_ok_and(|id| id > 0 && id.to_string() == value),
                 "invalid snowflake"
             );
             Ok(Value::String(value))
@@ -702,7 +760,22 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
                 .map(|id| normalize_source(Some(id), Snowflake))
                 .collect()
         }
-        Text | OptionalText => Ok(Value::String(value)),
+        TextArray => {
+            let words: Vec<String> = serde_json::from_str(&value)?;
+            ensure!(
+                words.iter().all(|word| !word.contains('\0')),
+                "invalid text array"
+            );
+            Ok(Value::from(words))
+        }
+        Digest => {
+            ensure!(
+                value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "invalid digest"
+            );
+            Ok(Value::String(format!("\\x{}", value.to_ascii_lowercase())))
+        }
+        Text | OptionalText | ArchiveBody => Ok(Value::String(value)),
         NativeFloat | OptionalNativeFloat => {
             anyhow::bail!("native doubles must use the wire value")
         }

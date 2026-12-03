@@ -76,28 +76,28 @@ CREATE TABLE pob_storage_usage (
 ) ENGINE=InnoDB;
 
 INSERT INTO users VALUES
-    (900000000000001111, 'fixture-global-owner', NULL, NULL, 0, '2025-01-02 12:00:00', '2025-01-03 12:00:00'),
-    (900000000000001112, NULL, 'Fixture global label', NULL, 0, '2025-01-02 12:00:00', '2025-01-03 12:00:00');
+    (1111, 'fixture-global-owner', NULL, NULL, 0, '2025-01-02 12:00:00', '2025-01-03 12:00:00'),
+    (1112, NULL, 'Fixture global label', NULL, 0, '2025-01-02 12:00:00', '2025-01-03 12:00:00');
 
 INSERT INTO daily_blessing_messages VALUES
     (1, 'Synthetic rotation message', 1, 17, '2025-01-03 12:00:00', '2025-01-02 12:00:00');
 
 INSERT INTO daily_blessing_recipients VALUES
-    (900000000000001111, 8, '2025-01-03 12:00:00'),
-    (900000000000001112, 2, NULL);
+    (1111, 8, '2025-01-03 12:00:00'),
+    (1112, 2, NULL);
 
 INSERT INTO pob_builds VALUES
-    (1, 900000000000001111, 'Fixture private', 'synthetic-private-code', 'owner notes',
+    (1, 1111, 'Fixture private', 'synthetic-private-code', 'owner notes',
      '2025-01-02 12:00:00', '2025-01-03 12:00:00', 'private', 'poe2', REPEAT('a', 32), 11, 1, 100, NULL, NULL, NULL, 1),
-    (2, 900000000000001112, 'Fixture public', 'synthetic-public-code', 'a public note',
-     '2025-01-02 12:00:00', '2025-01-03 12:00:00', 'public', 'poe1', REPEAT('b', 32), 12, 1, 100, 1, 11, 900000000000001111, 0);
+    (2, 1112, 'Fixture public', 'synthetic-public-code', 'a public note',
+     '2025-01-02 12:00:00', '2025-01-03 12:00:00', 'public', 'poe1', REPEAT('b', 32), 12, 1, 100, 1, 11, 1111, 0);
 
 INSERT INTO pob_build_versions VALUES
-    (11, 1, 1, 'synthetic-private-code', '', 900000000000001111, 'owner', NULL, '', '2025-01-03 12:00:00'),
-    (12, 2, 1, 'synthetic-public-code', '{"tree":[]}', 900000000000001111, 'merge', 35, 'author notes', '2025-01-03 12:00:00');
+    (11, 1, 1, 'synthetic-private-code', '', 1111, 'owner', NULL, '', '2025-01-03 12:00:00'),
+    (12, 2, 1, 'synthetic-public-code', '{"tree":[]}', 1111, 'merge', 35, 'author notes', '2025-01-03 12:00:00');
 
 INSERT INTO pob_storage_usage VALUES
-    (900000000000001111, 1, 100, 18446744073709551615, 0, 0, 0, 0, 0, 0, 10000, 100, 100, 100, 100, '2025-01-03 12:00:00');
+    (1111, 1, 100, CAST(-1 AS UNSIGNED), 0, 0, 0, 0, 0, 0, 10000, 100, 100, 100, 100, '2025-01-03 12:00:00');
 
 
 INSERT INTO scheduled_tasks (id, task_type, payload, run_at) VALUES

@@ -1,12 +1,12 @@
 MariaDB source,Disposition,PostgreSQL candidate,Mapping or unresolved requirement
 archived_attachments,deferred,archived_attachments,"Verify local asset inventory, retention and deletion of copied media."
-archived_messages,deferred,archived_messages,Reconcile nullable authors and archive retention before importing message bodies.
+archived_messages,import,noctis_unscoped_archive,Imports retained unscoped messages. Guild archive rows remain a blocking residual.
 arpg_api_clients,deferred,arpg_api_clients,"Preserve only verified hashes and reconcile scopes, expiry and revocation."
 arpg_api_tokens,deferred,arpg_api_tokens,"Preserve only verified hashes and reconcile scopes, expiry and revocation."
 arpg_games,import,arpg_games,"Preserve slug, source ID, public settings and timestamps."
-arpg_network_items,deferred,arpg_network_items,Preserve the legacy monitor-scoped binary deduplication key and delivery state before enabling posters.
-arpg_network_monitors,deferred,arpg_network_monitors,Preserve delivery configuration and keep posting disabled until deduplication state is migrated.
-arpg_network_sources,deferred,arpg_network_sources,Reconcile monitor/game ownership and source watermark semantics.
+arpg_network_items,import,noctis_network_item_history / arpg_monitor_seen_items,Preserves verified monitor-scoped hashes and inert legacy delivery state.
+arpg_network_monitors,import,arpg_network_monitors,Preserves typed options with runtime delivery disabled until routing parity.
+arpg_network_sources,import,noctis_network_sources / arpg_monitor_source_cursors,Preserves source keys and seeds compatible initialized Steam cursors.
 arpg_news,deferred,arpg_news,Reconcile source game and provider keys and verify the destination consumer.
 arpg_seasons,import,arpg_seasons,Resolve legacy game ID to slug and preserve season metadata and dates.
 arpg_steam_discord_monitors,import,arpg_steam_discord_monitors,Preserve the game relation and legacy panel in its original voice channel. Verify Discord application ownership before activation.
@@ -73,10 +73,10 @@ level_rewards,import,level_rewards,Retain the role tiers and previous-role remov
 leveling_settings,deferred,guild_module_settings,"Review source fields, destination behavior, retention and subject attribution before mapping."
 lfg_claims,import,carry_lfg_claims,Resolve the guild through the request and verify its parent foreign key.
 lfg_requests,import,carry_lfg_requests,"Preserve legacy activity, open and closed states, and nullable Discord references."
-logging_channel_state,deferred,logging_channel_state,Normalize legacy payload JSON against the runtime diff contract.
-logging_guild_state,deferred,logging_guild_state,Normalize legacy payload JSON against the runtime diff contract.
-logging_member_state,deferred,logging_member_state,Normalize legacy JSON to the runtime diff contract and keep unrelated identities out of user exports.
-logging_role_state,deferred,logging_role_state,Normalize legacy payload JSON against the runtime diff contract.
+logging_channel_state,import,logging_channel_state,Typed snapshot of fields read by the M-05 change logger.
+logging_guild_state,import,logging_guild_state,Typed snapshot of fields read by the M-05 change logger.
+logging_member_state,import,logging_member_state,Typed snapshot of fields read by the M-05 change logger.
+logging_role_state,import,logging_role_state,Typed snapshot of fields read by the M-05 change logger.
 logging_settings,deferred,logging_settings,Normalize legacy payload JSON against the runtime diff contract.
 managed_roles,deferred,,"Review source fields, destination behavior, retention and subject attribution before mapping."
 member_links,deferred,game_account_links,Reconcile verification and account ownership for provider identities.

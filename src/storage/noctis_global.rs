@@ -144,6 +144,9 @@ impl Storage {
                            AND (b.user_id = $1 OR (b.visibility = 'public' AND author_id = $1)))"
                         .to_owned()
                 }
+                "noctis_unscoped_archive" => {
+                    "author_user_id = $1 AND (expires_at IS NULL OR expires_at > NOW())".to_owned()
+                }
                 _ => rule
                     .delete_fields
                     .iter()

@@ -1,14 +1,15 @@
 # Noctis migrator
 
-This ETL slice maps 46 MariaDB tables to 46 PostgreSQL destinations.
+This ETL slice defines 54 direct MariaDB-to-PostgreSQL projections.
 The [source coverage matrix](source-coverage.csv) lists every base table
 from the deployed MariaDB catalog observed on 2026-12-02 and identifies
 the destination or outstanding mapping. Read-only catalog and aggregate
 checks found 162 InnoDB tables, including 84 containing rows. Of those,
-44 have data mappings, one supplies 10 recurring schedule records, three
-are explicitly excluded, and 36 have deferred data. A staged schedule
-does not activate its worker. Empty deferred tables are checked again at
-runtime. Apply remains blocked while any deferred data exists.
+51 have complete data mappings, one supplies 10 recurring schedule records,
+one is partially mapped (the author-scoped archive), three are explicitly
+excluded, and 28 have fully deferred data. The guild-scoped archive rows
+also block apply. A staged schedule has no runtime effect. Empty deferred
+tables are checked again at runtime.
 
 The local source snapshot declares 84 table names across its schema and
 migrations. Of those, 83 exist on the deployed schema and
@@ -32,8 +33,11 @@ the import gate.
 | Global accounts, PoB and Daily Blessing | `noctis_global_*` | Preserve native global scope, build history, original visibility, and aggregate usage without adding guild IDs or fabricating deliveries. |
 | PoE2 affix tiers and market quotes | `noctis_poe2_affix_tiers`, `noctis_poe2_economy_quotes` | Preserve category and group tier identity, original keys, and independent league and currency identities. Compare market floats from the MariaDB wire values. |
 | `scheduled_tasks` | `noctis_recurring_schedules` | Stage the 10 known recurring kinds with their original next-run timestamp, retry counters and typed parameters. Idle stage has no external effects. |
+| Network monitors, sources and items | `arpg_network_monitors`, typed history and M-05 monitor tables | Preserve independent monitor scope, compare legacy binary SHA-256 identities, derive supported Steam cursors and seed seen keys across all historical delivery states. |
+| Logging snapshots | `logging_*_state` | Preserve the normalized fields read by M-05 change comparisons, including canonical permission masks and sorted role IDs. |
+| Unscoped archive messages | `noctis_unscoped_archive` | Author-only export and deletion with original retention and account-bound encryption. Guild archive rows remain deferred. |
 
-PostgreSQL migrations 0078–0083 preserve source metadata and nullability
+PostgreSQL migrations 0078–0083 and 0085 preserve source metadata and nullability
 while retaining the checksums of migrations 0070–0077. Imported guild
 prefix metadata does not enable command routing. Enabling M-02 routing
 requires a reviewed mapping of legacy enablement into the existing
@@ -81,9 +85,38 @@ of an activated recurring schedule also rejects apply. Activate a worker
 only after halting the source scheduler and finishing verification under
 the import advisory lock. Revoke the importer before any live writes.
 
+### Network and archive cutover
+
+Import network monitors disabled and preserve the source enable flag,
+filters and posting limit. The current #439 Steam worker selects by
+game and does not apply the original monitor-specific provider or filter
+rules. Do not enable the imported monitors until the consumer respects
+those boundaries and the original Discord destination is verified.
+Use migration 0090 for the native monitor cursor and seen-key tables.
+The standalone fixture reproduces these two relations and can apply
+the exact 0090 SQL via `NOCTIS_FIXTURE_M05_MIGRATION`.
+
+The monitor ledger marks historic items as seen, including pending and
+ambiguous deliveries. It never schedules a resend. Original delivery
+state and lease timing remain diagnostic facts. Claim tokens and free-form
+error text are not copied. Reddit and YouTube sources remain inert.
+A Steam source must match the game's App ID. When a historical Steam
+identity is not a decimal GID, #439 establishes a fresh publication-free
+baseline rather than resuming from the legacy RSS cursor.
+
+Unscoped archive import derives the deadline from original creation time
+and the legacy retention task's `archived_messages_days` setting.
+A missing or nonpositive value means no time-based expiry in Noctis.
+Expired records are left outside the import. The export path requires a
+verified session and returns only the account's own body and dates.
+Quoted/embedded material and reply or channel references stay outside
+this projection. Wire `Storage::expire_noctis_unscoped_archive`
+into the retention worker before activation. Export always filters expired
+rows even before physical cleanup.
+
 ## Run locally
 
-Apply the application's SQLx migrations through 0083 to an isolated
+Apply the application's SQLx migrations through 0083 plus 0085 to an isolated
 PostgreSQL database first. Set these environment variables for the CLI
 process.
 
@@ -141,9 +174,9 @@ cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --includ
 ```
 
 In the MariaDB 11.8.10 and PostgreSQL 18.6 rehearsal, the first application
-wrote 1,062 rows across 46 destinations. The second application wrote zero
+wrote 1,083 rows across 54 direct projections and three M-05 tables. The second application wrote zero
 destination rows and retained the webhook and PoB ciphertext. Verification
-matched counts and checksums for all 46 destinations and rejected a
+matched counts and checksums for all 54 projections and checked the three M-05 tables and rejected a
 deliberately modified target row. The fixture checks private and public
 PoB access, wrong-key rejection, global export and erasure after leaving
 all guilds, and durable import sealing. Ten recurring rows are staged.
