@@ -844,12 +844,28 @@ impl PostgresStore {
                 >= SignedDuration::from_secs(i64::from(cooldown_seconds))
         });
 
-        let awarded = if eligible { amount.max(0) } else { 0 };
+        let noctis = super::community_progression::enabled_for_guild(guild_id);
+        let mut awarded = if eligible { amount.max(0) } else { 0 };
+        if awarded != 0 && noctis {
+            awarded = super::community_progression::boosted_amount(
+                &mut transaction,
+                guild_id,
+                "text",
+                awarded,
+            )
+            .await?;
+        }
 
         if awarded > 0 {
             profile.xp = profile.xp.saturating_add(awarded);
 
-            profile.level = level_for_xp(profile.xp);
+            profile.level = if noctis
+                && super::community_progression::cubic_enabled(&mut *transaction, guild_id).await?
+            {
+                super::community_progression::cubic_level(profile.xp)
+            } else {
+                level_for_xp(profile.xp)
+            };
 
             profile.last_xp_at = Some(now);
         }
@@ -858,11 +874,7 @@ impl PostgresStore {
 
         write_profile(&mut transaction, &profile).await?;
 
-        if super::community_progression::enabled()
-            && std::env::var("DISCORD_DEV_GUILD_ID")
-                .ok()
-                .is_none_or(|dev_guild| dev_guild == guild_id)
-        {
+        if noctis {
             super::community_progression::record_text_award(
                 &mut transaction,
                 guild_id,

@@ -66,3 +66,36 @@ test environment variable `M05_TEST_DATABASE_URL` at the fixture and run
 must be reset between runs. The tests cover the same SQL used by runtime
 workers and do not call Discord. A two-bot rehearsal still needs to check live
 Discord permissions, the voice gateway, control panels and delivery.
+
+## Follow-up after #428
+
+The existing integration and import PRs stay separate. Runtime migration 0090
+can run on either branch before M-03 and introduces a local sequence plus
+guild-scoped configuration and monitor state. The community runtime remains
+opt-in, and user records continue to use tables and privacy rules owned by M-03.
+The sequence allocates negative IDs for new entries whose original Noctis IDs
+were positive. Never rerun source imports over live writable state.
+
+| Workflow | Attempted parity and remaining differences |
+| --- | --- |
+| TempVoice ACL and waiting | Room controls restore public, locked and hidden access, add or clear trusted and blocked members, toggle a waiting channel and approve a waiting member. User overrides beat role overrides, role denial wins among matching roles, and the default manager/moderator checks mirror `data/scripts/tempvoice/permissions.lua`. A moderator can block or clear a block by default. A support role carries no rights. Configured overwrites for the room are reconciled on the verified Discord channel and retried with backoff. Postgres 0080 creator delay and saved creator associations remain usable. Ownership transfer, full modal suite, per-creator status editing and migration of old policies still need work. |
+| XP and tiers | Enabled overlapping text and voice windows apply the highest percent, following `039_xp_events.sql` and the Noctis scheduler. The target uses `noctis_xp_boost_windows` because `xp_events` already contains personal award records. Imported `level_rewards.remove_previous` removes lower configured roles only after permitted grants, with role hierarchy and permission checks. Enable `noctis_xp_curve` in Progression to display and award cubic levels. Other Progression guilds keep the default curve. Admin XP adjustments and all voice-affinity scheduling handoffs still need consolidation. |
+| Wallet, bank and reputation | `/bank deposit` and `/bank withdraw` move a specific amount or the entire available balance and atomically append the ledger. `/balance` reports the caller's bank. `/rep` uses the Noctis per-giver/per-recipient cooldown and records the reason when the 0080 schema is installed. `/rephistory` shows the caller's received entries. Use `/leaderboard reputation` for the ranking. The legacy prefix aliases, economy summary, combined leaderboard, robbery and coinflip remain open. |
+| Existing Modmail cases | Set `compatibility_enabled` on currently approved `modmail_settings.config` with a verified staff parent. Plain DMs resume a uniquely matching open case. Explicit `!modmail <guild> <thread> <message>` selects an open case belonging to the caller. Staff replies and close run in the current private thread with Manage Threads on the parent. Invalid or public imported channels require remapping. The M-02 path still owns opening new cases, and the imported bridge still needs the legacy case ETL and retention handoff. |
+| Monitor import | A Steam news checkpoint now belongs to the monitor and source, with SHA-256 deduplication scoped to a monitor. An uninitialized pair always establishes a silent baseline. The importer may carry explicit `initialized_at` and `watermark_at` with the original keys into 0090. Existing Steam panels are edited only if owned by the active bot. `replace_imported_panel=true` permits replacing an unavailable or foreign-authored panel in the verified destination. Network retries after ambiguous Discord delivery still favor preventing reposts. Timeline, chart/rollups and other providers remain open. |
+
+TempVoice reads the optional waiting-channel string `waiting_room_channel_id`
+from the guild module or creator config. It accepts a typed `permission_state`
+when present and writes the same enum under the existing permissions JSON.
+Staff-role scope can come from the imported column or the guild setting
+`staff_role_scopes` keyed by textual role ID. The remaining M-03 mapping work
+includes those ACLs and policies, XP windows, Modmail tables and per-monitor
+Steam news state. Apply the mapping and test imported ID ownership before any
+Discord rehearsal. Global Blessing, attachments, complete logging and
+remaining community workflows from the original parity list are still open.
+
+For the follow-up database suite, use the loopback fixture instructions above
+and apply the complete M-03 migrations through 0080 followed by migration 0090.
+The fixture checks lock contention in the bank and reputation paths, the XP
+scope and maximum rule, room permissions loaded from imported rows, Modmail
+case selection and transcript rows, and news replay across monitor scopes.

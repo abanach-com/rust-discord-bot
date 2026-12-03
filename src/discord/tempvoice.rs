@@ -1,16 +1,16 @@
 use anyhow::{Result, ensure};
 use serenity::all::{
-    ChannelType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
-    CreateButton, CreateChannel, CreateInteractionResponse, CreateInteractionResponseMessage,
-    CreateMessage, EditChannel, EditMember, GuildId, PermissionOverwrite, PermissionOverwriteType,
+    ChannelType, ComponentInteraction, Context, CreateAllowedMentions, CreateChannel,
+    CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, EditChannel,
+    EditInteractionResponse, EditMember, GuildId, PermissionOverwrite, PermissionOverwriteType,
     Permissions, UserId, VoiceState,
 };
 use sqlx::PgPool;
 
 use super::noctis_community::{discord_channel, guilds, snowflake};
 
-const SAVE: &str = "noctis:tempvoice:save";
-const INFO: &str = "noctis:tempvoice:info";
+pub(super) const SAVE: &str = "noctis:tempvoice:save";
+pub(super) const INFO: &str = "noctis:tempvoice:info";
 
 #[derive(sqlx::FromRow)]
 struct Creator {
@@ -27,7 +27,12 @@ async fn load_creator(
     user_id: &str,
 ) -> Result<Option<Creator>> {
     Ok(sqlx::query_as(
-        "SELECT c.category_id, c.config, p.name AS default_name, p.status AS default_status
+        "SELECT c.category_id, c.config,
+            COALESCE(p.preferences->'creator_names'->>c.channel_id,
+                CASE WHEN COALESCE(to_jsonb(p)->>'legacy_creator_channel_id', c.channel_id) = c.channel_id
+                     THEN p.name END) AS default_name,
+            CASE WHEN COALESCE(to_jsonb(p)->>'legacy_creator_channel_id', c.channel_id) = c.channel_id
+                 THEN p.status END AS default_status
          FROM temp_voice_creators c
          LEFT JOIN temp_voice_user_profiles p ON p.guild_id = c.guild_id AND p.user_id = $3
          WHERE c.guild_id = $1 AND c.channel_id = $2 AND c.enabled",
@@ -56,7 +61,7 @@ fn room_name(profile: Option<&str>, template: Option<&str>, username: &str) -> S
         .to_owned()
 }
 
-fn owner_permissions(native: bool) -> Permissions {
+pub(super) fn owner_permissions(native: bool) -> Permissions {
     let base = Permissions::VIEW_CHANNEL | Permissions::CONNECT | Permissions::SPEAK;
     if native {
         base | Permissions::MANAGE_CHANNELS
@@ -74,6 +79,11 @@ pub(super) async fn voice_changed(
     let Some(creator_id) = event.channel_id else {
         return Ok(());
     };
+    if super::tempvoice_acl::redirect_uninvited(ctx, pool, guild_id, creator_id, event.user_id)
+        .await?
+    {
+        return Ok(());
+    }
     let guild = guild_id.to_string();
     let user = event.user_id.to_string();
     let creator_key = creator_id.to_string();
@@ -241,17 +251,14 @@ pub(super) async fn voice_changed(
         .as_bool()
         .unwrap_or(true)
     {
-        let buttons = CreateActionRow::Buttons(vec![
-            CreateButton::new(SAVE).label("Save room name"),
-            CreateButton::new(INFO).label("Room info"),
-        ]);
+        let controls = super::tempvoice_acl::controls();
         if let Err(error) = room
             .id
             .send_message(
                 &ctx.http,
                 CreateMessage::new()
                     .content("Temporary voice room")
-                    .components(vec![buttons])
+                    .components(controls)
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
             .await
@@ -278,7 +285,8 @@ fn still_in_creator(
 }
 
 pub(super) fn handles_component(component: &ComponentInteraction) -> bool {
-    matches!(component.data.custom_id.as_str(), SAVE | INFO)
+    let id = component.data.custom_id.as_str();
+    matches!(id, SAVE | INFO) || super::tempvoice_acl::handles(id)
 }
 
 pub(super) async fn component(
@@ -291,6 +299,32 @@ pub(super) async fn component(
     };
     // Only controls from our own messages can dispatch a room operation.
     if interaction.message.author.id != ctx.cache.current_user().id {
+        return Ok(());
+    }
+    if super::tempvoice_acl::handles(&interaction.data.custom_id) {
+        interaction
+            .create_response(
+                &ctx.http,
+                CreateInteractionResponse::Defer(
+                    CreateInteractionResponseMessage::new().ephemeral(true),
+                ),
+            )
+            .await?;
+        let response = match super::tempvoice_acl::change(ctx, pool, guild, interaction).await {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(%error, "TempVoice access change or Discord reconciliation failed");
+                "The operation could not be completed. Check the room configuration before trying again."
+            }
+        };
+        interaction
+            .edit_response(
+                &ctx.http,
+                EditInteractionResponse::new()
+                    .content(response)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await?;
         return Ok(());
     }
     let user = interaction.user.id.to_string();
@@ -311,10 +345,15 @@ pub(super) async fn component(
                 "TempVoice room is not a voice channel"
             );
             let saved = sqlx::query(
-                "INSERT INTO temp_voice_user_profiles (guild_id, user_id, name)
-                 SELECT guild_id, owner_user_id, $4 FROM temp_voice_channels
-                 WHERE guild_id = $1 AND channel_id = $2 AND owner_user_id = $3
-                 ON CONFLICT (guild_id, user_id) DO UPDATE SET name = EXCLUDED.name, updated_at = NOW()",
+                "INSERT INTO temp_voice_user_profiles (guild_id, user_id, preferences)
+                 SELECT guild_id, owner_user_id, jsonb_build_object('creator_names',
+                        jsonb_build_object(creator_channel_id, $4::TEXT))
+                 FROM temp_voice_channels WHERE guild_id = $1 AND channel_id = $2 AND owner_user_id = $3
+                 ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                    preferences = jsonb_set(temp_voice_user_profiles.preferences, '{creator_names}',
+                        COALESCE(temp_voice_user_profiles.preferences->'creator_names', '{}'::JSONB)
+                        || (EXCLUDED.preferences->'creator_names'), true),
+                    updated_at = NOW()",
             )
             .bind(&guild)
             .bind(&channel)
@@ -361,9 +400,12 @@ pub(super) async fn cleanup(ctx: &Context, pool: &PgPool, scope: Option<GuildId>
             None => continue,
         };
         sqlx::query(
-            "UPDATE temp_voice_channels SET expires_at = CASE WHEN channel_id = ANY($2) THEN NULL
-                ELSE NOW() + INTERVAL '10 minutes' END
-             WHERE guild_id = $1 AND ((channel_id = ANY($2)) = (expires_at IS NOT NULL))",
+            "UPDATE temp_voice_channels r SET expires_at = CASE WHEN r.channel_id = ANY($2) THEN NULL
+                ELSE NOW() + make_interval(secs => LEAST(86400, GREATEST(15,
+                   COALESCE((to_jsonb(c)->>'delete_delay_seconds')::BIGINT, 600)))) END
+             FROM temp_voice_creators c
+             WHERE r.guild_id = $1 AND c.guild_id = r.guild_id AND c.channel_id = r.creator_channel_id
+               AND ((r.channel_id = ANY($2)) = (r.expires_at IS NOT NULL))",
         )
         .bind(&guild_key)
         .bind(&occupied)

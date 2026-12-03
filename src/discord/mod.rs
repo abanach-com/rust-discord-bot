@@ -17,6 +17,8 @@ pub use handler::Handler;
 pub mod moderation_cases;
 pub mod music;
 pub(crate) mod noctis_community;
+mod noctis_modmail;
+mod noctis_tiers;
 mod noctis_xp;
 mod probot_log;
 pub mod progression;
@@ -28,6 +30,7 @@ pub mod sticky;
 pub use sticky::{StickyCoordinator, StickyRefresh};
 pub mod tags;
 mod tempvoice;
+mod tempvoice_acl;
 pub mod tickets;
 
 /// Validates whether a Discord channel type can accept direct text message creation.
