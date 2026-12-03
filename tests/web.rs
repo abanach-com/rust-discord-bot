@@ -21344,8 +21344,7 @@ async fn marketplace_release_limits_and_pagination_http() {
 
         let listing = format!("{base}/api/marketplace/packages/{plugin_id}/releases");
         let winners: Value = client
-            .get(&listing)
-            .query(&[("limit", 1)])
+            .get(format!("{listing}?limit=1"))
             .send()
             .await
             .unwrap()
@@ -21368,8 +21367,7 @@ async fn marketplace_release_limits_and_pagination_http() {
 
         let cursor = winners["next_cursor"].as_str().unwrap();
         let older: Value = client
-            .get(&listing)
-            .query(&[("cursor", cursor), ("limit", "2")])
+            .get(format!("{listing}?cursor={cursor}&limit=2"))
             .send()
             .await
             .unwrap()
@@ -21387,8 +21385,7 @@ async fn marketplace_release_limits_and_pagination_http() {
             format!("v{:03}", MAX_MARKETPLACE_RELEASES_PER_PACKAGE - 2)
         );
         let bad_cursor = client
-            .get(&listing)
-            .query(&[("cursor", "broken")])
+            .get(format!("{listing}?cursor=broken"))
             .send()
             .await
             .unwrap();
