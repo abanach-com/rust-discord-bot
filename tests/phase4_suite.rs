@@ -5091,7 +5091,14 @@ async fn test_marketplace_immutable_releases_and_version_pinning_http_issue_407(
         .await
         .unwrap();
     assert_eq!(list_rel_resp.status(), reqwest::StatusCode::OK);
-    let releases_json: Vec<serde_json::Value> = list_rel_resp.json().await.unwrap();
+    let page: serde_json::Value = list_rel_resp.json().await.unwrap();
+    let releases_json = page["releases"].as_array().unwrap();
+    assert!(page["next_cursor"].is_null());
+    assert!(
+        releases_json
+            .iter()
+            .all(|release| release.get("manifest").is_none())
+    );
     assert_eq!(releases_json.len(), 2);
     assert_eq!(releases_json[0]["version"], "2.0.0");
     assert_eq!(releases_json[1]["version"], "1.0.0");
