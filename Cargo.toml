@@ -2,7 +2,7 @@
 name = "rusty-discord-bot"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"
 authors = ["Adrian Banach"]
 license = "MIT"
 repository = "https://github.com/abanach-com/rust-discord-bot"
@@ -61,7 +61,7 @@ tokio = { version = "=1.53.3", features = ["full"] }
 tokio-stream = { version = "=0.1.19", features = ["sync"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
-url = "=2.5.8"
+url = "=2.5.9"
 uuid = { version = "=1.26.0", features = ["serde", "v4"] }
 
 [dev-dependencies]
