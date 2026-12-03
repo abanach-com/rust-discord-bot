@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use rusty_discord_bot::integrations::credentials::CredentialCrypto;
+use rustybot_credential_crypto::CredentialCrypto;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use sqlx::{Row, mysql::MySqlRow};

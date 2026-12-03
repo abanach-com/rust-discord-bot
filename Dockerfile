@@ -14,6 +14,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
+COPY crates ./crates
 COPY src ./src
 COPY migrations ./migrations
 COPY scripts ./scripts

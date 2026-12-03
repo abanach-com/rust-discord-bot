@@ -23,6 +23,8 @@ const TARGET_VARIABLE: &str = "NOCTIS_FIXTURE_POSTGRES_URL";
 #[tokio::test]
 #[ignore = "requires disposable loopback MariaDB and PostgreSQL servers"]
 async fn synthetic_mariadb_to_postgres_round_trip() {
+    let migrator = env::var_os("NOCTIS_FIXTURE_MIGRATOR_BIN")
+        .expect("set NOCTIS_FIXTURE_MIGRATOR_BIN to the standalone migrator executable");
     let source_base = local_fixture_url(SOURCE_VARIABLE, "mysql://");
     let target_base = local_fixture_url(TARGET_VARIABLE, "postgres://");
     let db = format!("m03_{}", Uuid::new_v4().simple());
@@ -66,13 +68,13 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         .await
         .expect("migrate synthetic PostgreSQL database");
     for statement in [
-        include_str!("source_fixture.sql"),
-        include_str!("active_source_fixture.sql"),
-        include_str!("global_source_fixture.sql"),
-        include_str!("poe2_source_fixture.sql"),
-        include_str!("network_source_fixture.sql"),
-        include_str!("logging_source_fixture.sql"),
-        include_str!("reference_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/active_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/global_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/poe2_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/network_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/logging_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/reference_source_fixture.sql"),
     ]
     .into_iter()
     .flat_map(|fixture| fixture.split(';'))
@@ -85,7 +87,10 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     }
     // Unmapped tables must still be visible to the reader. Only the test cases
     // exercise their data, so empty stand-ins suffice for the coverage guard.
-    for line in include_str!("../source-coverage.csv").lines().skip(1) {
+    for line in include_str!("../tools/noctis-migrator/source-coverage.csv")
+        .lines()
+        .skip(1)
+    {
         let (table, _) = line.split_once(',').unwrap();
         let statement = format!(
             "CREATE TABLE IF NOT EXISTS `{table}` ( fixture_id INT PRIMARY KEY ) ENGINE=InnoDB"
@@ -98,7 +103,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     let key = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
     let run_with_urls = |arg: &str, source: &str, target: &str| {
-        Command::new(env!("CARGO_BIN_EXE_noctis-migrator"))
+        Command::new(&migrator)
             .arg(arg)
             .env("SOURCE_MYSQL_URL", source)
             .env("TARGET_DATABASE_URL", target)

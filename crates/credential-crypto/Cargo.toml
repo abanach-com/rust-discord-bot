@@ -1,0 +1,20 @@
+[package]
+name = "rustybot-credential-crypto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+publish = false
+
+[dependencies]
+aes-gcm = "=0.10.3"
+anyhow = "=1.0.104"
+hex = "=0.4.3"
+serde_json = "=1.0.151"
+tracing = "=0.1.44"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

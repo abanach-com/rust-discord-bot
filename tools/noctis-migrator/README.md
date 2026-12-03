@@ -183,8 +183,15 @@ fresh database on each instance. Stopping the disposable instances discards
 the fixture databases.
 
 ```sh
-cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --include-ignored
+cargo build --locked --manifest-path tools/noctis-migrator/Cargo.toml --bin noctis-migrator
+NOCTIS_FIXTURE_MIGRATOR_BIN=tools/noctis-migrator/target/debug/noctis-migrator \
+  cargo test --locked --test noctis_import_round_trip -- --ignored --exact synthetic_mariadb_to_postgres_round_trip
 ```
+
+Run these commands from the repository root. Set the executable path to the
+actual Cargo output if you use a custom target directory. The bot-side test
+launches the independently built importer and reads the resulting rows through
+the bot storage API. The importer and bot share the credential encryption crate.
 
 In the MariaDB 11.8.10 and PostgreSQL 18.6 rehearsal, the first application
 wrote 1,097 rows across 65 direct projections and three M-05 tables. The second application wrote zero
