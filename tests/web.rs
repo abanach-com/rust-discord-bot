@@ -21006,3 +21006,230 @@ async fn test_command_policy_audit_atomic_and_rollback_issue_399() {
     assert_eq!(audits_after_import[0].actor_id.as_deref(), Some(admin_id));
     assert_eq!(audits_after_import[0].data["imported_count"], 1);
 }
+
+#[tokio::test]
+async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
+    use reqwest::StatusCode;
+    use serde_json::json;
+
+    let (mut state, _) = test_web_state().await;
+    let postgres = if let Ok(url) = std::env::var("NOCTIS_TEST_DATABASE_URL") {
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(parsed.path(), "/m06_fixture");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        state.app.storage = rusty_discord_bot::storage::Storage::postgres(pool.clone());
+        Some(pool)
+    } else {
+        None
+    };
+    let available = if postgres.is_some() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let guild_id = "910000000000000001";
+    let session_id = "fixture_portal_session";
+    let csrf = "fixture_portal_csrf";
+    state
+        .app
+        .sessions
+        .save_session(
+            session_id,
+            DashboardUser {
+                id: "920000000000000001".into(),
+                username: "Fixture editor".into(),
+                global_name: None,
+                avatar: None,
+            },
+            vec![DashboardGuild {
+                id: guild_id.into(),
+                name: "Fixture guild".into(),
+                icon: None,
+                owner: false,
+                permissions: "32".into(),
+            }],
+            csrf.into(),
+            Timestamp::now() + days(1),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let cookie = format!("rusty_discord_bot_session={session_id}");
+    let edit = json!({"title":"Fixture","status":"draft","body":"Synthetic"});
+    let slug = format!("fixture-{}", uuid::Uuid::new_v4().simple());
+    let edit_url = format!("{base}/api/guilds/{guild_id}/portal/posts/{slug}");
+    let cases = [
+        (client.get(format!("{base}/portal")), StatusCode::OK),
+        (
+            client.get(format!("{base}/api/public/arpg/timeline?limit=101")),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            client.get(format!("{base}/api/public/arpg/timeline")),
+            available,
+        ),
+        (client.get(&edit_url), StatusCode::UNAUTHORIZED),
+        (
+            client
+                .get(format!(
+                    "{base}/api/guilds/910000000000000002/portal/operations/levels"
+                ))
+                .header(COOKIE, &cookie),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            client.put(&edit_url).header(COOKIE, &cookie).json(&edit),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            client
+                .put(&edit_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&json!({"title":"   ","status":"draft","body":"Synthetic"})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            client
+                .put(&edit_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&edit),
+            available,
+        ),
+    ];
+    for (request, expected) in cases {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), expected, "{}", response.url());
+        let body = response.text().await.unwrap();
+        assert!(!body.contains(session_id));
+        assert!(!body.contains(csrf));
+    }
+    if let Some(pool) = postgres {
+        sqlx::query("INSERT INTO arpg_games (game_key, name) VALUES ($1, 'Fixture game')")
+            .bind(&slug)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let seasons_url = format!("{base}/api/guilds/{guild_id}/portal/timeline/seasons");
+        let season = json!({"game_key": slug, "name": "Fixture season",
+            "starts_at": "2099-01-01T10:00:00Z", "ends_at": null});
+        let response = client
+            .post(&seasons_url)
+            .header(COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .json(&season)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let seasons = client
+            .get(&seasons_url)
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<serde_json::Value>>()
+            .await
+            .unwrap();
+        let season_id = seasons
+            .iter()
+            .find(|row| row["game_key"] == slug)
+            .and_then(|row| row["id"].as_str())
+            .unwrap();
+        let amended = json!({"season": {"name": "Revised season", "game_key": slug,
+            "starts_at": "2099-01-01T10:00:00Z", "ends_at": null}, "expected": season});
+        let update = || {
+            client
+                .put(format!("{seasons_url}/{season_id}"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&amended)
+        };
+        assert_eq!(
+            update().send().await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            update().send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let calendar = client
+            .get(format!("{base}/api/public/arpg/games/{slug}/calendar.ics"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(calendar.contains("Revised season"));
+        let public_url = format!("{base}/api/public/cms/posts/{slug}");
+        let draft = client
+            .get(&edit_url)
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let published = json!({
+            "title": "Public text", "status": "published", "body": "Synthetic",
+            "expected_updated_at": draft["updated_at"],
+        });
+
+        assert_eq!(
+            client.get(&public_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let write = || {
+            client
+                .put(&edit_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&published)
+        };
+        let (first, second) = tokio::join!(write().send(), write().send());
+        let successes = [first.unwrap(), second.unwrap()].map(|response| response.status());
+        assert!(successes.contains(&StatusCode::OK));
+        assert!(successes.contains(&StatusCode::CONFLICT));
+        let public = client
+            .get(&public_url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(public["title"], "Public text");
+        assert!(public.get("author_user_id").is_none());
+        let revisions: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM cms_post_revisions r JOIN cms_posts p
+             ON p.guild_id = r.guild_id AND p.legacy_id = r.post_id
+             WHERE p.guild_id = $1 AND p.slug = $2",
+        )
+        .bind(guild_id)
+        .bind(&slug)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(revisions, 1);
+    }
+    server.abort();
+}
