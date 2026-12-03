@@ -1,19 +1,34 @@
 pub mod afk;
 pub mod birthdays;
-mod commands;
+pub(crate) mod commands;
 pub mod companion;
 pub mod components;
+mod custom_commands;
+mod daily_blessing;
 pub mod delete_queue;
+mod poe_commands;
+mod prefix;
+mod tempvoice_commands;
 pub use delete_queue::{DeleteCoordinator, DeleteOutcome, DeleteRequest, run_delete_queue_janitor};
+mod card;
 pub mod economy;
 pub mod event_voice;
 pub mod events;
 pub mod executor;
 pub mod giveaway;
 pub mod handler;
+mod host_actions;
+mod modmail;
 pub use handler::Handler;
 pub mod moderation_cases;
 pub mod music;
+mod noctis_catalog;
+pub(crate) mod noctis_community;
+mod noctis_modmail;
+pub mod noctis_recurring;
+mod noctis_tiers;
+mod noctis_xp;
+mod probot_log;
 pub mod progression;
 pub mod quotes;
 pub mod reaction_roles;
@@ -22,6 +37,8 @@ pub mod starboard;
 pub mod sticky;
 pub use sticky::{StickyCoordinator, StickyRefresh};
 pub mod tags;
+mod tempvoice;
+mod tempvoice_acl;
 pub mod tickets;
 
 /// Validates whether a Discord channel type can accept direct text message creation.
@@ -76,13 +93,17 @@ pub async fn run_with_shutdown(
 
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
+        | GatewayIntents::DIRECT_MESSAGES
         | GatewayIntents::GUILD_MESSAGE_REACTIONS
         | GatewayIntents::GUILD_MEMBERS
         | GatewayIntents::GUILD_MODERATION
         | GatewayIntents::GUILD_VOICE_STATES
         | GatewayIntents::MESSAGE_CONTENT;
 
-    let handler = handler::Handler::new(state.clone());
+    let noctis = noctis_community::migration_pool(&state.storage).await?;
+    let community_enabled = noctis.is_some();
+    let (noctis_shutdown, noctis_rx) = tokio::sync::watch::channel(false);
+    let handler = handler::Handler::new(state.clone()).with_noctis(noctis, noctis_rx);
     let mut client = Client::builder(&state.config.discord_token, intents)
         .application_id(ApplicationId::new(state.config.discord_application_id))
         .event_handler(handler)
@@ -99,6 +120,19 @@ pub async fn run_with_shutdown(
         state.clone(),
     ));
 
+    let recurring_worker = state.config.discord_dev_guild_id.is_none().then(|| {
+        let cache = Arc::clone(&client.cache);
+        let http = Arc::clone(&client.http);
+        let shards = Arc::clone(&client.shard_manager);
+        let storage = state.storage.clone();
+        let shutdown = shutdown_rx.resubscribe();
+        tokio::spawn(async move {
+            let community = community_enabled
+                .then(|| noctis_recurring::CommunityDiscord::new(&cache, &http, &shards));
+            crate::scheduler::recurring::run_live_worker(storage, community, shutdown).await;
+        })
+    });
+
     let shard_manager = Arc::clone(&client.shard_manager);
     tokio::spawn(async move {
         let _ = shutdown_rx.recv().await;
@@ -107,6 +141,11 @@ pub async fn run_with_shutdown(
     });
 
     let client_result = client.start_autosharded().await;
+    let _ = noctis_shutdown.send(true);
+    if let Some(worker) = recurring_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
     scheduler_worker.abort();
     giveaway_worker.abort();
     client_result?;

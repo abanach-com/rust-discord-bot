@@ -29,13 +29,14 @@ use super::{
     InviteTracking, KickStreamSubscription, LinkedAccount, MAX_AI_DOCUMENTS_BYTES_PER_GUILD,
     MAX_AI_DOCUMENTS_PER_GUILD, MAX_COMPANION_MAPPINGS_PER_GUILD,
     MAX_MARKETPLACE_PACKAGES_PER_PUBLISHER, MAX_MARKETPLACE_PAGE_LIMIT,
-    MAX_SCHEDULED_EVENTS_PER_GUILD, MAX_WORKFLOW_TOTAL_BYTES_PER_GUILD, MAX_WORKFLOWS_PAGE_LIMIT,
-    MAX_WORKFLOWS_PER_GUILD, MarketplacePackageSummary, MarketplacePackagesPage,
-    McpToolAuthorization, MemberIdentityRecord, MemberProgress, MemberSearchFilter,
-    MemberSearchRow, MemberSnapshot, ModerationAppeal, ModerationExecutionIntent,
-    ModeratorDutyProfile, ModeratorDutySettings, ModeratorDutyState, ModuleDraftConfig,
-    PluginGuildInstallation, PluginMarketplacePackage, PluginMarketplaceRelease, ProgressMetric,
-    ProgressionSeason, QuoteRecord, ReactionRoleBinding, ReactionRoleGrant,
+    MAX_MARKETPLACE_RELEASES_PER_PACKAGE, MAX_SCHEDULED_EVENTS_PER_GUILD,
+    MAX_WORKFLOW_TOTAL_BYTES_PER_GUILD, MAX_WORKFLOWS_PAGE_LIMIT, MAX_WORKFLOWS_PER_GUILD,
+    MarketplacePackageSummary, MarketplacePackagesPage, MarketplaceReleaseSummary,
+    MarketplaceReleasesPage, McpToolAuthorization, MemberIdentityRecord, MemberProgress,
+    MemberSearchFilter, MemberSearchRow, MemberSnapshot, ModerationAppeal,
+    ModerationExecutionIntent, ModeratorDutyProfile, ModeratorDutySettings, ModeratorDutyState,
+    ModuleDraftConfig, PluginGuildInstallation, PluginMarketplacePackage, PluginMarketplaceRelease,
+    ProgressMetric, ProgressionSeason, QuoteRecord, ReactionRoleBinding, ReactionRoleGrant,
     RecordCompanionLeaseParams, RecruitmentApplication, RecruitmentReview,
     RecruitmentRoleFulfillment, RecruitmentTrack, RedditSubscription,
     ReleaseReactionRoleGrantOutcome, ReputationGrantOutcome, ScheduledEvent, ScheduledEventsPage,
@@ -48,8 +49,9 @@ use super::{
     WorkflowStorageError, XpAward, YouTubeChannelSubscription, decode_marketplace_package_cursor,
     decode_workflow_definition_cursor, encode_marketplace_package_cursor,
     encode_scheduled_event_cursor, encode_store_purchase_cursor, encode_workflow_definition_cursor,
-    level_for_xp, normalize_steam_lfg_post, parse_member_search_cursor, snowflake_created_at,
-    validate_birthday_date, validate_event_voice_queue_config, validate_marketplace_package_input,
+    level_for_xp, marketplace_release_cursor, marketplace_releases_page, normalize_steam_lfg_post,
+    parse_member_search_cursor, snowflake_created_at, validate_birthday_date,
+    validate_event_voice_queue_config, validate_marketplace_package_input,
     validate_scheduled_event_content, validate_snowflake, validate_workflow_definition_content,
 };
 
@@ -583,6 +585,18 @@ impl PostgresStore {
     ) -> anyhow::Result<UserErasureReport> {
         let mut tx = self.pool.begin().await?;
 
+        // Serialize against replay so an older Noctis copy cannot reinsert erased archive data.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('rusty-discord-bot.noctis-etl', 0))",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO public.noctis_etl_seal (sealed) VALUES (true) ON CONFLICT DO NOTHING",
+        )
+        .execute(&mut *tx)
+        .await?;
+
         let deleted_progress =
             sqlx::query("DELETE FROM member_progress WHERE guild_id = $1 AND user_id = $2")
                 .bind(guild_id)
@@ -591,7 +605,8 @@ impl PostgresStore {
                 .await?
                 .rows_affected();
 
-        let mut related_erased = 0;
+        let mut related_erased =
+            super::noctis::erase_noctis_user_data(&mut tx, guild_id, user_id).await?;
 
         let deleted_roles =
             sqlx::query("DELETE FROM persistent_user_roles WHERE guild_id = $1 AND user_id = $2")
@@ -844,12 +859,28 @@ impl PostgresStore {
                 >= SignedDuration::from_secs(i64::from(cooldown_seconds))
         });
 
-        let awarded = if eligible { amount.max(0) } else { 0 };
+        let noctis = super::community_progression::enabled_for_guild(guild_id);
+        let mut awarded = if eligible { amount.max(0) } else { 0 };
+        if awarded != 0 && noctis {
+            awarded = super::community_progression::boosted_amount(
+                &mut transaction,
+                guild_id,
+                "text",
+                awarded,
+            )
+            .await?;
+        }
 
         if awarded > 0 {
             profile.xp = profile.xp.saturating_add(awarded);
 
-            profile.level = level_for_xp(profile.xp);
+            profile.level = if noctis
+                && super::community_progression::cubic_enabled(&mut *transaction, guild_id).await?
+            {
+                super::community_progression::cubic_level(profile.xp)
+            } else {
+                level_for_xp(profile.xp)
+            };
 
             profile.last_xp_at = Some(now);
         }
@@ -857,6 +888,16 @@ impl PostgresStore {
         profile.updated_at = now;
 
         write_profile(&mut transaction, &profile).await?;
+
+        if noctis {
+            super::community_progression::record_text_award(
+                &mut transaction,
+                guild_id,
+                user_id,
+                awarded,
+            )
+            .await?;
+        }
 
         transaction.commit().await?;
 
@@ -8443,6 +8484,55 @@ impl PostgresStore {
         Ok(row)
     }
 
+    pub async fn save_self_reported_account(&self, link: LinkedAccount) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            r#"
+            INSERT INTO linked_accounts AS account
+                (id, guild_id, discord_user_id, provider, provider_subject, attributes, verified_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (guild_id, discord_user_id, provider) DO UPDATE
+            SET provider_subject = EXCLUDED.provider_subject,
+                verified_at = CASE WHEN account.provider_subject = EXCLUDED.provider_subject
+                    THEN account.verified_at ELSE EXCLUDED.verified_at END
+            WHERE account.synced_role_id IS NULL
+                AND account.attributes @> '{"self_reported": true}'::jsonb
+                AND account.attributes -> 'verified' IS DISTINCT FROM 'true'::jsonb
+            "#,
+        )
+        .bind(link.id)
+        .bind(&link.guild_id)
+        .bind(&link.discord_user_id)
+        .bind(&link.provider)
+        .bind(&link.provider_subject)
+        .bind(&link.attributes)
+        .bind(link.verified_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    pub async fn remove_self_reported_account(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        provider: &str,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM linked_accounts
+            WHERE guild_id = $1 AND discord_user_id = $2 AND provider = $3
+                AND synced_role_id IS NULL AND attributes @> '{"self_reported": true}'::jsonb
+                AND attributes -> 'verified' IS DISTINCT FROM 'true'::jsonb
+            "#,
+        )
+        .bind(guild_id)
+        .bind(user_id)
+        .bind(provider)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
     pub async fn get_linked_account(
         &self,
 
@@ -10703,6 +10793,19 @@ impl PostgresStore {
             anyhow::bail!("Package version already exists");
         }
 
+        let quota_reached: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM plugin_marketplace_releases WHERE plugin_id = $1 OFFSET $2 LIMIT 1)",
+        )
+        .bind(&pkg.plugin_id)
+        .bind((MAX_MARKETPLACE_RELEASES_PER_PACKAGE - 1) as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+        if quota_reached {
+            anyhow::bail!(
+                "Package release quota exceeded (maximum {MAX_MARKETPLACE_RELEASES_PER_PACKAGE} releases)"
+            );
+        }
+
         let row = sqlx::query_as::<_, PluginMarketplacePackage>(
             r#"
             INSERT INTO plugin_marketplace_packages
@@ -10758,14 +10861,13 @@ impl PostgresStore {
             INSERT INTO plugin_marketplace_releases
                 (plugin_id, version, sha256_hash, manifest, is_verified, published_at)
             VALUES ($1, $2, $3, $4, $5, $6)
-            ON CONFLICT (plugin_id, version) DO NOTHING
             "#,
         )
         .bind(&pkg.plugin_id)
         .bind(&pkg.version)
         .bind(&pkg.sha256_hash)
         .bind(&pkg.manifest)
-        .bind(pkg.is_verified)
+        .bind(row.is_verified)
         .bind(pkg.created_at)
         .execute(&mut *tx)
         .await?;
@@ -10801,9 +10903,11 @@ impl PostgresStore {
         let mut rows = if let Some(cur) = decoded_cursor {
             sqlx::query_as::<_, MarketplacePackageSummary>(
                 r#"
-                SELECT id, plugin_id, name, version, author, sha256_hash, is_verified, created_at
+                SELECT id, plugin_id, LEFT(name, 120) AS name, version, author, sha256_hash, is_verified, created_at
                 FROM plugin_marketplace_packages
                 WHERE (created_at, id) < ($1, $2)
+                  AND CHAR_LENGTH(plugin_id) <= 64 AND CHAR_LENGTH(version) <= 64
+                  AND CHAR_LENGTH(author) <= 64 AND CHAR_LENGTH(sha256_hash) <= 64
                 ORDER BY created_at DESC, id DESC
                 LIMIT $3
                 "#,
@@ -10816,8 +10920,10 @@ impl PostgresStore {
         } else {
             sqlx::query_as::<_, MarketplacePackageSummary>(
                 r#"
-                SELECT id, plugin_id, name, version, author, sha256_hash, is_verified, created_at
+                SELECT id, plugin_id, LEFT(name, 120) AS name, version, author, sha256_hash, is_verified, created_at
                 FROM plugin_marketplace_packages
+                WHERE CHAR_LENGTH(plugin_id) <= 64 AND CHAR_LENGTH(version) <= 64
+                  AND CHAR_LENGTH(author) <= 64 AND CHAR_LENGTH(sha256_hash) <= 64
                 ORDER BY created_at DESC, id DESC
                 LIMIT $1
                 "#,
@@ -10861,18 +10967,48 @@ impl PostgresStore {
         Ok(row)
     }
 
-    pub async fn list_marketplace_releases(
+    pub async fn list_marketplace_releases_page(
         &self,
         plugin_id: &str,
-    ) -> anyhow::Result<Vec<PluginMarketplaceRelease>> {
-        let rows = sqlx::query_as::<_, PluginMarketplaceRelease>(
-            "SELECT * FROM plugin_marketplace_releases WHERE plugin_id = $1 ORDER BY published_at DESC",
-        )
-        .bind(plugin_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows)
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Option<MarketplaceReleasesPage>> {
+        if plugin_id.chars().count() > super::MAX_MARKETPLACE_PLUGIN_ID_CHARS {
+            return Ok(None);
+        }
+        let cursor = marketplace_release_cursor(plugin_id, cursor)?;
+        let limit = limit.clamp(1, MAX_MARKETPLACE_PAGE_LIMIT);
+        let query = if cursor.is_some() {
+            r#"SELECT plugin_id, version, LEFT(sha256_hash, 64) AS sha256_hash, is_verified, published_at
+                FROM plugin_marketplace_releases WHERE plugin_id = $1
+                AND CHAR_LENGTH(version) BETWEEN 1 AND 64
+                AND (published_at, version COLLATE "C") < ($3, $4::text COLLATE "C")
+                ORDER BY published_at DESC, version COLLATE "C" DESC LIMIT $2"#
+        } else {
+            r#"SELECT plugin_id, version, LEFT(sha256_hash, 64) AS sha256_hash, is_verified, published_at
+                FROM plugin_marketplace_releases WHERE plugin_id = $1
+                AND CHAR_LENGTH(version) BETWEEN 1 AND 64
+                ORDER BY published_at DESC, version COLLATE "C" DESC LIMIT $2"#
+        };
+        let mut query = sqlx::query_as::<_, MarketplaceReleaseSummary>(query)
+            .bind(plugin_id)
+            .bind((limit + 1) as i64);
+        if let Some(cursor) = cursor {
+            query = query.bind(cursor.published_at).bind(cursor.version);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        if rows.is_empty() {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM plugin_marketplace_packages WHERE plugin_id = $1)",
+            )
+            .bind(plugin_id)
+            .fetch_one(&self.pool)
+            .await?;
+            if !exists {
+                return Ok(None);
+            }
+        }
+        marketplace_releases_page(rows, limit).map(Some)
     }
 
     pub async fn install_plugin_package(

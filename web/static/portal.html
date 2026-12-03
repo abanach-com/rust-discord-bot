@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Portal · Rusty Discord Bot</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script defer src="/assets/portal.js"></script>
+</head>
+<body>
+  <main class="portal">
+    <header class="portal-header">
+      <h1 id="portal-title">Portal</h1>
+      <p id="portal-subtitle" hidden></p>
+      <nav class="portal-actions" aria-label="Narzędzia">
+        <a href="/">Panel Discord</a>
+        <a href="/pob/">Path of Building</a>
+        <a href="/poedb/">PoEDB</a>
+        <a href="/poe2db/">PoE2DB</a>
+      </nav>
+    </header>
+    <section class="portal-card" aria-labelledby="public-heading">
+      <h2 id="public-heading">Katalog publiczny</h2>
+      <div class="portal-actions">
+        <label>Widok
+          <select class="text-input" id="public-view">
+            <option value="timeline">Sezony aRPG</option>
+            <option value="games">Gry aRPG</option>
+            <option value="news">Aktualności aRPG</option>
+            <option value="streams">Transmisje aRPG</option>
+            <option value="posts">Wpisy portalu</option>
+            <option value="knowledge">Wiki</option>
+            <option value="pob">Buildy Path of Building</option>
+            <option value="meta">Ligi PoE2</option>
+            <option value="economy">Ceny walut PoE2</option>
+            <option value="mods">Modyfikatory PoE2</option>
+            <option value="affixes">Afiksy PoE2</option>
+            <option value="tiers">Progi afiksów PoE2</option>
+            <option value="recipes">Receptury PoE2</option>
+            <option value="currencies">Waluty PoE2</option>
+            <option value="omens">Omeny PoE2</option>
+            <option value="builds">Buildy PoE2</option>
+          </select>
+        </label>
+        <form id="league-form" class="portal-actions" hidden>
+          <label>Liga <input class="text-input" id="league" required maxlength="80"></label>
+          <button class="case-action-btn">Pokaż ceny</button>
+        </form>
+        <a href="/api/public/arpg/calendar.ics">Pobierz kalendarz</a>
+      </div>
+      <p id="public-status" role="status" aria-live="polite"></p>
+      <ul id="public-results" class="portal-results"></ul>
+      <div class="portal-actions">
+        <button id="public-prev" class="case-action-btn" type="button" disabled>Poprzednia</button>
+        <button id="public-next" class="case-action-btn" type="button" disabled>Następna</button>
+      </div>
+      <section id="public-detail" aria-live="polite"></section>
+    </section>
+    <section class="portal-card" aria-labelledby="account-heading">
+      <h2 id="account-heading">Dane mojego konta</h2>
+      <a id="account-login" href="/auth/discord">Zaloguj się przez Discord</a>
+      <p id="account-status" role="status" aria-live="polite"></p>
+      <div id="account-tools" hidden>
+        <dl id="account-summary"></dl>
+        <button id="account-export" class="case-action-btn" type="button">Pobierz moje dane</button>
+        <button id="account-files" class="case-action-btn" type="button">Pokaż moje załączniki</button>
+        <ul id="account-file-list" hidden></ul>
+        <form id="account-erase" class="portal-form">
+          <label><span><input id="account-confirm" type="checkbox" required>
+            Chcę trwale usunąć zaimportowane dane mojego konta, w tym zapisane buildy PoB.</span></label>
+          <button class="case-action-btn">Usuń moje dane</button>
+        </form>
+      </div>
+    </section>
+    <section class="portal-card" aria-labelledby="admin-heading">
+      <h2 id="admin-heading">Redakcja</h2>
+      <p id="admin-status" role="status" aria-live="polite"></p>
+      <a id="editor-login" href="/auth/discord">Zaloguj się przez Discord</a>
+      <div id="editor-tools" hidden>
+        <div class="portal-actions">
+          <label>Serwer <select id="editor-guild" class="text-input"></select></label>
+          <label>Treść
+            <select id="editor-kind" class="text-input">
+              <option value="posts">Wpisy portalu</option>
+              <option value="knowledge">Strony wiki</option>
+              <option value="timeline/seasons">Sezony aRPG</option>
+              <option value="site-settings">Ustawienia portalu</option>
+              <option value="daily-blessing/messages">Daily Blessing · wiadomości</option>
+              <optgroup label="Podgląd danych">
+                <option value="operations/game-pages">Strony gier</option>
+                <option value="operations/taxonomies">Taksonomie</option>
+                <option value="operations/menus">Menu</option>
+                <option value="operations/media">Media</option>
+                <option value="operations/discord-templates">Szablony Discord</option>
+                <option value="operations/levels">Poziomy członków</option>
+                <option value="operations/tiers">Progi ról</option>
+                <option value="operations/voice-affinity">Aktywność głosowa</option>
+                <option value="operations/blessing-settings">Daily Blessing · harmonogram</option>
+              </optgroup>
+            </select>
+          </label>
+          <button id="editor-new" class="case-action-btn" type="button">Nowy wpis</button>
+        </div>
+        <ul id="editor-results" class="portal-results"></ul>
+        <div class="portal-actions">
+          <button id="editor-prev" class="case-action-btn" type="button" disabled>Poprzednia</button>
+          <button id="editor-next" class="case-action-btn" type="button" disabled>Następna</button>
+        </div>
+        <form id="editor-form" class="portal-form" hidden>
+          <label><span id="editor-slug-label">Slug</span> <input id="editor-slug" class="text-input" required maxlength="80" pattern="[a-z0-9_\-]+"></label>
+          <label>Tytuł <input id="editor-title" class="text-input" required maxlength="200"></label>
+          <label id="editor-body-field">Treść <textarea id="editor-body" class="text-input" rows="12" maxlength="65536"></textarea></label>
+          <label id="editor-start-field" hidden>Początek (UTC)
+            <input id="editor-start" class="text-input" placeholder="2027-01-30T16:00:00Z" maxlength="35">
+          </label>
+          <label id="editor-end-field" hidden>Koniec (UTC)
+            <input id="editor-end" class="text-input" placeholder="2027-02-28T16:00:00Z" maxlength="35">
+          </label>
+          <button id="editor-save" class="case-action-btn">Zapisz szkic</button>
+          <div class="portal-actions" id="editor-publication" hidden>
+            <p id="editor-publication-status"></p>
+            <button type="button" class="case-action-btn" id="editor-publish" hidden>Opublikuj</button>
+            <button type="button" class="case-action-btn" id="editor-unpublish" hidden>Wycofaj publikację</button>
+          </div>
+        </form>
+        <form id="branding-form" class="portal-form" hidden>
+          <label>Nazwa marki <input name="brand_name" class="text-input" maxlength="200"></label>
+          <label>Etykieta marki <input name="brand_label" class="text-input" maxlength="200"></label>
+          <label>Tytuł portalu <input name="portal_title" class="text-input" required maxlength="200"></label>
+          <label>Podtytuł portalu <input name="portal_subtitle" class="text-input" maxlength="200"></label>
+          <button id="branding-save" class="case-action-btn">Zapisz ustawienia portalu</button>
+        </form>
+        <form id="blessing-form" class="portal-form" hidden>
+          <label>Wiadomość <textarea id="blessing-body" class="text-input" rows="6" required maxlength="1850"></textarea></label>
+          <label><span><input id="blessing-enabled" type="checkbox"> Dostępna do wysyłki automatycznej</span></label>
+          <button id="blessing-save" class="case-action-btn">Zapisz wiadomość</button>
+        </form>
+        <section id="editor-revisions" aria-labelledby="editor-revisions-heading" hidden>
+          <h3 id="editor-revisions-heading">Historia wersji</h3>
+          <button type="button" class="case-action-btn" id="editor-history">Pokaż wersje</button>
+          <ul id="editor-history-results" class="portal-results"></ul>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

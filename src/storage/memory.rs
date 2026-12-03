@@ -26,10 +26,11 @@ use super::{
     IntegrationDeliveryLog, IntegrationWebhookSubscription, InviteTracking, KickStreamSubscription,
     LinkedAccount, MAX_AI_DOCUMENTS_BYTES_PER_GUILD, MAX_AI_DOCUMENTS_PER_GUILD,
     MAX_COMPANION_MAPPINGS_PER_GUILD, MAX_MARKETPLACE_PACKAGES_PER_PUBLISHER,
-    MAX_MARKETPLACE_PAGE_LIMIT, MAX_SCHEDULED_EVENTS_PER_GUILD, MAX_WORKFLOW_TOTAL_BYTES_PER_GUILD,
-    MAX_WORKFLOWS_PAGE_LIMIT, MAX_WORKFLOWS_PER_GUILD, MarketplacePackageSummary,
-    MarketplacePackagesPage, McpToolAuthorization, MemberIdentityRecord, MemberProgress,
-    MemberSearchFilter, MemberSearchRow, MemberSnapshot, ModerationAppeal,
+    MAX_MARKETPLACE_PAGE_LIMIT, MAX_MARKETPLACE_RELEASES_PER_PACKAGE,
+    MAX_SCHEDULED_EVENTS_PER_GUILD, MAX_WORKFLOW_TOTAL_BYTES_PER_GUILD, MAX_WORKFLOWS_PAGE_LIMIT,
+    MAX_WORKFLOWS_PER_GUILD, MarketplacePackageSummary, MarketplacePackagesPage,
+    MarketplaceReleaseSummary, MarketplaceReleasesPage, McpToolAuthorization, MemberIdentityRecord,
+    MemberProgress, MemberSearchFilter, MemberSearchRow, MemberSnapshot, ModerationAppeal,
     ModerationExecutionIntent, ModeratorDutyProfile, ModeratorDutySettings, ModeratorDutyState,
     ModuleDraftConfig, PluginGuildInstallation, PluginMarketplacePackage, PluginMarketplaceRelease,
     ProgressMetric, ProgressionSeason, QuoteRecord, ReactionRoleBinding, ReactionRoleGrant,
@@ -43,7 +44,8 @@ use super::{
     WorkflowRunExecution, WorkflowStorageError, XpAward, YouTubeChannelSubscription,
     decode_marketplace_package_cursor, decode_workflow_definition_cursor,
     encode_marketplace_package_cursor, encode_scheduled_event_cursor, encode_store_purchase_cursor,
-    encode_workflow_definition_cursor, is_member_after_cursor, level_for_xp, next_birthday_date,
+    encode_workflow_definition_cursor, is_member_after_cursor, level_for_xp,
+    marketplace_release_cursor, marketplace_releases_page, next_birthday_date,
     normalize_steam_lfg_post, parse_member_search_cursor, snowflake_created_at,
     validate_birthday_date, validate_event_voice_queue_config, validate_marketplace_package_input,
     validate_scheduled_event_content, validate_snowflake, validate_workflow_definition_content,
@@ -54,9 +56,11 @@ type ModuleKey = (String, String);
 type MemberKey = (String, String);
 
 type ReputationKey = (String, String);
+type NoctisXpSnapshotKey = (String, String, Date);
 
 #[derive(Clone, Default)]
 pub struct MemoryStore {
+    pub(super) noctis_xp_snapshots: Arc<DashMap<NoctisXpSnapshotKey, super::MemberXpSnapshot>>,
     settings: Arc<DashMap<ModuleKey, GuildModuleSettings>>,
 
     settings_lock: Arc<Mutex<()>>,
@@ -208,7 +212,7 @@ pub struct MemoryStore {
 
     integration_delivery_logs: Arc<DashMap<Uuid, IntegrationDeliveryLog>>,
 
-    linked_accounts: Arc<DashMap<Uuid, LinkedAccount>>,
+    linked_accounts: Arc<Mutex<HashMap<Uuid, LinkedAccount>>>,
 
     steam_lfg_posts: Arc<DashMap<Uuid, SteamLfgPost>>,
 
@@ -254,7 +258,7 @@ pub struct MemoryStore {
 
     marketplace_packages: Arc<DashMap<String, PluginMarketplacePackage>>,
 
-    marketplace_releases: Arc<DashMap<(String, String), PluginMarketplaceRelease>>,
+    marketplace_releases: Arc<DashMap<String, HashMap<String, PluginMarketplaceRelease>>>,
 
     marketplace_write_lock: Arc<Mutex<()>>,
 
@@ -792,6 +796,11 @@ impl MemoryStore {
         let progression_erased = self.progression.remove(&key).is_some();
 
         let mut related_erased = 0;
+        self.noctis_xp_snapshots.retain(|(guild, user, _), _| {
+            let keep = guild != guild_id || user != user_id;
+            related_erased += usize::from(!keep);
+            keep
+        });
         if self.persistent_roles.remove(&key).is_some() {
             related_erased += 1;
         }
@@ -819,6 +828,10 @@ impl MemoryStore {
             .retain(|(g, _), r| !(g == guild_id && r.user_id == user_id));
         related_erased += before_purchase_reqs.saturating_sub(self.economy_purchase_requests.len());
 
+        for provider in ["poe_account", "poe_ninja"] {
+            related_erased +=
+                usize::from(self.remove_self_reported_account(guild_id, user_id, provider));
+        }
         let before_identities = self.identity_history.len();
         self.identity_history
             .retain(|_, r| !(r.guild_id == guild_id && r.user_id == user_id));
@@ -6632,76 +6645,107 @@ impl MemoryStore {
 
     // Agent 04 (#93): Unified Identity
 
+    fn linked_accounts_guard(&self) -> MutexGuard<'_, HashMap<Uuid, LinkedAccount>> {
+        self.linked_accounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn link_account(&self, link: LinkedAccount) -> anyhow::Result<LinkedAccount> {
-        // Enforce uniqueness
-
-        for item in self.linked_accounts.iter() {
-            if item.guild_id == link.guild_id && item.provider == link.provider {
-                if item.provider_subject == link.provider_subject
-                    && item.discord_user_id != link.discord_user_id
-                {
-                    anyhow::bail!("Provider account already linked to another Discord user");
-                }
-
-                if item.discord_user_id == link.discord_user_id
-                    && item.provider_subject != link.provider_subject
-                {
-                    anyhow::bail!("User already linked to a different account for this provider");
-                }
-            }
-        }
-
-        self.linked_accounts.insert(link.id, link.clone());
-
+        let mut accounts = self.linked_accounts_guard();
+        anyhow::ensure!(
+            !accounts.contains_key(&link.id)
+                && !accounts.values().any(|entry| {
+                    entry.guild_id == link.guild_id
+                        && entry.provider == link.provider
+                        && (entry.provider_subject == link.provider_subject
+                            || entry.discord_user_id == link.discord_user_id)
+                }),
+            "The provider account or Discord user is already linked"
+        );
+        accounts.insert(link.id, link.clone());
         Ok(link)
+    }
+
+    pub fn save_self_reported_account(&self, link: LinkedAccount) -> anyhow::Result<bool> {
+        let mut accounts = self.linked_accounts_guard();
+        anyhow::ensure!(
+            !accounts.values().any(|entry| {
+                entry.guild_id == link.guild_id
+                    && entry.provider == link.provider
+                    && entry.provider_subject == link.provider_subject
+                    && entry.discord_user_id != link.discord_user_id
+            }),
+            super::LinkedAccountConflict::SubjectInUse
+        );
+        if let Some(entry) = accounts.values_mut().find(|entry| {
+            entry.guild_id == link.guild_id
+                && entry.provider == link.provider
+                && entry.discord_user_id == link.discord_user_id
+        }) {
+            if !entry.is_self_reported() {
+                return Ok(false);
+            }
+            if entry.provider_subject != link.provider_subject {
+                entry.provider_subject = link.provider_subject;
+                entry.verified_at = link.verified_at;
+            }
+        } else {
+            anyhow::ensure!(
+                !accounts.contains_key(&link.id),
+                "Account ID is already in use"
+            );
+            accounts.insert(link.id, link);
+        }
+        Ok(true)
+    }
+
+    pub fn remove_self_reported_account(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        provider: &str,
+    ) -> bool {
+        let mut accounts = self.linked_accounts_guard();
+        let size = accounts.len();
+        accounts.retain(|_, entry| {
+            !(entry.guild_id == guild_id
+                && entry.discord_user_id == user_id
+                && entry.provider == provider
+                && entry.is_self_reported())
+        });
+        accounts.len() < size
     }
 
     pub fn get_linked_account(
         &self,
-
         guild_id: &str,
-
         user_id: &str,
-
         provider: &str,
     ) -> Option<LinkedAccount> {
-        self.linked_accounts
-            .iter()
+        self.linked_accounts_guard()
+            .values()
             .find(|e| {
-                e.guild_id == guild_id
-                    && e.discord_user_id == user_id
-                    && e.provider.eq_ignore_ascii_case(provider)
+                e.guild_id == guild_id && e.discord_user_id == user_id && e.provider == provider
             })
-            .map(|e| e.value().clone())
+            .cloned()
     }
 
     pub fn list_linked_accounts(&self, guild_id: &str, user_id: &str) -> Vec<LinkedAccount> {
-        self.linked_accounts
-            .iter()
+        self.linked_accounts_guard()
+            .values()
             .filter(|e| e.guild_id == guild_id && e.discord_user_id == user_id)
-            .map(|e| e.value().clone())
+            .cloned()
             .collect()
     }
 
     pub fn unlink_account(&self, guild_id: &str, user_id: &str, provider: &str) -> bool {
-        let to_remove: Vec<Uuid> = self
-            .linked_accounts
-            .iter()
-            .filter(|e| {
-                e.guild_id == guild_id
-                    && e.discord_user_id == user_id
-                    && e.provider.eq_ignore_ascii_case(provider)
-            })
-            .map(|e| e.id)
-            .collect();
-
-        let found = !to_remove.is_empty();
-
-        for id in to_remove {
-            self.linked_accounts.remove(&id);
-        }
-
-        found
+        let mut accounts = self.linked_accounts_guard();
+        let size = accounts.len();
+        accounts.retain(|_, e| {
+            !(e.guild_id == guild_id && e.discord_user_id == user_id && e.provider == provider)
+        });
+        accounts.len() < size
     }
 
     // Agent 05 (#94) & Agent 15 (#104): Steam & Gaming Hub LFG
@@ -7885,6 +7929,7 @@ impl MemoryStore {
             .unwrap_or_else(PoisonError::into_inner)
             .unwrap_or(MAX_MARKETPLACE_PACKAGES_PER_PUBLISHER);
 
+        let published_at = pkg.created_at;
         let mut saved = pkg;
         let existing = self.marketplace_packages.get(&saved.plugin_id);
         if let Some(existing_pkg) = existing.as_deref() {
@@ -7910,11 +7955,17 @@ impl MemoryStore {
         }
         drop(existing);
 
-        if self
+        let mut releases = self
             .marketplace_releases
-            .contains_key(&(saved.plugin_id.clone(), saved.version.clone()))
-        {
+            .entry(saved.plugin_id.clone())
+            .or_default();
+        if releases.contains_key(&saved.version) {
             anyhow::bail!("Package version already exists");
+        }
+        if releases.len() >= MAX_MARKETPLACE_RELEASES_PER_PACKAGE {
+            anyhow::bail!(
+                "Package release quota exceeded (maximum {MAX_MARKETPLACE_RELEASES_PER_PACKAGE} releases)"
+            );
         }
 
         let release = PluginMarketplaceRelease {
@@ -7923,10 +7974,9 @@ impl MemoryStore {
             sha256_hash: saved.sha256_hash.clone(),
             manifest: saved.manifest.clone(),
             is_verified: saved.is_verified,
-            published_at: Timestamp::now(),
+            published_at,
         };
-        self.marketplace_releases
-            .insert((saved.plugin_id.clone(), saved.version.clone()), release);
+        releases.insert(saved.version.clone(), release);
 
         self.marketplace_packages
             .insert(saved.plugin_id.clone(), saved.clone());
@@ -7940,19 +7990,35 @@ impl MemoryStore {
         version: &str,
     ) -> Option<PluginMarketplaceRelease> {
         self.marketplace_releases
-            .get(&(plugin_id.to_string(), version.to_string()))
-            .map(|r| r.value().clone())
+            .get(plugin_id)
+            .and_then(|releases| releases.get(version).cloned())
     }
 
-    pub fn list_marketplace_releases(&self, plugin_id: &str) -> Vec<PluginMarketplaceRelease> {
-        let mut releases: Vec<PluginMarketplaceRelease> = self
-            .marketplace_releases
-            .iter()
-            .filter(|e| e.key().0 == plugin_id)
-            .map(|e| e.value().clone())
+    pub fn list_marketplace_releases_page(
+        &self,
+        plugin_id: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Option<MarketplaceReleasesPage>> {
+        let cursor = marketplace_release_cursor(plugin_id, cursor)?;
+        let limit = limit.clamp(1, MAX_MARKETPLACE_PAGE_LIMIT);
+        let Some(releases) = self.marketplace_releases.get(plugin_id) else {
+            return Ok(None);
+        };
+        let mut page: Vec<_> = releases
+            .values()
+            .filter(|release| {
+                cursor.as_ref().is_none_or(|cursor| {
+                    (release.published_at, release.version.as_str())
+                        < (cursor.published_at, cursor.version.as_str())
+                })
+            })
+            .map(MarketplaceReleaseSummary::from)
             .collect();
-        releases.sort_by_key(|a| std::cmp::Reverse(a.published_at));
-        releases
+        page.sort_unstable_by(|a, b| {
+            (b.published_at, b.version.as_str()).cmp(&(a.published_at, a.version.as_str()))
+        });
+        marketplace_releases_page(page, limit).map(Some)
     }
 
     pub fn list_marketplace_packages(&self) -> Vec<PluginMarketplacePackage> {
@@ -8033,7 +8099,8 @@ impl MemoryStore {
 
         if !self
             .marketplace_releases
-            .contains_key(&(install.plugin_id.clone(), install.version.clone()))
+            .get(&install.plugin_id)
+            .is_some_and(|releases| releases.contains_key(&install.version))
         {
             anyhow::bail!("Requested package version not found");
         }

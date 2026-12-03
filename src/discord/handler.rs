@@ -21,10 +21,19 @@ use serenity::{
 
 use crate::{
     AppState,
-    lua::{LuaEventContext, LuaExecutionContext},
+    lua::{
+        LuaAction, LuaCommandDefinition, LuaCommandRoute, LuaEngineError, LuaEventContext,
+        LuaExecutionContext,
+    },
 };
 
-use super::{commands, executor};
+use super::{
+    commands,
+    executor::{self, ActionOrigin},
+    prefix,
+};
+
+use crate::discord::{noctis_community, probot_log, tempvoice};
 
 pub struct Handler {
     state: AppState,
@@ -32,6 +41,7 @@ pub struct Handler {
     commands_registered: AtomicBool,
 
     recent_joins: DashMap<GuildId, Vec<Instant>>,
+    noctis: Option<noctis_community::Runtime>,
 }
 
 impl Handler {
@@ -42,7 +52,30 @@ impl Handler {
             commands_registered: AtomicBool::new(false),
 
             recent_joins: DashMap::new(),
+            noctis: None,
         }
+    }
+
+    pub(super) fn with_noctis(
+        mut self,
+        pool: Option<sqlx::PgPool>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        self.noctis = pool.map(|pool| {
+            noctis_community::Runtime::new(
+                pool,
+                shutdown,
+                self.state.config.discord_dev_guild_id.map(GuildId::new),
+            )
+        });
+        self
+    }
+
+    fn noctis_pool(&self, guild: GuildId) -> Option<&sqlx::PgPool> {
+        self.noctis
+            .as_ref()
+            .filter(|runtime| runtime.allows(guild))
+            .map(|runtime| &runtime.pool)
     }
 }
 
@@ -51,6 +84,9 @@ impl Handler {
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         self.state.is_gateway_ready.store(true, Ordering::SeqCst);
+        if let Some(runtime) = &self.noctis {
+            runtime.start(&ctx);
+        }
 
         self.state
             .metrics
@@ -332,9 +368,27 @@ impl EventHandler for Handler {
             .discord_events_total
             .fetch_add(1, Ordering::Relaxed);
 
+        if let Interaction::Component(component) = &interaction
+            && tempvoice::handles_component(component)
+            && let Some(guild) = component.guild_id
+            && let Some(pool) = self.noctis_pool(guild)
+        {
+            noctis_community::warn_if_failed(
+                tempvoice::component(&ctx, pool, component),
+                "tempvoice_component",
+            )
+            .await;
+            return;
+        }
+
         let Interaction::Command(command) = interaction else {
             return;
         };
+        if let Some(dev_guild) = self.state.config.discord_dev_guild_id
+            && command.guild_id.map(GuildId::get) != Some(dev_guild)
+        {
+            return;
+        }
 
         if let Err(error) = handle_command(&ctx, &self.state, &command).await {
             self.state
@@ -373,9 +427,57 @@ impl EventHandler for Handler {
             return;
         }
 
+        if let Some(runtime) = &self.noctis
+            && message.guild_id.is_none()
+        {
+            match super::noctis_modmail::handle_dm(&ctx, &self.state, &runtime.pool, &message).await
+            {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(_) => {
+                    tracing::warn!("Imported Modmail could not relay DM");
+                    return;
+                }
+            }
+        }
+
+        if let Some(guild_id) = message.guild_id
+            && let Some(pool) = self.noctis_pool(guild_id)
+        {
+            match super::noctis_modmail::handle_staff(&ctx, &self.state, pool, guild_id, &message)
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(_) => {
+                    tracing::warn!("Imported Modmail staff operation failed");
+                    return;
+                }
+            }
+        }
+
         let Some(guild_id) = message.guild_id else {
+            if super::modmail::handle_dm(&ctx, &self.state, &message)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Modmail DM could not be relayed");
+            }
             return;
         };
+
+        if message.content.starts_with('!')
+            && let Err(error) = prefix::handle(
+                &ctx,
+                &self.state,
+                &message,
+                guild_id,
+                self.noctis_pool(guild_id),
+            )
+            .await
+        {
+            tracing::warn!(?error, "Prefix command could not be handled");
+        }
 
         self.state.sticky_coordinator.enqueue_refresh(
             ctx.http.clone(),
@@ -383,6 +485,14 @@ impl EventHandler for Handler {
             message.channel_id,
             message.id,
         );
+
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::archive_message(pool, guild_id, &message),
+                "probot_archive_message",
+            )
+            .await;
+        }
 
         let stickers: Vec<crate::asset_analytics::ParsedSticker> = message
             .sticker_items
@@ -476,6 +586,14 @@ impl EventHandler for Handler {
             Some(message.author.id),
         )
         .await;
+
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                super::custom_commands::respond_to_text(&ctx, pool, guild_id, &message),
+                "custom_command",
+            )
+            .await;
+        }
 
         let is_definitely_non_thread = ctx
             .cache
@@ -610,6 +728,27 @@ impl EventHandler for Handler {
             None => false,
         };
 
+        if (content_changed || attachments_changed)
+            && let Some(pool) = self.noctis_pool(guild_id)
+        {
+            noctis_community::warn_if_failed(
+                probot_log::archive_edit(pool, guild_id, &event),
+                "probot_archive_edit",
+            )
+            .await;
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild_id,
+                    probot_log::Lane::Message,
+                    "Message edited",
+                    format!("Message `{}` in channel `{}`.", event.id, event.channel_id),
+                ),
+                "probot_message",
+            )
+            .await;
+        }
         let author_id = author.id;
         let author_name = author.name.clone();
         let author_global_name = author.global_name.clone();
@@ -733,6 +872,20 @@ impl EventHandler for Handler {
             .fetch_add(1, Ordering::Relaxed);
 
         let guild_id = new_member.guild_id;
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild_id,
+                    probot_log::Lane::Member,
+                    "Member joined",
+                    format!("Member `{}` joined.", new_member.user.id),
+                ),
+                "probot_member",
+            )
+            .await;
+        }
 
         let now = Instant::now();
 
@@ -863,7 +1016,7 @@ impl EventHandler for Handler {
 
     async fn guild_member_update(
         &self,
-        _ctx: Context,
+        ctx: Context,
         old_if_available: Option<Member>,
         _new: Option<Member>,
         event: serenity::all::GuildMemberUpdateEvent,
@@ -878,6 +1031,22 @@ impl EventHandler for Handler {
         let roles: Vec<String> = event.roles.iter().map(|r| r.get().to_string()).collect();
         let joined_at = Timestamp::from_second(event.joined_at.unix_timestamp()).ok();
 
+        if let Some(pool) = self.noctis_pool(event.guild_id) {
+            let mut role_ids = roles.clone();
+            role_ids.sort_unstable();
+            noctis_community::warn_if_failed(
+                probot_log::record_change(
+                    &ctx,
+                    pool,
+                    event.guild_id,
+                    probot_log::Snapshot::Member,
+                    u_id_str.clone(),
+                    json!({"nick": event.nick, "roles": role_ids}),
+                ),
+                "probot_member_snapshot",
+            )
+            .await;
+        }
         let old_nick = old_if_available.as_ref().and_then(|m| m.nick.as_deref());
         let new_nick = event.nick.as_deref();
         if old_nick != new_nick {
@@ -962,6 +1131,20 @@ impl EventHandler for Handler {
 
         let guild_str = guild_id.get().to_string();
         let user_str = user.id.get().to_string();
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild_id,
+                    probot_log::Lane::Member,
+                    "Member left",
+                    format!("Member `{}` left.", user.id),
+                ),
+                "probot_member",
+            )
+            .await;
+        }
 
         if let Err(error) = self
             .state
@@ -1051,6 +1234,26 @@ impl EventHandler for Handler {
             return;
         };
 
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::mark_deleted(pool, guild_id, channel_id, deleted_message_id),
+                "probot_archive_delete",
+            )
+            .await;
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild_id,
+                    probot_log::Lane::Message,
+                    "Message deleted",
+                    format!("Message `{deleted_message_id}` in channel `{channel_id}`."),
+                ),
+                "probot_message",
+            )
+            .await;
+        }
+
         let event = LuaEventContext {
             name: "message_delete".to_owned(),
 
@@ -1136,6 +1339,35 @@ impl EventHandler for Handler {
             if new.user_id != bot_id {
                 let old_voice = old.and_then(|o| o.channel_id);
                 let new_voice = new.channel_id;
+                if old_voice != new_voice
+                    && let Some(pool) = self.noctis_pool(guild_id)
+                {
+                    let display = |channel: Option<ChannelId>| {
+                        channel.map_or_else(|| "disconnected".to_owned(), |id| format!("`{id}`"))
+                    };
+                    noctis_community::warn_if_failed(
+                        probot_log::emit(
+                            &ctx,
+                            pool,
+                            guild_id,
+                            probot_log::Lane::Voice,
+                            "Voice channel changed",
+                            format!(
+                                "Member `{}` moved from {} to {}.",
+                                new.user_id,
+                                display(old_voice),
+                                display(new_voice)
+                            ),
+                        ),
+                        "probot_voice_change",
+                    )
+                    .await;
+                    noctis_community::warn_if_failed(
+                        tempvoice::voice_changed(&ctx, pool, guild_id, &new),
+                        "tempvoice_join",
+                    )
+                    .await;
+                }
                 if let Err(err) = crate::discord::companion::reconcile_companion_channel_access(
                     &ctx,
                     &self.state,
@@ -1154,6 +1386,74 @@ impl EventHandler for Handler {
                     );
                 }
             }
+        }
+    }
+
+    async fn guild_role_update(
+        &self,
+        ctx: Context,
+        _old: Option<serenity::all::Role>,
+        new: serenity::all::Role,
+    ) {
+        if let Some(pool) = self.noctis_pool(new.guild_id) {
+            noctis_community::warn_if_failed(probot_log::record_change(&ctx, pool, new.guild_id, probot_log::Snapshot::Role, new.id.to_string(), json!({"name": new.name, "position": new.position, "permissions": new.permissions.bits().to_string(), "mentionable": new.mentionable})), "probot_role_snapshot").await;
+        }
+    }
+
+    async fn guild_role_create(&self, ctx: Context, role: serenity::all::Role) {
+        if let Some(pool) = self.noctis_pool(role.guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    role.guild_id,
+                    probot_log::Lane::Role,
+                    "Role created",
+                    format!("Role `{}` was created.", role.id),
+                ),
+                "probot_role",
+            )
+            .await;
+        }
+    }
+
+    async fn guild_role_delete(
+        &self,
+        ctx: Context,
+        guild: GuildId,
+        id: serenity::all::RoleId,
+        _role: Option<serenity::all::Role>,
+    ) {
+        if let Some(pool) = self.noctis_pool(guild) {
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild,
+                    probot_log::Lane::Role,
+                    "Role deleted",
+                    format!("Role `{id}` was deleted."),
+                ),
+                "probot_role",
+            )
+            .await;
+        }
+    }
+
+    async fn guild_update(
+        &self,
+        ctx: Context,
+        _old: Option<serenity::all::Guild>,
+        new: serenity::all::PartialGuild,
+    ) {
+        if let Some(pool) = self.noctis_pool(new.id) {
+            noctis_community::warn_if_failed(probot_log::record_change(&ctx, pool, new.id, probot_log::Snapshot::Guild, new.id.to_string(), json!({"name": new.name, "owner_id": new.owner_id.to_string(), "verification_level": new.verification_level})), "probot_guild_snapshot").await;
+        }
+    }
+
+    async fn channel_update(&self, ctx: Context, _old: Option<GuildChannel>, new: GuildChannel) {
+        if let Some(pool) = self.noctis_pool(new.guild_id) {
+            noctis_community::warn_if_failed(probot_log::record_change(&ctx, pool, new.guild_id, probot_log::Snapshot::Channel, new.id.to_string(), json!({"name": new.name, "parent_id": new.parent_id, "nsfw": new.nsfw, "position": new.position})), "probot_channel_snapshot").await;
         }
     }
 
@@ -1407,47 +1707,92 @@ const fn is_thread_channel_type(kind: serenity::all::ChannelType) -> bool {
 }
 
 async fn resolve_thread_parent_id(
-    ctx: &serenity::client::Context,
-    guild_id: serenity::all::GuildId,
-    channel_id: serenity::all::ChannelId,
-) -> Option<String> {
-    if let Some(guild) = ctx.cache.guild(guild_id) {
-        if let Some(ch) = guild.channels.get(&channel_id) {
-            if is_thread_channel_type(ch.kind) {
-                return ch.parent_id.map(|p| p.get().to_string());
-            }
-            return None;
+    ctx: &Context,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+) -> anyhow::Result<Option<String>> {
+    let cached = ctx.cache.guild(guild_id).and_then(|guild| {
+        guild
+            .channels
+            .get(&channel_id)
+            .or_else(|| guild.threads.iter().find(|thread| thread.id == channel_id))
+            .map(|channel| (channel.kind, channel.parent_id))
+    });
+    let (kind, parent_id) = match cached {
+        Some(channel) => channel,
+        None => {
+            let channel = prefix::guild_channel(&ctx.http, guild_id, channel_id).await?;
+            (channel.kind, channel.parent_id)
         }
-        if let Some(th) = guild.threads.iter().find(|t| t.id == channel_id) {
-            if is_thread_channel_type(th.kind) {
-                return th.parent_id.map(|p| p.get().to_string());
-            }
-            return None;
-        }
+    };
+    if is_thread_channel_type(kind) {
+        let parent = parent_id.ok_or_else(|| anyhow::anyhow!("thread parent is unavailable"))?;
+        return Ok(Some(parent.to_string()));
     }
-    if let Ok(ch) = ctx.http.get_channel(channel_id).await
-        && let Some(gc) = ch.guild()
-        && gc.guild_id == guild_id
-        && is_thread_channel_type(gc.kind)
-    {
-        return gc.parent_id.map(|p| p.get().to_string());
-    }
-    None
+    Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn evaluate_command_guard(
+pub(super) async fn actor_policy_context(
+    ctx: &Context,
+    origin: &ActionOrigin,
+    guild_id: GuildId,
+) -> anyhow::Result<crate::policy::PolicyContext> {
+    use anyhow::Context as _;
+    let user = origin.actor_id.context("missing actor for access policy")?;
+    let channel = origin
+        .channel_id
+        .context("missing channel for access policy")?;
+
+    let (owner, roles, voice) = {
+        let guild = ctx.cache.guild(guild_id).context("server is unavailable")?;
+        let roles = origin
+            .actor_roles
+            .iter()
+            .map(|id| {
+                let role = guild.roles.get(id).context("server role is unavailable")?;
+                Ok((id.to_string(), i64::from(role.position)))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let voice = guild
+            .voice_states
+            .get(&user)
+            .and_then(|state| state.channel_id)
+            .map(|channel| channel.to_string());
+        (guild.owner_id == user, roles, voice)
+    };
+    // Modmail intake supplies a verified DM channel paired with a separate guild membership.
+    let thread_parent_id = if origin.enforce_actor_permissions {
+        resolve_thread_parent_id(ctx, guild_id, channel).await?
+    } else {
+        None
+    };
+    Ok(crate::policy::PolicyContext {
+        guild_id: guild_id.to_string(),
+        user_id: user.to_string(),
+        roles,
+        channel_id: channel.to_string(),
+        thread_parent_id,
+        voice_channel_id: voice,
+        is_guild_owner: owner,
+        is_administrator: origin
+            .actor_permissions
+            .contains(Permissions::ADMINISTRATOR),
+    })
+}
+
+pub(super) async fn command_denial(
     ctx: &Context,
     state: &AppState,
-    command: &CommandInteraction,
+    origin: &ActionOrigin,
     module_id: &str,
     command_name: &str,
-    enabled: bool,
-    deferred: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    responded: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> anyhow::Result<bool> {
-    let user_id = command.user.id.get().to_string();
-    let guild_id_str = command.guild_id.map(|id| id.get().to_string());
+    locale: &str,
+) -> Option<String> {
+    let (Some(user), Some(_)) = (origin.actor_id, origin.channel_id) else {
+        return Some("Command actor or channel is unavailable.".to_owned());
+    };
+    let user_id = user.to_string();
+    let guild_id_str = origin.guild_id.map(|id| id.to_string());
 
     let rate_decision =
         state
@@ -1463,7 +1808,7 @@ async fn evaluate_command_guard(
         let retry_secs = rate_decision.reset_after.as_secs().max(1);
 
         let msg = crate::translations::t_args(
-            &command.locale,
+            locale,
             "system.rate_limited",
             &[
                 ("command", command_name),
@@ -1471,56 +1816,14 @@ async fn evaluate_command_guard(
             ],
         );
 
-        respond_or_edit(ctx, command, deferred, responded, &msg).await?;
-        return Ok(false);
+        return Some(msg);
     }
 
-    if let Some(guild_id) = command.guild_id {
+    if let Some(guild_id) = origin.guild_id {
         let guild_id_str = guild_id.get().to_string();
 
-        let mut roles_with_pos: Vec<(String, i64)> = Vec::new();
-        let mut is_guild_owner = false;
-        let mut voice_channel_id = None;
-
-        if let Some(guild) = ctx.cache.guild(guild_id) {
-            is_guild_owner = command.user.id == guild.owner_id;
-            if let Some(member) = command.member.as_ref() {
-                for role_id in &member.roles {
-                    let pos = guild
-                        .roles
-                        .get(role_id)
-                        .map(|r| r.position as i64)
-                        .unwrap_or(0);
-                    roles_with_pos.push((role_id.get().to_string(), pos));
-                }
-            }
-            if let Some(voice_state) = guild.voice_states.get(&command.user.id) {
-                voice_channel_id = voice_state.channel_id.map(|c| c.get().to_string());
-            }
-        } else if let Some(member) = command.member.as_ref() {
-            for role_id in &member.roles {
-                roles_with_pos.push((role_id.get().to_string(), 0));
-            }
-        }
-
-        let is_administrator = command
-            .member
-            .as_ref()
-            .and_then(|m| m.permissions)
-            .map(|p| p.contains(serenity::all::Permissions::ADMINISTRATOR))
-            .unwrap_or(false);
-
-        let thread_parent_id = resolve_thread_parent_id(ctx, guild_id, command.channel_id).await;
-
-        let policy_ctx = crate::policy::PolicyContext {
-            guild_id: guild_id_str.clone(),
-            user_id: user_id.clone(),
-            roles: roles_with_pos,
-            channel_id: command.channel_id.get().to_string(),
-            thread_parent_id,
-            voice_channel_id,
-            is_guild_owner,
-            is_administrator,
+        let Ok(policy_ctx) = actor_policy_context(ctx, origin, guild_id).await else {
+            return Some("Server context for access policy is temporarily unavailable.".to_owned());
         };
 
         let db_revision = match state.storage.get_policy_revision(&guild_id_str).await {
@@ -1531,15 +1834,10 @@ async fn evaluate_command_guard(
                     guild_id = %guild_id_str,
                     "Failed to fetch policy revision from storage; policy fail-closed"
                 );
-                respond_or_edit(
-                    ctx,
-                    command,
-                    deferred,
-                    responded,
-                    "Access policy service is temporarily unavailable. Please try again later.",
-                )
-                .await?;
-                return Ok(false);
+                return Some(
+                    "Access policy service is temporarily unavailable. Please try again later."
+                        .to_owned(),
+                );
             }
         };
 
@@ -1554,15 +1852,7 @@ async fn evaluate_command_guard(
                             guild_id = %guild_id_str,
                             "Failed to list policy rules from storage; policy fail-closed"
                         );
-                        respond_or_edit(
-                            ctx,
-                            command,
-                            deferred,
-                            responded,
-                            "Access policy service is temporarily unavailable. Please try again later.",
-                        )
-                        .await?;
-                        return Ok(false);
+                        return Some("Access policy service is temporarily unavailable. Please try again later.".to_owned());
                     }
                 };
                 state
@@ -1579,15 +1869,14 @@ async fn evaluate_command_guard(
 
         let outcome = state
             .policy_engine
-            .evaluate(&policy_ctx, &resource, &rules, enabled);
+            .evaluate(&policy_ctx, &resource, &rules, true);
 
         if !outcome.allowed {
-            respond_or_edit(ctx, command, deferred, responded, &outcome.reason).await?;
-            return Ok(false);
+            return Some(outcome.reason);
         }
     }
 
-    Ok(true)
+    None
 }
 
 async fn execute_command_inner(
@@ -1601,166 +1890,182 @@ async fn execute_command_inner(
         return handle_policy_builtin_command(ctx, state, command, deferred, responded).await;
     }
 
-    if command.data.name == "duty" {
-        if !evaluate_command_guard(
-            ctx, state, command, "duty", "duty", true, deferred, responded,
-        )
-        .await?
+    let origin = ActionOrigin::for_slash(command);
+    let name = command.data.name.as_str();
+    if commands::HOST_COMMAND_NAMES.contains(&name) {
+        if let Some(reason) = command_denial(ctx, state, &origin, name, name, &command.locale).await
         {
-            return Ok(());
+            return respond_or_edit(ctx, command, deferred, responded, &reason).await;
         }
-        return handle_duty_builtin_command(ctx, state, command, deferred, responded).await;
+        return match name {
+            "duty" => handle_duty_builtin_command(ctx, state, command, deferred, responded).await,
+            "help" => handle_help_builtin_command(ctx, state, command, deferred, responded).await,
+            "emoji" => handle_emoji_builtin_command(ctx, state, command, deferred, responded).await,
+            "sticker" => {
+                handle_sticker_builtin_command(ctx, state, command, deferred, responded).await
+            }
+            _ => unreachable!("policy is handled above"),
+        };
     }
 
-    if command.data.name == "help" {
-        if !evaluate_command_guard(
-            ctx, state, command, "help", "help", true, deferred, responded,
-        )
-        .await?
-        {
-            return Ok(());
-        }
-        return handle_help_builtin_command(ctx, state, command, deferred, responded).await;
-    }
-
-    if command.data.name == "emoji" {
-        if !evaluate_command_guard(
-            ctx, state, command, "emoji", "emoji", true, deferred, responded,
-        )
-        .await?
-        {
-            return Ok(());
-        }
-        return handle_emoji_builtin_command(ctx, state, command, deferred, responded).await;
-    }
-
-    if command.data.name == "sticker" {
-        if !evaluate_command_guard(
-            ctx, state, command, "sticker", "sticker", true, deferred, responded,
-        )
-        .await?
-        {
-            return Ok(());
-        }
-        return handle_sticker_builtin_command(ctx, state, command, deferred, responded).await;
-    }
-
-    let Some(module_id) = state.scripts.module_for_command(&command.data.name).await else {
-        respond_or_edit(
+    let branch = only_slash_branch(&command.data.options);
+    let Some(route) = state
+        .scripts
+        .command_route(name, branch.map(|option| option.name.as_str()), false)
+        .await
+    else {
+        return respond_or_edit(
             ctx,
             command,
             deferred,
             responded,
             &crate::translations::t(&command.locale, "system.command_unavailable"),
         )
-        .await?;
-
-        return Ok(());
+        .await;
+    };
+    let options = if route.definition().slash_group.is_some() {
+        if command.guild_id.is_none() || command.member.is_none() {
+            return respond_or_edit(
+                ctx,
+                command,
+                deferred,
+                responded,
+                &crate::translations::t(&command.locale, "system.command_unavailable"),
+            )
+            .await;
+        }
+        let Some(CommandDataOptionValue::SubCommand(options)) = branch.map(|branch| &branch.value)
+        else {
+            anyhow::bail!("invalid grouped slash command payload");
+        };
+        options_to_json(options)
+    } else {
+        options_to_json(&command.data.options)
     };
 
-    let Some(manifest) = state.scripts.manifest(&module_id).await else {
-        respond_or_edit(
-            ctx,
-            command,
-            deferred,
-            responded,
-            &crate::translations::t(&command.locale, "system.module_not_loaded"),
-        )
-        .await?;
-
-        return Ok(());
+    let invocation = LuaInvocation {
+        origin: &origin,
+        user: &command.user,
+        locale: &command.locale,
+        options,
+        route: &route,
     };
+    match invoke_lua_command(ctx, state, invocation).await? {
+        LuaCommandResult::Denied(reason) => {
+            respond_or_edit(ctx, command, deferred, responded, &reason).await
+        }
+        LuaCommandResult::Actions(actions) => {
+            let is_deferred = deferred.load(Ordering::SeqCst);
+            responded.store(true, Ordering::SeqCst);
+            executor::execute_command_actions(
+                ctx,
+                state,
+                command,
+                route.module_id(),
+                &actions,
+                is_deferred,
+            )
+            .await
+        }
+    }
+}
 
-    let (enabled, config) = match command.guild_id {
-        Some(guild_id) => match state
-            .storage
-            .get_module_settings(&guild_id.get().to_string(), &module_id)
-            .await?
+fn only_slash_branch(options: &[CommandDataOption]) -> Option<&CommandDataOption> {
+    match options {
+        [option]
+            if matches!(
+                option.value,
+                CommandDataOptionValue::SubCommand(_) | CommandDataOptionValue::SubCommandGroup(_)
+            ) =>
         {
-            Some(settings) => (settings.enabled, settings.config),
+            Some(option)
+        }
+        _ => None,
+    }
+}
 
-            None => (
-                manifest.default_enabled,
-                state.scripts.default_config(&module_id).await,
-            ),
-        },
+pub(super) struct LuaInvocation<'a> {
+    pub origin: &'a ActionOrigin,
+    pub user: &'a User,
+    pub locale: &'a str,
+    pub options: Value,
+    pub route: &'a LuaCommandRoute,
+}
 
-        None => (
-            manifest.default_enabled,
-            state.scripts.default_config(&module_id).await,
-        ),
+pub(super) enum LuaCommandResult {
+    Denied(String),
+    Actions(Vec<LuaAction>),
+}
+
+pub(super) fn allows_command_permissions(
+    definition: &LuaCommandDefinition,
+    actual: Permissions,
+) -> bool {
+    definition
+        .default_member_permissions
+        .as_ref()
+        .is_none_or(|value| {
+            let Some(required) = value.parse::<u64>().ok().and_then(Permissions::from_bits) else {
+                return false;
+            };
+            actual.contains(Permissions::ADMINISTRATOR)
+                || (!required.is_empty() && actual.contains(required))
+        })
+}
+
+pub(super) async fn invoke_lua_command(
+    ctx: &Context,
+    state: &AppState,
+    input: LuaInvocation<'_>,
+) -> anyhow::Result<LuaCommandResult> {
+    let LuaInvocation {
+        origin,
+        user,
+        locale,
+        options,
+        route,
+    } = input;
+    let module_id = route.module_id();
+    let definition = route.definition();
+    let deny = |key| LuaCommandResult::Denied(crate::translations::t(locale, key));
+    let guild_id = origin.guild_id.map(|id| id.to_string());
+    let settings = match guild_id.as_deref() {
+        Some(id) => state.storage.get_module_settings(id, module_id).await?,
+        None => None,
     };
 
-    if !enabled {
-        respond_or_edit(
-            ctx,
-            command,
-            deferred,
-            responded,
-            &crate::translations::t(&command.locale, "system.module_disabled"),
-        )
-        .await?;
+    let config = match settings {
+        Some(settings) if settings.enabled => settings.config,
+        None if route.default_enabled() => route.default_config(),
+        _ => return Ok(deny("system.module_disabled")),
+    };
 
-        return Ok(());
-    }
-
-    if !evaluate_command_guard(
-        ctx,
-        state,
-        command,
-        &module_id,
-        &command.data.name,
-        enabled,
-        deferred,
-        responded,
-    )
-    .await?
+    if let Some(reason) =
+        command_denial(ctx, state, origin, module_id, &definition.name, locale).await
     {
-        return Ok(());
+        return Ok(LuaCommandResult::Denied(reason));
     }
-
-    let member_roles = command
-        .member
-        .as_ref()
-        .map(|member| {
-            member
-                .roles
-                .iter()
-                .map(|role_id| role_id.get().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let member_permissions = command
-        .member
-        .as_ref()
-        .and_then(|member| member.permissions)
-        .map_or_else(
-            || "0".to_owned(),
-            |permissions| permissions.bits().to_string(),
-        );
+    if guild_id.is_some() && !allows_command_permissions(definition, origin.actor_permissions) {
+        return Ok(LuaCommandResult::Denied(
+            "You do not have permission to use this command.".to_owned(),
+        ));
+    }
 
     let execution_context = LuaExecutionContext {
-        guild_id: command.guild_id.map(|id| id.get().to_string()),
-
-        channel_id: command.channel_id.get().to_string(),
-
-        user_id: command.user.id.get().to_string(),
-
-        user_name: command
-            .user
+        guild_id,
+        channel_id: origin
+            .channel_id
+            .ok_or_else(|| anyhow::anyhow!("missing command channel"))?
+            .to_string(),
+        user_id: user.id.to_string(),
+        user_name: user
             .global_name
             .clone()
-            .unwrap_or_else(|| command.user.name.clone()),
-
-        member_roles,
-
-        member_permissions,
-
-        locale: command.locale.clone(),
-
-        options: options_to_json(&command.data.options),
-
+            .unwrap_or_else(|| user.name.clone()),
+        member_roles: origin.actor_roles.iter().map(|id| id.to_string()).collect(),
+        member_permissions: origin.actor_permissions.bits().to_string(),
+        locale: locale.to_owned(),
+        options,
         config,
     };
 
@@ -1768,30 +2073,22 @@ async fn execute_command_inner(
         .metrics
         .lua_commands_total
         .fetch_add(1, Ordering::Relaxed);
-
-    let actions = match state
+    match state
         .scripts
-        .execute_command(&module_id, &command.data.name, execution_context)
+        .execute_routed_command(route, execution_context)
         .await
     {
-        Ok(actions) => actions,
+        Ok(actions) => Ok(LuaCommandResult::Actions(actions)),
+        Err(LuaEngineError::CommandChanged) => Ok(deny("system.command_unavailable")),
         Err(err) if err.is_busy() => {
             state
                 .metrics
                 .lua_commands_overloaded_total
                 .fetch_add(1, Ordering::Relaxed);
-            let msg = crate::translations::t(&command.locale, "system.bot_busy");
-            respond_or_edit(ctx, command, deferred, responded, &msg).await?;
-            return Ok(());
+            Ok(deny("system.bot_busy"))
         }
-        Err(err) => return Err(err.into()),
-    };
-
-    let is_deferred = deferred.load(Ordering::SeqCst);
-
-    responded.store(true, Ordering::SeqCst);
-
-    executor::execute_command_actions(ctx, state, command, &module_id, &actions, is_deferred).await
+        Err(err) => Err(err.into()),
+    }
 }
 
 async fn handle_policy_builtin_command(
@@ -1840,6 +2137,25 @@ async fn handle_policy_builtin_command(
     }
 
     let options = options_to_json(&command.data.options);
+    if let Some(enabled) = options
+        .get("prefix")
+        .and_then(|options| options.get("enabled"))
+        .and_then(Value::as_bool)
+    {
+        prefix::set_enabled(
+            &state.storage,
+            &guild_id_str,
+            &command.user.id.to_string(),
+            enabled,
+        )
+        .await?;
+        let text = if enabled {
+            "The ! command bridge is enabled for this server."
+        } else {
+            "The ! command bridge is disabled for this server."
+        };
+        return respond_or_edit(ctx, command, deferred, responded, text).await;
+    }
     if let Some(reset_opts) = options.get("reset") {
         let confirmed = reset_opts
             .get("confirm")
@@ -1915,7 +2231,20 @@ async fn handle_policy_builtin_command(
             }
         }
 
-        let thread_parent_id = resolve_thread_parent_id(ctx, guild_id, command.channel_id).await;
+        let thread_parent_id =
+            match resolve_thread_parent_id(ctx, guild_id, command.channel_id).await {
+                Ok(parent) => parent,
+                Err(_) => {
+                    return respond_or_edit(
+                        ctx,
+                        command,
+                        deferred,
+                        responded,
+                        "Server context for access policy is temporarily unavailable.",
+                    )
+                    .await;
+                }
+            };
 
         let policy_ctx = crate::policy::PolicyContext {
             guild_id: guild_id_str.clone(),

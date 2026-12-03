@@ -13,7 +13,8 @@ RUN apt-get update \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
+COPY crates ./crates
 COPY src ./src
 COPY migrations ./migrations
 COPY scripts ./scripts
@@ -21,6 +22,7 @@ COPY web ./web
 COPY translations ./translations
 
 RUN cargo build --locked --release \
+    && bash scripts/check-dalek-build.sh release \
     && test -x target/release/rusty-discord-bot
 
 FROM debian:${DEBIAN_SUITE}-slim AS runtime

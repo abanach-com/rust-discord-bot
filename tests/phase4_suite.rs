@@ -91,7 +91,9 @@ async fn test_web_state() -> (
 
 #[tokio::test]
 async fn test_phase4_integrations_and_extensibility_suite() {
-    let (state, _) = test_web_state().await;
+    let (mut state, _) = test_web_state().await;
+    // Exercise the HTTP fallback for both games without contacting the live provider.
+    state.poe_league_provider = None;
     let guild_id = "111000000000000001";
     let guild_id_2 = "111000000000000002";
     let user_id = "user_phase4_operator";
@@ -5089,7 +5091,14 @@ async fn test_marketplace_immutable_releases_and_version_pinning_http_issue_407(
         .await
         .unwrap();
     assert_eq!(list_rel_resp.status(), reqwest::StatusCode::OK);
-    let releases_json: Vec<serde_json::Value> = list_rel_resp.json().await.unwrap();
+    let page: serde_json::Value = list_rel_resp.json().await.unwrap();
+    let releases_json = page["releases"].as_array().unwrap();
+    assert!(page["next_cursor"].is_null());
+    assert!(
+        releases_json
+            .iter()
+            .all(|release| release.get("manifest").is_none())
+    );
     assert_eq!(releases_json.len(), 2);
     assert_eq!(releases_json[0]["version"], "2.0.0");
     assert_eq!(releases_json[1]["version"], "1.0.0");

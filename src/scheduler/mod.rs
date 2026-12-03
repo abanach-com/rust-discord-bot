@@ -3,6 +3,7 @@ use jiff::SignedDuration;
 mod memory;
 mod model;
 mod postgres;
+pub mod recurring;
 pub mod time;
 
 use std::{sync::Arc, time::Duration as StdDuration};

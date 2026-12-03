@@ -27,7 +27,7 @@ pub const HOST_COMMAND_COUNT: usize = HOST_COMMAND_NAMES.len();
 pub const MAX_LUA_COMMANDS: usize = MAX_CHAT_INPUT_COMMANDS_PER_SCOPE - HOST_COMMAND_COUNT;
 
 pub async fn register(ctx: &Context, state: &AppState) -> Result<usize> {
-    let definitions = state.scripts.command_definitions().await;
+    let definitions = state.scripts.slash_command_definitions().await;
     let scope = if state.config.discord_dev_guild_id.is_some() {
         RegistrationScope::Guild
     } else {
@@ -86,6 +86,21 @@ pub fn build_policy_command(scope: RegistrationScope) -> CreateCommand {
     let mut command = CreateCommand::new("policy")
         .description("Inspect or reset command policy rules")
         .default_member_permissions(Permissions::ADMINISTRATOR)
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "prefix",
+                "Configure the ! command bridge",
+            )
+            .add_sub_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Boolean,
+                    "enabled",
+                    "Enable the ! command bridge",
+                )
+                .required(true),
+            ),
+        )
         .add_option(
             CreateCommandOption::new(
                 CommandOptionType::SubCommand,
@@ -597,12 +612,20 @@ mod tests {
             let val = serde_json::to_value(&cmd).expect("serialize policy command");
             assert_eq!(val["name"], "policy");
             let options = val["options"].as_array().expect("options array");
-            assert_eq!(options.len(), 3);
+            assert_eq!(options.len(), 4);
 
             let subnames: Vec<&str> = options.iter().filter_map(|o| o["name"].as_str()).collect();
+            assert!(subnames.contains(&"prefix"));
             assert!(subnames.contains(&"reset"));
             assert!(subnames.contains(&"explain"));
             assert!(subnames.contains(&"canrun"));
+
+            let prefix_opt = options.iter().find(|o| o["name"] == "prefix").unwrap();
+            let prefix_sub = prefix_opt["options"].as_array().unwrap();
+            assert_eq!(prefix_sub.len(), 1);
+            assert_eq!(prefix_sub[0]["name"], "enabled");
+            assert_eq!(prefix_sub[0]["type"], 5);
+            assert_eq!(prefix_sub[0]["required"], true);
 
             let reset_opt = options.iter().find(|o| o["name"] == "reset").unwrap();
             let reset_sub = reset_opt["options"].as_array().unwrap();

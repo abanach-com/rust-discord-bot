@@ -34,6 +34,25 @@ To enforce quality gates before merging into `main`, repository settings should 
    - Prevent administrative bypass where feasible.
 2. Note: Modifying GitHub repository branch rules requires administrative privileges on `abanach-com/rust-discord-bot` (Settings -> Branches / Rulesets). Token with standard write permissions cannot modify branch protection directly.
 
+## Voice dependency build policy
+
+The bot compiles the locked `curve25519-dalek` 4.1.3 through Songbird's voice
+stack. The bot build script requires stable Rust and
+rejects bootstrap and explicit nightly configuration. This preserves the
+unaffected backends documented by
+[RustSec](https://rustsec.org/advisories/RUSTSEC-2026-0620.html#workaround),
+including the default SIMD backend without AVX-512 on stable x86-64.
+The CI builds and the production Docker build verify the resolved version and
+the dependency's effective compiler configuration.
+
+Cargo's advisory checks continue to report RUSTSEC-2026-0620 for 4.1.3.
+Reassess the build guard and version check when the voice stack adopts a
+patched release recognized by RustSec.
+
+The Noctis migrator has its own lockfile and dependency audit. It shares the
+credential encryption crate with the bot. Its voice-free dependency graph is
+checked independently of the bot build and the end-to-end import test.
+
 ## Date and time dependencies
 
 Application timestamps and calendar dates use Jiff 1.0.0. The Jiff SQLx adapter

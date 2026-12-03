@@ -2,6 +2,8 @@
     "xp_min": 15,
     "xp_max": 25,
     "xp_cooldown_seconds": 60,
+    "voice_xp_per_minute": 0,
+    "voice_affinity_enabled": false,
     "daily_base_reward": 100,
     "daily_streak_bonus": 10,
     "role_rewards": []

@@ -73,11 +73,17 @@ jobs:
           cargo check --locked
           git diff --exit-code Cargo.lock
 
+      - name: Verify the voice dependency build policy
+        run: |
+          rustc --edition 2024 --test build.rs -o "$RUNNER_TEMP/voice-build-policy"
+          "$RUNNER_TEMP/voice-build-policy"
+          bash scripts/check-dalek-build.sh dev
+
       - name: Run Clippy
         shell: bash
         run: |
           set -o pipefail
-          cargo clippy --locked --all-targets --all-features -- -D warnings 2>&1 | tee clippy.log
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings 2>&1 | tee clippy.log
 
       - name: Validate clean PostgreSQL migrations
         env:
@@ -97,6 +103,12 @@ jobs:
               --set ON_ERROR_STOP=1 \
               --file "${migration}"
           done
+          for fixture in m02_parity_fixture m04_fixture m05_community_fixture m06_fixture; do
+            createdb --host 127.0.0.1 --username zuckerbot --template zuckerbot_migration_check "$fixture"
+          done
+          for fixture in noctis_parity m02_recurring_fixture m02_runtime_fixture m05_recurring_fixture; do
+            createdb --host 127.0.0.1 --username zuckerbot "$fixture"
+          done
           psql --host 127.0.0.1 --port 5432 --username zuckerbot --dbname template1 --set ON_ERROR_STOP=1 -c "DROP DATABASE zuckerbot_migration_check;"
 
       - name: Run tests (including PostgreSQL integration tests)
@@ -105,7 +117,38 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked --all-features --no-fail-fast 2>&1 | tee tests.log
+          cargo test --locked --workspace --all-features --no-fail-fast 2>&1 | tee tests.log
+
+      - name: Run isolated Discord, PoB and XP parity tests
+        env:
+          M02_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m02_parity_fixture
+          M04_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m04_fixture
+          M05_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m05_community_fixture
+          NOCTIS_PARITY_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/noctis_parity
+        run: |
+          cargo test --locked --all-features --lib -- --ignored --test-threads=1 database_ planner_and_reference_paths_use_the_m03_schema
+          cargo test --locked --all-features --test noctis_parity -- --ignored --exact current_message_xp_cooldown_postgres
+          for guild in '' 701; do
+            NOCTIS_COMMUNITY_ENABLED=true DISCORD_DEV_GUILD_ID="$guild" \
+              cargo test --locked --all-features --test noctis_parity -- --ignored --exact message_xp_boosts_respect_development_guild_scope
+          done
+
+      - name: Verify recurring workers and Discord delivery reconciliation
+        env:
+          M02_RECURRING_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m02_recurring_fixture
+          M02_RUNTIME_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m02_runtime_fixture
+          M05_RECURRING_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m05_recurring_fixture
+        run: |
+          cargo test --locked --all-features --lib recurring_workers_preserve_schedule_across_failure_and_restart -- --ignored
+          cargo test --locked --all-features --lib live_supervisor_recovers_scoped_community_and_economy -- --ignored
+          cargo test --locked --all-features --lib discord::noctis_recurring:: -- --include-ignored --test-threads=1
+
+      - name: Exercise portal and Marketplace HTTP routes against PostgreSQL
+        env:
+          NOCTIS_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m06_fixture
+          NOCTIS_PUBLIC_GUILD_ID: "901"
+        run: |
+          cargo test --locked --all-features --test web -- --test-threads=1 noctis_portal_checks_session_guild_csrf_and_input_before_storage marketplace_release_limits_and_pagination_http noctis_readers::
 
       - name: Validate Docker Compose configuration
         shell: bash
@@ -134,6 +177,124 @@ jobs:
             release-build.log
           if-no-files-found: ignore
           retention-days: 7
+
+  noctis-etl:
+    name: Noctis migrator and database round trip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustc --version
+
+      - name: Check migrator formatting
+        run: cargo fmt --manifest-path tools/noctis-migrator/Cargo.toml -- --check
+
+      - name: Cache migrator build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/noctis-migrator
+
+      - name: Install workspace build dependencies
+        run: bash scripts/install-ci-dependencies.sh
+
+      - name: Verify the standalone migrator has no voice stack
+        run: |
+          if grep -Eq '^name = "(rusty-discord-bot|songbird|davey)"$' tools/noctis-migrator/Cargo.lock; then
+            echo "The standalone migrator lockfile must exclude the bot and its voice stack." >&2
+            exit 1
+          fi
+
+      - name: Audit standalone migrator dependencies
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: tools/noctis-migrator/Cargo.toml
+          command: check
+          arguments: --all-features --locked --config deny.toml
+
+      - name: Run migrator Clippy
+        run: cargo clippy --locked --manifest-path tools/noctis-migrator/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: Run migrator tests
+        run: cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml --all-features
+
+      - name: Run synthetic MariaDB to PostgreSQL round trip
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          containers=()
+          cleanup() {
+            if ((${#containers[@]})); then
+              docker rm --force --volumes "${containers[@]}" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          MARIADB_ROOT_PASSWORD=$(openssl rand -hex 32)
+          POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          export MARIADB_ROOT_PASSWORD POSTGRES_PASSWORD
+          printf '::add-mask::%s\n' "$MARIADB_ROOT_PASSWORD" "$POSTGRES_PASSWORD"
+
+          loopback=127.0.0.1
+          mariadb=$(docker run --detach --rm --publish "$loopback::3306" \
+            --env MARIADB_ROOT_PASSWORD --env MARIADB_DATABASE=m03_fixture \
+            --health-cmd 'healthcheck.sh --connect --innodb_initialized' \
+            --health-interval 2s --health-timeout 5s --health-retries 60 \
+            mariadb:11.8.10)
+          containers+=("$mariadb")
+          postgres=$(docker run --detach --rm --publish "$loopback::5432" \
+            --env POSTGRES_PASSWORD --env POSTGRES_DB=m03_fixture \
+            --health-cmd 'pg_isready --host 127.0.0.1 --username postgres --dbname m03_fixture' \
+            --health-interval 2s --health-timeout 5s --health-retries 60 \
+            postgres:18.6)
+          containers+=("$postgres")
+
+          wait_for_database() {
+            local container=$1 name=$2 deadline=$((SECONDS + 120)) status
+            while ((SECONDS < deadline)); do
+              status=$(docker inspect --format '{{.State.Health.Status}}' "$container")
+              case "$status" in
+                healthy) return 0 ;;
+                unhealthy) break ;;
+              esac
+              sleep 2
+            done
+            printf '%s fixture database did not become healthy\n' "$name" >&2
+            return 1
+          }
+          wait_for_database "$mariadb" MariaDB
+          wait_for_database "$postgres" PostgreSQL
+
+          mariadb_address=$(docker port "$mariadb" 3306/tcp)
+          postgres_address=$(docker port "$postgres" 5432/tcp)
+          if [[ ! "$mariadb_address" =~ ^127\.0\.0\.1:[0-9]+$ || ! "$postgres_address" =~ ^127\.0\.0\.1:[0-9]+$ ]]; then
+            echo 'Fixture databases must be published on IPv4 loopback only' >&2
+            exit 1
+          fi
+          export NOCTIS_FIXTURE_MYSQL_URL="mysql://root:${MARIADB_ROOT_PASSWORD}@${mariadb_address}/m03_fixture"
+          export NOCTIS_FIXTURE_POSTGRES_URL="postgres://postgres:${POSTGRES_PASSWORD}@${postgres_address}/m03_fixture"
+          unset MARIADB_ROOT_PASSWORD POSTGRES_PASSWORD
+
+          NOCTIS_FIXTURE_MIGRATOR_BIN=$(
+            cargo build --locked --manifest-path tools/noctis-migrator/Cargo.toml \
+              --bin noctis-migrator --message-format=json \
+              | python3 -c 'import json, sys; paths = [artifact["executable"] for artifact in map(json.loads, sys.stdin) if artifact.get("executable")]; assert len(paths) == 1; print(paths[0])'
+          )
+          export NOCTIS_FIXTURE_MIGRATOR_BIN
+          cargo test --locked --test noctis_import_round_trip \
+            -- --ignored --exact synthetic_mariadb_to_postgres_round_trip
+
+      - name: Rehearse the frozen copy, media reconciliation and rollback
+        run: |
+          bash tests/noctis-final-copy.sh
+          bash tests/vps-media-delta.sh
+          bash tests/vps-rollback.sh
 
   container:
     name: Build production container
@@ -167,6 +328,15 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan source and unpublished commits for sensitive data
+        env:
+          SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SCAN_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 scripts/check-no-secrets.py --base "$SCAN_BASE" --ref "$SCAN_HEAD"
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -183,5 +353,5 @@ jobs:
           arguments: --all-features
 
       - name: Dependency Review
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         uses: actions/dependency-review-action@v4

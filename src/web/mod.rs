@@ -3,6 +3,7 @@ use jiff::SignedDuration;
 pub mod auth;
 pub mod features;
 pub mod integrations;
+mod noctis;
 pub mod routes;
 pub mod static_files;
 
@@ -120,7 +121,9 @@ pub struct WebState {
     pub login_rate_limiter: Arc<auth::LoginRateLimiter>,
     pub permissions_cache: Arc<DashMap<(String, String), auth::CachedGuildPermission>>,
     pub sse_global_slots: Arc<tokio::sync::Semaphore>,
+    archive_download_slots: Arc<tokio::sync::Semaphore>,
     pub sse_quota: Arc<SseQuota>,
+    pub poe_league_provider: Option<Arc<crate::integrations::providers::gaming_hub::PoeEconomy>>,
 }
 
 impl WebState {
@@ -135,7 +138,11 @@ impl WebState {
             login_rate_limiter,
             permissions_cache,
             sse_global_slots: Arc::new(tokio::sync::Semaphore::new(256)),
+            archive_download_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             sse_quota: Arc::new(SseQuota::default()),
+            poe_league_provider: crate::integrations::providers::gaming_hub::shared_poe_economy()
+                .ok()
+                .cloned(),
         }
     }
 }
@@ -283,6 +290,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/favicon.svg", get(static_files::favicon))
         .route("/assets/styles.css", get(static_files::styles))
         .route("/assets/app.js", get(static_files::javascript))
+        .merge(noctis::router())
         .route("/healthz", get(routes::health_live))
         .route("/health/live", get(routes::health_live))
         .route("/readyz", get(routes::health_ready))
@@ -885,6 +893,8 @@ pub fn build_router(state: WebState) -> Router {
             "/api/gaming-hub/leagues/{version}",
             get(integrations::get_poe_leagues),
         )
+        .merge(crate::integrations::providers::gaming_hub::economy_routes())
+        .merge(crate::integrations::providers::gaming_hub::member_routes::router())
         .route(
             "/api/guilds/{guild_id}/social/drafts",
             get(integrations::list_social_drafts).post(integrations::create_social_draft),

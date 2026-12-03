@@ -381,6 +381,35 @@
             <config>config.json</config>
             <author>Adrian Banach</author>
         </module>
+        <module id="poe_economy" enabled="true" version="1.0.0">
+            <name>Path of Exile Economy</name>
+            <description>Path of Exile Economy Discord routes.</description>
+            <category>games</category>
+            <folder>poe_economy</folder>
+            <entry>module.lua</entry>
+            <config>config.json</config>
+        </module>
+        <module id="tempvoice" enabled="true" version="1.0.0">
+            <name>Noctis Temporary Voice</name>
+            <description>Noctis Temporary Voice Discord routes.</description>
+            <category>voice</category>
+            <folder>noctis_tempvoice</folder>
+            <entry>module.lua</entry>
+        </module>
+        <module id="modmail" enabled="true" version="1.0.0">
+            <name>Noctis Modmail</name>
+            <description>Noctis Modmail Discord routes.</description>
+            <category>support</category>
+            <folder>noctis_modmail</folder>
+            <entry>module.lua</entry>
+        </module>
+        <module id="noctis_compat" enabled="true" version="1.0.0">
+            <name>Noctis Core Commands</name>
+            <description>Basic Discord commands carried over from Noctis.</description>
+            <category>platform</category>
+            <folder>noctis_compat</folder>
+            <entry>module.lua</entry>
+        </module>
     </modules>
 </installer>
 

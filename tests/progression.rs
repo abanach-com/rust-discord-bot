@@ -324,3 +324,50 @@ fn memory_store_records_and_checks_role_rewards_idempotently() {
     store.record_role_reward_granted(guild, user, role, 5);
     assert!(store.is_role_reward_granted(guild, user, role));
 }
+
+#[tokio::test]
+async fn bundled_bank_and_reputation_routes_emit_typed_progression_actions() {
+    let engine = engine();
+    for (name, options, expected) in [
+        (
+            "bank",
+            json!({"deposit": {"amount": 25}}),
+            json!({"type": "bank_move", "deposit": true, "amount": 25}),
+        ),
+        (
+            "bank",
+            json!({"withdraw": {}}),
+            json!({"type": "bank_move", "deposit": false, "amount": null}),
+        ),
+        (
+            "rep",
+            json!({"user": "42", "reason": "Synthetic help"}),
+            json!({
+                "type": "give_reputation", "user_id": "42", "reason": "Synthetic help",
+                "amount": 1, "cooldown_seconds": 86400
+            }),
+        ),
+        (
+            "rephistory",
+            json!({}),
+            json!({"type": "reputation_history"}),
+        ),
+    ] {
+        assert_eq!(
+            engine.module_for_command(name).await.as_deref(),
+            Some("progression")
+        );
+        let actions = engine
+            .execute_command(
+                "progression",
+                name,
+                command_context("0", options, json!({})),
+            )
+            .await
+            .unwrap();
+        let [LuaAction::Progression { operation }] = actions.as_slice() else {
+            panic!("expected a progression operation for {name}");
+        };
+        assert_eq!(serde_json::to_value(operation).unwrap(), expected);
+    }
+}

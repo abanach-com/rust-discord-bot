@@ -1,3 +1,6 @@
+#[path = "web/noctis_readers.rs"]
+mod noctis_readers;
+
 use jiff::SignedDuration;
 use rusty_discord_bot::datetime::{Timestamp, days};
 use std::sync::Arc;
@@ -21005,4 +21008,1240 @@ async fn test_command_policy_audit_atomic_and_rollback_issue_399() {
     assert_eq!(audits_after_import[0].event, "rules_imported");
     assert_eq!(audits_after_import[0].actor_id.as_deref(), Some(admin_id));
     assert_eq!(audits_after_import[0].data["imported_count"], 1);
+}
+
+#[tokio::test]
+async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
+    use reqwest::StatusCode;
+    use serde_json::json;
+
+    let (mut state, _) = test_web_state().await;
+    let postgres = if let Ok(url) = std::env::var("NOCTIS_TEST_DATABASE_URL") {
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(parsed.path(), "/m06_fixture");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        state.app.storage = rusty_discord_bot::storage::Storage::postgres(pool.clone());
+        Some(pool)
+    } else {
+        None
+    };
+    let available = if postgres.is_some() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let guild_id = "901";
+    let session_id = "fixture_portal_session";
+    let csrf = "fixture_portal_csrf";
+    state
+        .app
+        .sessions
+        .save_session(
+            session_id,
+            DashboardUser {
+                id: "921".into(),
+                username: "Fixture editor".into(),
+                global_name: None,
+                avatar: None,
+            },
+            vec![DashboardGuild {
+                id: guild_id.into(),
+                name: "Fixture guild".into(),
+                icon: None,
+                owner: false,
+                permissions: "32".into(),
+            }],
+            csrf.into(),
+            Timestamp::now() + days(1),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let cookie = format!("rusty_discord_bot_session={session_id}");
+    let edit = json!({"title":"Fixture","status":"draft","body":"Synthetic"});
+    let slug = format!("fixture-{}", uuid::Uuid::new_v4().simple());
+    let edit_url = format!("{base}/api/guilds/{guild_id}/portal/posts/{slug}");
+    let cases = [
+        (client.get(format!("{base}/portal")), StatusCode::OK),
+        (
+            client.get(format!("{base}/api/public/arpg/timeline?limit=101")),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            client.get(format!("{base}/api/public/arpg/timeline")),
+            available,
+        ),
+        (client.get(&edit_url), StatusCode::UNAUTHORIZED),
+        (
+            client
+                .get(format!("{base}/api/guilds/902/portal/operations/levels"))
+                .header(COOKIE, &cookie),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            client.put(&edit_url).header(COOKIE, &cookie).json(&edit),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            client
+                .put(&edit_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&json!({"title":"   ","status":"draft","body":"Synthetic"})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            client
+                .put(&edit_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&edit),
+            available,
+        ),
+    ];
+    for (request, expected) in cases {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), expected, "{}", response.url());
+        let body = response.text().await.unwrap();
+        assert!(!body.contains(session_id));
+        assert!(!body.contains(csrf));
+    }
+    if let Some(pool) = postgres {
+        sqlx::query("INSERT INTO arpg_games (game_key, name) VALUES ($1, 'Fixture game')")
+            .bind(&slug)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let seasons_url = format!("{base}/api/guilds/{guild_id}/portal/timeline/seasons");
+        let season = json!({"game_key": slug, "name": "Fixture season",
+            "starts_at": "2099-01-01T10:00:00Z", "ends_at": null});
+        let response = client
+            .post(&seasons_url)
+            .header(COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .json(&season)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let seasons = client
+            .get(&seasons_url)
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<serde_json::Value>>()
+            .await
+            .unwrap();
+        let season_id = seasons
+            .iter()
+            .find(|row| row["game_key"] == slug)
+            .and_then(|row| row["id"].as_str())
+            .unwrap();
+        let amended = json!({"season": {"name": "Revised season", "game_key": slug,
+            "starts_at": "2099-01-01T10:00:00Z", "ends_at": null}, "expected": season});
+        let update = || {
+            client
+                .put(format!("{seasons_url}/{season_id}"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&amended)
+        };
+        assert_eq!(
+            update().send().await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            update().send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let calendar = client
+            .get(format!("{base}/api/public/arpg/games/{slug}/calendar.ics"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(calendar.contains("Revised season"));
+        let public_url = format!("{base}/api/public/cms/posts/{slug}");
+        let draft = client
+            .get(&edit_url)
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let next_draft = json!({
+            "title": "Public text", "body": "Synthetic",
+            "expected_updated_at": draft["updated_at"],
+        });
+
+        assert_eq!(
+            client.get(&public_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let write = || {
+            client
+                .put(&edit_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&next_draft)
+        };
+        let (first, second) = tokio::join!(write().send(), write().send());
+        let (saved, conflict) = match (first.unwrap(), second.unwrap()) {
+            (first, second) if first.status() == StatusCode::OK => (first, second),
+            (first, second) => (second, first),
+        };
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let saved: serde_json::Value = saved.error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(
+            client.get(&public_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let approved: serde_json::Value = client
+            .post(format!(
+                "{edit_url}/revisions/{}/publish",
+                saved["draft_revision"]
+            ))
+            .header(COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .json(&json!({"expected_updated_at": saved["updated_at"]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let public = client
+            .get(&public_url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(public["title"], "Public text");
+        assert!(public.get("author_user_id").is_none());
+        let revisions: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM cms_post_revisions r JOIN cms_posts p
+             ON p.guild_id = r.guild_id AND p.legacy_id = r.post_id
+             WHERE p.guild_id = $1 AND p.slug = $2",
+        )
+        .bind(guild_id)
+        .bind(&slug)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(revisions, 2);
+        let history_url = format!("{edit_url}/revisions");
+        let history: Vec<serde_json::Value> = client
+            .get(&history_url)
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(history[0]["revision"], 2);
+        assert_eq!(history[0]["is_published"], true);
+        assert!(history[0].get("editor_user_id").is_none());
+        let restore_url = format!("{history_url}/1/restore");
+        let without_csrf = client
+            .post(&restore_url)
+            .header(COOKIE, &cookie)
+            .json(&json!({"expected_updated_at": approved["updated_at"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(without_csrf.status(), StatusCode::FORBIDDEN);
+        let restore = || {
+            client
+                .post(&restore_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&json!({"expected_updated_at": approved["updated_at"]}))
+        };
+        let restored: serde_json::Value = restore()
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(restored["title"], "Fixture");
+        assert_eq!(restored["status"], "draft");
+        assert_eq!(
+            restore().send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            client.get(&public_url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            restored["published_revision"],
+            approved["published_revision"]
+        );
+        let unpublished = client
+            .post(format!("{edit_url}/unpublish"))
+            .header(COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .json(&json!({"expected_updated_at": restored["updated_at"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unpublished.status(), StatusCode::OK);
+        assert_eq!(
+            client.get(&public_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        sqlx::query(
+            "INSERT INTO arpg_steam_player_samples(game_key, sampled_at, player_count)
+            VALUES ($1, NOW() - INTERVAL '1 hour', 42)",
+        )
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let steam_url = format!("{base}/api/public/arpg/games/{slug}/steam-players");
+        let steam: serde_json::Value = client
+            .get(format!("{steam_url}?days=2&points=24"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(steam["data"][0]["players"], 42);
+        assert_eq!(steam["current_players"], 42);
+        let malformed = client
+            .get(format!("{steam_url}?days=3651"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
+        let blessing_url = format!("{base}/api/guilds/{guild_id}/daily-blessing/messages");
+        let create = || {
+            client
+                .post(&blessing_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+        };
+        let no_csrf = client
+            .post(&blessing_url)
+            .header(COOKIE, &cookie)
+            .json(&json!({"body":"Fixture", "enabled":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let created: serde_json::Value = create()
+            .json(&json!({"body":"Fixture", "enabled":true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let blessing_id = created["id"].as_str().unwrap();
+        let message_url = format!("{blessing_url}/{blessing_id}");
+        let update = || {
+            client
+                .put(&message_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(&json!({"message":{"body":"Revised fixture","enabled":true},
+                "expected":{"body":"Fixture","enabled":true}}))
+        };
+        assert_eq!(update().send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            update().send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        sqlx::query(
+            "INSERT INTO daily_blessing_recipients(guild_id, user_id, message_id, delivered_at)
+            VALUES ($1, '921', $2, NOW())",
+        )
+        .bind(guild_id)
+        .bind(blessing_id.parse::<i64>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let disabled = client
+            .delete(&message_url)
+            .header(COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::NO_CONTENT);
+        let retained: (bool, bool) = sqlx::query_as(
+            "SELECT m.enabled, EXISTS(SELECT 1 FROM daily_blessing_recipients r
+                WHERE r.guild_id = m.guild_id AND r.message_id = m.legacy_id)
+             FROM daily_blessing_messages m WHERE m.guild_id = $1 AND m.legacy_id = $2",
+        )
+        .bind(guild_id)
+        .bind(blessing_id.parse::<i64>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retained, (false, true));
+        sqlx::query(
+            "INSERT INTO cms_site_settings(guild_id, branding, updated_by_user_id)
+             VALUES ($1, $2, '905') ON CONFLICT(guild_id) DO UPDATE
+             SET branding = EXCLUDED.branding, updated_by_user_id = EXCLUDED.updated_by_user_id",
+        )
+        .bind(guild_id)
+        .bind(json!({"portal_subtitle":{"fixture":"unlisted"}, "theme":{"fixture":"preserved"}}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let branding_url = format!("{base}/api/guilds/{guild_id}/portal/site-settings");
+        let public_branding_url = format!("{base}/api/cms/site-settings");
+        let before: serde_json::Value = client
+            .get(&branding_url)
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(before["portal_subtitle"], "");
+        assert!(before.get("theme").is_none());
+        let brand = || {
+            client
+                .put(&branding_url)
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", csrf)
+                .json(
+                    &json!({"branding":{"brand_name":"Fixture brand", "brand_label":"",
+                "portal_title":"Fixture portal","portal_subtitle":"Fixture"},
+                "expected_updated_at":before["updated_at"]}),
+                )
+        };
+        assert_eq!(brand().send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(brand().send().await.unwrap().status(), StatusCode::CONFLICT);
+        let public_branding: serde_json::Value = client
+            .get(&public_branding_url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(public_branding["portal_title"], "Fixture portal");
+        assert!(public_branding.get("theme").is_none());
+        assert!(public_branding.get("updated_by_user_id").is_none());
+        let (theme, editor): (serde_json::Value, String) = sqlx::query_as(
+            "SELECT branding->'theme', updated_by_user_id FROM cms_site_settings WHERE guild_id = $1",
+        )
+        .bind(guild_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(theme, json!({"fixture":"preserved"}));
+        assert_eq!(editor, "921");
+
+        assert!(
+            client
+                .get(format!("{base}/api/public/poe2/recipes"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            client
+                .get(format!("{base}/api/public/poe2/tiers"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn marketplace_release_limits_and_pagination_http() {
+    use rusty_discord_bot::storage::{
+        MAX_MARKETPLACE_RELEASES_PER_PACKAGE, PluginMarketplacePackage,
+    };
+
+    async fn exercise(state: WebState) {
+        use reqwest::StatusCode;
+        use serde_json::{Value, json};
+
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let plugin_id = format!("fixture-{id}");
+        let session_id = format!("fixture-session-{id}");
+        let csrf = "fixture-csrf";
+        state
+            .app
+            .sessions
+            .save_session(
+                &session_id,
+                DashboardUser {
+                    id: id.clone(),
+                    username: "Fixture publisher".into(),
+                    global_name: None,
+                    avatar: None,
+                },
+                Vec::new(),
+                csrf.into(),
+                Timestamp::now() + days(1),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let time = Timestamp::unix_epoch();
+        let package = |version: String| PluginMarketplacePackage {
+            id: uuid::Uuid::new_v4(),
+            plugin_id: plugin_id.clone(),
+            name: "Synthetic package".into(),
+            version,
+            author: id.clone(),
+            sha256_hash: "a".repeat(64),
+            manifest: json!({"fixture":true}),
+            is_verified: false,
+            created_at: time,
+        };
+
+        let mut invalid = package("1".into());
+        invalid.name = format!("{}x", " ".repeat(120));
+        assert!(
+            state
+                .app
+                .storage
+                .publish_marketplace_package(invalid)
+                .await
+                .is_err()
+        );
+        let mut invalid = package("1".into());
+        invalid.plugin_id = format!(" {plugin_id}");
+        assert!(
+            state
+                .app
+                .storage
+                .publish_marketplace_package(invalid)
+                .await
+                .is_err()
+        );
+
+        for index in 1..MAX_MARKETPLACE_RELEASES_PER_PACKAGE {
+            state
+                .app
+                .storage
+                .publish_marketplace_package(package(format!("v{index:03}")))
+                .await
+                .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = build_router(state.clone());
+        let worker = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let publish = |body: Value| {
+            client
+                .post(format!("{base}/api/marketplace/publish"))
+                .header(COOKIE, format!("rusty_discord_bot_session={session_id}"))
+                .header("x-csrf-token", csrf)
+                .json(&body)
+        };
+
+        let body = |version: &str| {
+            json!({"plugin_id":plugin_id, "version":version, "name":"New release",
+            "sha256_hash":"a".repeat(64), "manifest":{"fixture":true}})
+        };
+        let mut invalid = body("invalid");
+        invalid["name"] = json!(format!("{}x", " ".repeat(120)));
+        assert_eq!(
+            publish(invalid).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let (first, second) = tokio::join!(
+            publish(body("last-a")).send(),
+            publish(body("last-b")).send()
+        );
+        let statuses = [first.unwrap().status(), second.unwrap().status()];
+        assert!(statuses.contains(&StatusCode::OK));
+        assert!(statuses.contains(&StatusCode::CONFLICT));
+
+        let listing = format!("{base}/api/marketplace/packages/{plugin_id}/releases");
+        let winners: Value = client
+            .get(format!("{listing}?limit=1"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let winner = winners["releases"][0]["version"].as_str().unwrap();
+        assert!(matches!(winner, "last-a" | "last-b"));
+        assert!(winners["releases"][0].get("manifest").is_none());
+        let latest = state
+            .app
+            .storage
+            .get_marketplace_package(&plugin_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.version, winner);
+
+        let cursor = winners["next_cursor"].as_str().unwrap();
+        let older: Value = client
+            .get(format!("{listing}?cursor={cursor}&limit=2"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            older["releases"][0]["version"],
+            format!("v{:03}", MAX_MARKETPLACE_RELEASES_PER_PACKAGE - 1)
+        );
+        assert_eq!(
+            older["releases"][1]["version"],
+            format!("v{:03}", MAX_MARKETPLACE_RELEASES_PER_PACKAGE - 2)
+        );
+        let bad_cursor = client
+            .get(format!("{listing}?cursor=broken"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cursor.status(), StatusCode::BAD_REQUEST);
+        let point: Value = client
+            .get(format!("{listing}/v001"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(point["manifest"], json!({"fixture":true}));
+        worker.abort();
+    }
+
+    exercise(test_web_state().await.0).await;
+    if let Ok(url) = std::env::var("NOCTIS_TEST_DATABASE_URL") {
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(parsed.path(), "/m06_fixture");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let mut state = test_web_state().await.0;
+        state.app.storage = rusty_discord_bot::storage::Storage::postgres(pool);
+        exercise(state).await;
+    }
+}
+
+const POE_FIXTURE_GUILD: &str = "101";
+const POE_FIXTURE_OWNER: &str = "201";
+const POE_FIXTURE_PEER: &str = "202";
+const POE_FIXTURE_CSRF: &str = "fixture-poe-csrf";
+
+struct PoeFixture {
+    base: String,
+    client: reqwest::Client,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PoeFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl PoeFixture {
+    async fn start(storage: rusty_discord_bot::storage::Storage) -> Self {
+        let (mut state, _) = test_web_state().await;
+        state.app.storage = storage;
+        for actor in [POE_FIXTURE_OWNER, POE_FIXTURE_PEER] {
+            state
+                .app
+                .sessions
+                .save_session(
+                    &format!("fixture-poe-{actor}"),
+                    DashboardUser {
+                        id: actor.into(),
+                        username: "Synthetic member".into(),
+                        global_name: None,
+                        avatar: None,
+                    },
+                    vec![DashboardGuild {
+                        id: POE_FIXTURE_GUILD.into(),
+                        name: "Synthetic guild".into(),
+                        icon: None,
+                        owner: false,
+                        permissions: "0".into(),
+                    }],
+                    POE_FIXTURE_CSRF.into(),
+                    Timestamp::now() + days(1),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        Self {
+            base,
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            server: tokio::spawn(async move {
+                axum::serve(listener, build_router(state)).await.unwrap();
+            }),
+        }
+    }
+
+    fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        user: Option<&str>,
+        csrf: bool,
+    ) -> reqwest::RequestBuilder {
+        let mut req = self.client.request(method, format!("{}{path}", self.base));
+        if let Some(user) = user {
+            req = req.header(
+                COOKIE,
+                format!("rusty_discord_bot_session=fixture-poe-{user}"),
+            );
+        }
+        if csrf {
+            req = req.header("x-csrf-token", POE_FIXTURE_CSRF);
+        }
+        req
+    }
+}
+
+async fn check_poe_status(
+    request: reqwest::RequestBuilder,
+    expected: reqwest::StatusCode,
+) -> reqwest::Response {
+    let response = request.send().await.unwrap();
+    let actual = response.status();
+    if actual != expected {
+        let url = response.url().clone();
+        panic!(
+            "{url}: expected {expected}, received {actual}: {}",
+            response.text().await.unwrap()
+        );
+    }
+    response
+}
+
+async fn poe_member_links_paths(storage: rusty_discord_bot::storage::Storage) {
+    use reqwest::{Method, StatusCode as Status};
+    use rusty_discord_bot::storage::LinkedAccount;
+    use serde_json::{Value, json};
+
+    let fixture = PoeFixture::start(storage.clone()).await;
+    let links = format!("/api/guilds/{POE_FIXTURE_GUILD}/poe/links");
+    let profile = format!("{links}/poe_account");
+    let ninja = format!("{links}/poe_ninja");
+    let owner = Some(POE_FIXTURE_OWNER);
+    let peer = Some(POE_FIXTURE_PEER);
+    check_poe_status(
+        fixture.request(Method::GET, &links, None, false),
+        Status::UNAUTHORIZED,
+    )
+    .await;
+    check_poe_status(
+        fixture.request(Method::GET, "/api/guilds/102/poe/links", owner, false),
+        Status::FORBIDDEN,
+    )
+    .await;
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &profile, owner, false)
+            .json(&json!({"value": "Fixture#1000"})),
+        Status::FORBIDDEN,
+    )
+    .await;
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &ninja, owner, true)
+            .json(&json!({"value": "https://example.test/profile/untrusted"})),
+        Status::BAD_REQUEST,
+    )
+    .await;
+
+    // Concurrent claims in one guild can never create two rows for one subject.
+    let first = fixture
+        .request(Method::PUT, &profile, owner, true)
+        .json(&json!({"value": "Fixture#1000"}));
+    let second = fixture
+        .request(Method::PUT, &profile, peer, true)
+        .json(&json!({"value": "Fixture#1000"}));
+    let (a, b) = tokio::join!(first.send(), second.send());
+    let (a, b) = (a.unwrap().status(), b.unwrap().status());
+    assert!(matches!(
+        (a, b),
+        (Status::OK, Status::CONFLICT) | (Status::CONFLICT, Status::OK)
+    ));
+
+    let saved = check_poe_status(
+        fixture
+            .request(Method::PUT, &profile, owner, true)
+            .json(&json!({"value": "Replacement#1000"})),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(saved["verified"], false);
+    assert!(
+        saved["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("Replacement%231000")
+    );
+    let before = storage
+        .get_linked_account(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER, "poe_account")
+        .await
+        .unwrap()
+        .unwrap();
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &profile, owner, true)
+            .json(&json!({"value": "Replacement#1000"})),
+        Status::OK,
+    )
+    .await;
+    let after = storage
+        .get_linked_account(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER, "poe_account")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (before.id, before.verified_at),
+        (after.id, after.verified_at)
+    );
+    let exported = storage
+        .export_noctis_user_data(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER)
+        .await
+        .unwrap();
+    assert_eq!(
+        exported["linked_accounts"][0]["provider_subject"],
+        "Replacement#1000"
+    );
+    check_poe_status(
+        fixture.request(Method::DELETE, &profile, owner, true),
+        Status::NO_CONTENT,
+    )
+    .await;
+    check_poe_status(
+        fixture.request(Method::DELETE, &profile, owner, true),
+        Status::NOT_FOUND,
+    )
+    .await;
+
+    storage
+        .link_account(LinkedAccount {
+            id: uuid::Uuid::new_v4(),
+            guild_id: POE_FIXTURE_GUILD.into(),
+            discord_user_id: POE_FIXTURE_OWNER.into(),
+            provider: "poe_account".into(),
+            provider_subject: "Confirmed#1000".into(),
+            attributes: json!({"self_reported": true, "verified": true}),
+            synced_role_id: None,
+            verified_at: Timestamp::now(),
+        })
+        .await
+        .unwrap();
+    let update = fixture
+        .request(Method::PUT, &profile, owner, true)
+        .json(&json!({"value": "Rejected#1000"}));
+    let delete = fixture.request(Method::DELETE, &profile, owner, true);
+    tokio::join!(
+        check_poe_status(update, Status::CONFLICT),
+        check_poe_status(delete, Status::NOT_FOUND),
+    );
+    let links = check_poe_status(
+        fixture.request(Method::GET, &links, owner, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(links[0]["subject"], "Confirmed#1000");
+    assert_eq!(links[0]["verified"], true);
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &ninja, owner, true)
+            .json(&json!({"value": "https://poe.ninja/profile/fixture"})),
+        Status::OK,
+    )
+    .await;
+    storage
+        .erase_guild_user_data(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER)
+        .await
+        .unwrap();
+    let links = storage
+        .list_linked_accounts(POE_FIXTURE_GUILD, POE_FIXTURE_OWNER)
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].provider_subject, "Confirmed#1000");
+}
+
+#[tokio::test]
+async fn poe_member_links_paths_in_memory() {
+    poe_member_links_paths(rusty_discord_bot::storage::Storage::memory()).await;
+}
+
+#[tokio::test]
+async fn poe_user_paths_with_postgres() {
+    use rusty_discord_bot::storage::{Storage, run_safe_migrations};
+    use sqlx::{PgPool, Postgres, migrate::MigrateDatabase};
+
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        eprintln!("Skipping PoE PostgreSQL paths because DATABASE_URL is unset");
+        return;
+    };
+    let mut url = url::Url::parse(&url).unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    url.set_path(&format!("/poe_paths_{}", uuid::Uuid::new_v4().simple()));
+    Postgres::create_database(url.as_str()).await.unwrap();
+    let pool = PgPool::connect(url.as_str()).await.unwrap();
+    let fixture_pool = pool.clone();
+    let result = tokio::spawn(async move {
+        run_safe_migrations(&fixture_pool).await.unwrap();
+        poe_member_links_paths(Storage::postgres(fixture_pool.clone())).await;
+        poe_planner_and_craft_routes(&fixture_pool).await;
+    })
+    .await;
+    pool.close().await;
+    Postgres::drop_database(url.as_str()).await.unwrap();
+    result.unwrap();
+}
+
+async fn poe_planner_and_craft_routes(pool: &sqlx::PgPool) {
+    use reqwest::{Method, StatusCode as Status};
+    use serde_json::{Value, json};
+    let fixture =
+        PoeFixture::start(rusty_discord_bot::storage::Storage::postgres(pool.clone())).await;
+    let market = format!("/api/guilds/{POE_FIXTURE_GUILD}/poe");
+    let builds = format!("{market}/poe1/builds");
+    let owner = Some(POE_FIXTURE_OWNER);
+    let peer = Some(POE_FIXTURE_PEER);
+    let request = json!({"title":"Sample build", "league":"Synthetic season", "visibility":"private", "code":"eNpt"});
+    let build = check_poe_status(
+        fixture
+            .request(Method::POST, &builds, owner, true)
+            .json(&request),
+        Status::CREATED,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    let id = build["id"].as_str().unwrap();
+    let entry = format!("{builds}/{id}");
+    let versions = format!("{entry}/versions");
+    check_poe_status(
+        fixture.request(Method::GET, &entry, peer, false),
+        Status::NOT_FOUND,
+    )
+    .await;
+    check_poe_status(
+        fixture.request(
+            Method::GET,
+            &format!("{market}/poe2/builds/{id}"),
+            owner,
+            false,
+        ),
+        Status::NOT_FOUND,
+    )
+    .await;
+    check_poe_status(
+        fixture
+            .request(Method::POST, &versions, peer, true)
+            .json(&json!({"code":"eNp1"})),
+        Status::NOT_FOUND,
+    )
+    .await;
+    for code in ["eNp1", "eNp2"] {
+        check_poe_status(
+            fixture
+                .request(Method::POST, &versions, owner, true)
+                .json(&json!({"code":code})),
+            Status::CREATED,
+        )
+        .await;
+    }
+    let listing = check_poe_status(
+        fixture.request(Method::GET, &versions, owner, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(listing[0]["version"], 3);
+    assert!(listing[0].get("build_code").is_none());
+    let first = check_poe_status(
+        fixture.request(Method::GET, &format!("{versions}/1"), owner, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(first["build_code"], "eNpt");
+    check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{entry}/fork"), peer, true)
+            .json(&json!({"title":"Fixture fork"})),
+        Status::NOT_FOUND,
+    )
+    .await;
+    check_poe_status(
+        fixture
+            .request(Method::PUT, &entry, owner, true)
+            .json(&json!({"title":"Fixture shared", "visibility":"guild"})),
+        Status::NO_CONTENT,
+    )
+    .await;
+    let fork = check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{entry}/fork"), peer, true)
+            .json(&json!({"title":"Fixture fork"})),
+        Status::CREATED,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(fork["visibility"], "private");
+    let fork_id = fork["id"].as_str().unwrap();
+    check_poe_status(
+        fixture.request(Method::GET, &format!("{builds}/{fork_id}"), owner, false),
+        Status::NOT_FOUND,
+    )
+    .await;
+    check_poe_status(
+        fixture.request(Method::DELETE, &entry, owner, true),
+        Status::NO_CONTENT,
+    )
+    .await;
+
+    let watches = format!("{market}/poe2/watches");
+    let watch = json!({"league":"Standard 2","item":"div","direction":"below","threshold":180.5});
+    let row = check_poe_status(
+        fixture
+            .request(Method::PUT, &watches, owner, true)
+            .json(&watch),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(row["league"], "standard");
+    assert_eq!(row["item_key"], "divine orb");
+    for (path, actor) in [(&watches, peer), (&format!("{market}/poe1/watches"), owner)] {
+        let empty = check_poe_status(fixture.request(Method::GET, path, actor, false), Status::OK)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(empty, json!([]));
+    }
+    let query = "?league=standard&item=divine";
+    check_poe_status(
+        fixture.request(Method::DELETE, &format!("{watches}{query}"), owner, true),
+        Status::NO_CONTENT,
+    )
+    .await;
+
+    sqlx::query("INSERT INTO poe_price_history (game, league, item_key, captured_at, price)
+        VALUES (1, 'standard', 'divine orb', NOW(), 100), (2, 'standard', 'divine orb', NOW(), 150)")
+        .execute(pool).await.unwrap();
+    for (game, price) in [("poe1", 100.0), ("poe2", 150.0)] {
+        let points = check_poe_status(
+            fixture.request(
+                Method::GET,
+                &format!("/api/gaming-hub/history/{game}{query}"),
+                None,
+                false,
+            ),
+            Status::OK,
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+        assert_eq!(points[0]["price"], price);
+    }
+
+    let market_url = "/api/public/poe2/meta/economy?league=Fixture";
+    sqlx::query(
+        "INSERT INTO poe2_currencies (legacy_id, currency_key, name)
+                 VALUES (901, 'fallback-orb', 'Fallback Orb')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO poe2_economy_currency (league, currency_id, sampled_at, price)
+                 VALUES ('Fixture', 901, NOW(), 9)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let quotes = check_poe_status(
+        fixture.request(Method::GET, market_url, None, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(quotes[0]["key"], "fallback-orb");
+    assert_eq!(quotes[0]["price"], 9.0);
+
+    sqlx::query(
+        "INSERT INTO poe2_economy_meta (league, market, primary_currency, rate_chaos)
+                 VALUES ('Fixture', 'poe_ninja_currency', 'divine', 100),
+                        ('Other', 'divine', 'divine', 999)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO noctis_poe2_economy_quotes
+                 (league_name, currency_id, name, divine, volume, updated_at)
+                 VALUES ('Fixture', 'fixture-orb', 'Fixture Orb', 0.4, 10, NOW()),
+                        ('Other', 'other-orb', 'Other Orb', 0.8, 999, NOW())",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let quotes = check_poe_status(
+        fixture.request(Method::GET, market_url, None, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(quotes.as_array().unwrap().len(), 1);
+    assert_eq!(quotes[0]["key"], "fixture-orb");
+    assert_eq!(quotes[0]["price"], 40.0);
+    assert_eq!(quotes[0]["divine"], 0.4);
+
+    let class = "synthetic-ring";
+    let item = json!({"level":50,"rarity":"magic","corrupted":false,"modifiers":[]});
+    let body = json!({"item":item,"steps":[{"action":"augment"}],"seed":42});
+    let simulate = "/api/public/poe2/craft/simulate";
+    check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{simulate}/{class}"), None, false)
+            .json(&body),
+        Status::NOT_FOUND,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO poe2_affixes (legacy_id, affix_key, name, item_classes)
+        VALUES (1, 'life', 'Synthetic life', '[\"synthetic-ring\"]')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO poe2_affix_tiers (legacy_id, affix_id, tier, minimum_item_level, stats)
+        VALUES (1, 1, 1, 10, '{\"group\":\"life\",\"side\":\"prefix\",\"weight\":50,\"value_range\":[5,8]}')")
+        .execute(pool).await.unwrap();
+    let first = check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{simulate}/{class}"), None, false)
+            .json(&body),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    let second = check_poe_status(
+        fixture
+            .request(Method::POST, &format!("{simulate}/{class}"), None, false)
+            .json(&body),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first["result"]["modifiers"][0]["tier_id"], "life:1");
+    let odds = check_poe_status(
+        fixture
+            .request(
+                Method::POST,
+                &format!("/api/public/poe2/craft/odds/{class}"),
+                None,
+                false,
+            )
+            .json(&json!({"item":item,"group":"life","minimum_index":1,"cost":2.5})),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(odds["probability"], 1.0);
+    assert_eq!(odds["expected_cost"], 2.5);
 }

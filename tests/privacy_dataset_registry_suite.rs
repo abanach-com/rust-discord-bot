@@ -9,18 +9,18 @@ use rusty_discord_bot::{
     config::Config,
     privacy::{
         PRIVACY_DATASETS, PrivacyAction, build_default_retained_notices, get_dataset_by_key,
-        list_exportable_datasets, list_retained_datasets,
+        list_retained_datasets,
     },
     session::{DashboardGuild, DashboardUser},
     state::AppState,
-    storage::{AfkRecord, BirthdayRecord, QuoteRecord},
+    storage::{AfkRecord, BirthdayRecord, MemberXpSnapshot, QuoteRecord},
     web::{
         WebState,
         auth::{CachedGuildPermission, LoginRateLimiter},
         build_router,
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 fn test_config() -> Config {
@@ -94,10 +94,8 @@ async fn test_privacy_dataset_registry_completeness() {
         assert!(!ds.storage_table.is_empty());
         assert!(!ds.subject_fields.is_empty());
 
-        if ds.is_exportable {
-            let exp_key = ds
-                .export_key
-                .expect("Exportable dataset must have export_key");
+        assert_eq!(ds.is_exportable, ds.export_key.is_some(), "{}", ds.key);
+        if let Some(exp_key) = ds.export_key {
             assert!(
                 seen_export_keys.insert(exp_key),
                 "Duplicate export key: {exp_key}"
@@ -210,12 +208,15 @@ async fn test_privacy_dataset_registry_http_workflow() {
         .await
         .unwrap();
     assert_eq!(summary_res.status(), 200);
-    let summary_json: serde_json::Value = summary_res.json().await.unwrap();
+    let summary_json: Value = summary_res.json().await.unwrap();
     let datasets = summary_json["datasets"].as_array().expect("datasets array");
-    assert!(
-        datasets.len() >= 7,
-        "Summary must contain all registered datasets"
-    );
+    let account_export = state
+        .app
+        .storage
+        .export_noctis_global_user_data(&state.app.sessions, session_id)
+        .await
+        .unwrap();
+    assert!(account_export.contains_key("noctis_global_users"));
 
     // 2. Setup user data across multiple datasets
     state
@@ -265,7 +266,22 @@ async fn test_privacy_dataset_registry_http_workflow() {
         .await
         .unwrap();
 
-    // 3. POST /privacy/export must return all registered exportable dataset keys
+    let snapshot = MemberXpSnapshot {
+        snapshot_date: "2025-01-02".parse().unwrap(),
+        text_xp: 40,
+        voice_xp: 12,
+        level: None,
+        message_count: 7,
+        voice_seconds: 45,
+    };
+    state
+        .app
+        .storage
+        .upsert_member_xp_snapshot(guild_id, user_id, snapshot)
+        .await
+        .unwrap();
+
+    // 3. The public registry and export must describe the same datasets.
     let export_res = client
         .post(format!("{base_url}/api/guilds/{guild_id}/privacy/export"))
         .header(COOKIE, &session_cookie)
@@ -275,17 +291,89 @@ async fn test_privacy_dataset_registry_http_workflow() {
         .await
         .unwrap();
     assert_eq!(export_res.status(), 200);
-    let export_json: serde_json::Value = export_res.json().await.unwrap();
-
-    for ds in list_exportable_datasets() {
-        let key = ds.export_key.unwrap();
-        assert!(
-            export_json.get(key).is_some(),
-            "Export JSON must contain field '{key}' registered for dataset '{}'",
-            ds.key
+    let export_json: Value = export_res.json().await.unwrap();
+    let export = export_json.as_object().expect("export object");
+    let noctis = export["noctis"].as_object().expect("Noctis export object");
+    let legacy = [
+        ("member_progress", "progression"),
+        ("guild_quotes", "quotes"),
+        ("guild_birthdays", "birthday"),
+        ("member_afk", "afk"),
+        ("reaction_role_grants", "reaction_roles"),
+        ("moderation_cases", "moderation_cases"),
+    ];
+    let excluded = ["audit_logs", "economy_cooldowns", "economy_idempotency"];
+    let mut advertised = HashSet::new();
+    for dataset in datasets {
+        let key = dataset["key"].as_str().expect("dataset key");
+        assert!(advertised.insert(key), "Duplicate dataset key: {key}");
+        let expected_key = if let Some((_, field)) = legacy.iter().find(|(ds, _)| *ds == key) {
+            assert!(export.contains_key(*field), "Missing legacy field: {field}");
+            Some((*field).to_owned())
+        } else if excluded.contains(&key) {
+            assert!(!export.contains_key(key), "Unexpected export field: {key}");
+            None
+        } else {
+            assert!(
+                noctis.get(key).is_some_and(Value::is_array),
+                "Missing Noctis export array: {key}"
+            );
+            Some(format!("noctis.{key}"))
+        };
+        assert_eq!(dataset["is_exportable"], expected_key.is_some(), "{key}");
+        assert_eq!(
+            dataset.get("export_key").expect("export_key field"),
+            &json!(expected_key),
+            "{key}"
         );
     }
 
+    for &key in account_export.keys() {
+        assert!(
+            !advertised.contains(key),
+            "Account dataset in guild summary: {key}"
+        );
+        assert!(
+            !noctis.contains_key(key),
+            "Account dataset in guild export: {key}"
+        );
+    }
+    for dataset in PRIVACY_DATASETS {
+        assert!(
+            advertised.contains(dataset.key) || account_export.contains_key(dataset.key),
+            "Missing registered dataset: {}",
+            dataset.key
+        );
+    }
+    for key in legacy.map(|(key, _)| key).into_iter().chain(excluded) {
+        assert!(
+            advertised.contains(key),
+            "Unregistered legacy dataset: {key}"
+        );
+        assert!(!noctis.contains_key(key), "Unexpected Noctis array: {key}");
+    }
+    assert_eq!(
+        advertised.len(),
+        legacy.len() + excluded.len() + noctis.len()
+    );
+    assert_eq!(export.len(), legacy.len() + 4);
+    assert_eq!(export["user_id"], user_id);
+    assert_eq!(export["guild_id"], guild_id);
+    assert!(export["exported_at"].is_string());
+    assert_eq!(
+        noctis["member_xp_snapshots"],
+        json!([{
+            "snapshot_date": "2025-01-02",
+            "text_xp": 40,
+            "voice_xp": 12,
+            "level": null,
+            "message_count": 7,
+            "voice_seconds": 45
+        }])
+    );
+
+    assert!(export["progression"].is_null());
+    assert_eq!(export["moderation_cases"], json!([]));
     assert_eq!(
         export_json["afk"]["reason"],
         "AFK for dataset registry test"
@@ -327,6 +415,10 @@ async fn test_privacy_dataset_registry_http_workflow() {
     assert!(export_after_json["afk"].is_null());
     assert!(export_after_json["birthday"].is_null());
     assert!(export_after_json["progression"].is_null());
+    assert_eq!(
+        export_after_json["noctis"]["member_xp_snapshots"],
+        json!([])
+    );
     assert!(export_after_json["quotes"].as_array().unwrap().is_empty());
     assert!(
         export_after_json["reaction_roles"]
