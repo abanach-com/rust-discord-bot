@@ -20,7 +20,8 @@ const revisionSection = byId("editor-revisions");
 const revisionResults = byId("editor-history-results");
 const editorSlug = byId("editor-slug");
 const editorTitle = byId("editor-title");
-const editorState = byId("editor-state");
+const publishButton = byId("editor-publish");
+const unpublishButton = byId("editor-unpublish");
 const editorBody = byId("editor-body");
 const editorSave = byId("editor-save");
 const editorNew = byId("editor-new");
@@ -55,16 +56,23 @@ let editorOffset = 0;
 let editorGeneration = 0;
 let selectionGeneration = 0;
 let savedRevision = null;
+let draftRevision = null;
+let draftChanged = false;
 let selectedSeason = null;
 let selectedBlessing = null;
 let brandingRevision = null;
 
-async function requestJson(path, options = {}) {
+async function request(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: "same-origin", cache: "no-store" });
   if (!response.ok) {
     const problem = await response.json().catch(() => null);
     throw new Error(problem?.error || problem?.message || `Błąd HTTP ${response.status}.`);
   }
+  return response;
+}
+
+async function requestJson(path, options) {
+  const response = await request(path, options);
   return response.status === 201 || response.status === 204 ? null : response.json();
 }
 
@@ -217,7 +225,8 @@ function adminBase() {
 
 function showEditorFields(season) {
   byId("editor-slug-label").textContent = season ? "Klucz gry" : "Slug";
-  byId("editor-state-field").hidden = season;
+  byId("editor-publication").hidden = season;
+  editorSave.textContent = season ? "Zapisz" : "Zapisz szkic";
   byId("editor-body-field").hidden = season;
   byId("editor-start-field").hidden = !season;
   byId("editor-end-field").hidden = !season;
@@ -249,7 +258,16 @@ function fillEditor(entry) {
   editorSlug.readOnly = Boolean(entry);
   editorTitle.value = entry?.title || "";
   editorBody.value = entry?.body || "";
-  editorState.value = entry?.status || "draft";
+  draftRevision = entry?.draft_revision;
+  draftChanged = false;
+  byId("editor-publication").hidden = !entry;
+  byId("editor-publication-status").textContent = entry?.published_revision
+    ? `Publiczna rewizja: ${entry.published_revision}.` : "Ten wpis nie jest publiczny.";
+  publishButton.hidden = !entry?.can_publish || !draftRevision || draftRevision === entry.published_revision;
+  publishButton.disabled = false;
+  publishButton.textContent = `Zatwierdź i opublikuj rewizję ${draftRevision ?? ""}`;
+  unpublishButton.hidden = !entry?.can_publish || !entry.published_revision;
+  unpublishButton.disabled = false;
   savedRevision = entry?.updated_at || null;
   editorSave.disabled = Boolean(entry?.body_truncated);
   if (entry?.body_truncated) {
@@ -279,7 +297,7 @@ async function loadEditorList(success) {
   const readOnly = editorKind.value.startsWith("operations/");
   const seasons = editorKind.value === "timeline/seasons";
   const blessings = editorKind.value === "daily-blessing/messages";
-  editorNew.hidden = readOnly || editorKind.value === "site-settings";
+  editorNew.hidden = true;
   const results = byId("editor-results");
   results.replaceChildren();
   editorPrevious.disabled = true;
@@ -295,6 +313,7 @@ async function loadEditorList(success) {
     }
     const entries = await requestJson(pagePath(base, editorOffset));
     if (generation !== editorGeneration || base !== adminBase()) return;
+    editorNew.hidden = readOnly;
     for (const entry of entries) {
       const item = document.createElement("li");
       if (readOnly) {
@@ -318,30 +337,104 @@ async function loadEditorList(success) {
   }
 }
 
+function refreshEditorKinds() {
+  const manager = editorGuild.selectedOptions[0]?.dataset.manager === "true";
+  for (const option of editorKind.options) {
+    option.hidden = option.disabled = !manager && option.value !== "knowledge";
+  }
+  if (editorKind.selectedOptions[0]?.disabled) editorKind.value = "knowledge";
+}
+
 async function initEditor() {
   try {
     const session = await requestJson("/api/session");
     byId("editor-login").hidden = true;
-    const guilds = session.guilds.filter((guild) => {
-      if (typeof guild.permissions !== "string" || !/^\d+$/.test(guild.permissions)) return false;
-      return (BigInt(guild.permissions) & 40n) !== 0n;
-    });
-    if (guilds.length === 0) {
-      editorStatus.textContent = "Twoje konto nie zarządza żadnym serwerem.";
-      return;
-    }
+    byId("account-login").hidden = true;
     csrf = session.csrf_token;
-    for (const guild of guilds) {
+    loadAccount();
+    for (const guild of session.guilds) {
       const option = element("option", guild.name);
       option.value = guild.id;
+      const permissions = typeof guild.permissions === "string" && /^\d+$/.test(guild.permissions)
+        ? BigInt(guild.permissions) : 0n;
+      option.dataset.manager = String(guild.owner === true || (permissions & 40n) !== 0n);
       editorGuild.append(option);
     }
+    if (session.guilds.length === 0) {
+      editorStatus.textContent = "Twoje konto nie należy do żadnego serwera.";
+      return;
+    }
     editorTools.hidden = false;
+    refreshEditorKinds();
     await loadEditorList();
   } catch {
-    editorStatus.textContent = "Zaloguj się, aby zarządzać treścią serwera.";
+    editorStatus.textContent = "Zaloguj się, aby otworzyć redakcję.";
   }
 }
+
+async function loadAccount() {
+  const status = byId("account-status");
+  try {
+    const { data } = await requestJson("/api/account/privacy");
+    const rows = [];
+    if (data.profile) rows.push(["Profil Noctis", data.profile.global_name || data.profile.username || "Zapisany profil"]);
+    if (data.daily_blessing) rows.push(["Daily Blessing", String(data.daily_blessing.times_blessed)]);
+    byId("account-summary").replaceChildren(
+      ...rows.flatMap(([label, value]) => [element("dt", label), element("dd", value)]),
+    );
+    byId("account-tools").hidden = false;
+    status.textContent = "";
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+byId("account-export").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const status = byId("account-status");
+  button.disabled = true;
+  try {
+    const response = await request("/api/account/privacy/export", {
+      method: "POST",
+      headers: { "x-csrf-token": csrf },
+    });
+    const blob = await response.blob();
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(blob);
+    link.href = url;
+    link.download = "account-data.json";
+    status.textContent = "";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId("account-erase").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const confirm = byId("account-confirm");
+  if (!confirm.checked || event.submitter?.disabled) return;
+  const button = event.currentTarget.querySelector("button");
+  const status = byId("account-status");
+  button.disabled = true;
+  try {
+    const result = await requestJson("/api/account/privacy/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({ confirm: true }),
+    });
+    confirm.checked = false;
+    await loadAccount();
+    status.textContent = `Zmienione rekordy: ${result.affected_records}.`;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function fillBranding(current) {
   brandingRevision = current.updated_at;
@@ -502,7 +595,6 @@ editorForm.addEventListener("submit", async (event) => {
     `${base}/${encodeURIComponent(editorSlug.value)}`, "PUT", {
       title: editorTitle.value,
       body: editorBody.value,
-      status: editorState.value,
       expected_updated_at: savedRevision,
     },
   ];
@@ -529,6 +621,45 @@ editorForm.addEventListener("submit", async (event) => {
   }
 });
 
+for (const field of [editorTitle, editorBody]) {
+  field.addEventListener("input", () => {
+    draftChanged = true;
+    publishButton.disabled = true;
+    unpublishButton.disabled = true;
+  });
+}
+
+async function changePublication(publish) {
+  if (draftChanged) return;
+  const context = revisionContext();
+  const path = publish
+    ? `${context.path}/${draftRevision}/publish`
+    : `${adminBase()}/${encodeURIComponent(editorSlug.value)}/unpublish`;
+  publishButton.disabled = true;
+  unpublishButton.disabled = true;
+  try {
+    const entry = await requestJson(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({ expected_updated_at: context.expected }),
+    });
+    if (!revisionContextIsCurrent(context)) return;
+    fillEditor(entry);
+    await loadEditorList(publish ? "Opublikowano rewizję." : "Wycofano publikację.");
+    await loadPublic();
+  } catch (error) {
+    if (revisionContextIsCurrent(context)) editorStatus.textContent = error.message;
+  } finally {
+    if (revisionContextIsCurrent(context)) {
+      publishButton.disabled = draftChanged;
+      unpublishButton.disabled = draftChanged;
+    }
+  }
+}
+
+publishButton.addEventListener("click", () => changePublication(true));
+unpublishButton.addEventListener("click", () => changePublication(false));
+
 publicView.addEventListener("change", () => { publicOffset = 0; loadPublic(); });
 leagueForm.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -545,6 +676,7 @@ for (const select of [editorGuild, editorKind]) {
     revisionSection.hidden = true;
     blessingForm.hidden = true;
     brandingForm.hidden = true;
+    refreshEditorKinds();
     editorOffset = 0;
     loadEditorList();
   });

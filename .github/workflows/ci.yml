@@ -130,7 +130,7 @@ jobs:
           NOCTIS_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m06_fixture
           NOCTIS_PUBLIC_GUILD_ID: "901"
         run: |
-          cargo test --locked --all-features --test web -- --test-threads=1 noctis_portal_checks_session_guild_csrf_and_input_before_storage marketplace_release_limits_and_pagination_http
+          cargo test --locked --all-features --test web -- --test-threads=1 noctis_portal_checks_session_guild_csrf_and_input_before_storage marketplace_release_limits_and_pagination_http noctis_readers::
 
       - name: Validate Docker Compose configuration
         shell: bash

@@ -1,6 +1,8 @@
 use axum::{
     Router,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::Response,
     routing::get,
 };
 use serde::Deserialize;
@@ -15,6 +17,7 @@ use super::{
     static_files,
 };
 
+mod account;
 mod assets;
 mod blessing;
 mod branding;
@@ -27,6 +30,7 @@ pub(super) fn router() -> Router<WebState> {
     Router::new()
         .route("/portal", get(static_files::portal))
         .route("/assets/portal.js", get(static_files::portal_javascript))
+        .merge(account::router())
         .merge(assets::router())
         .merge(blessing::router())
         .merge(branding::router())
@@ -34,6 +38,15 @@ pub(super) fn router() -> Router<WebState> {
         .merge(content::router())
         .merge(operations::router())
         .merge(timeline::router())
+}
+
+async fn prevent_caching(request: axum::extract::Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
 #[derive(Default, Deserialize)]
