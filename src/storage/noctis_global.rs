@@ -14,6 +14,7 @@ pub struct NoctisGlobalPobBuild {
     pub build_code: String,
     pub notes: String,
     pub visibility: String,
+    pub updated_at: crate::datetime::Timestamp,
 }
 
 impl Storage {
@@ -33,7 +34,7 @@ impl Storage {
             return Ok(None);
         };
         Ok(sqlx::query_as(
-            "SELECT legacy_id::text AS id, title, game, build_code, notes, visibility
+            "SELECT legacy_id::text AS id, title, game, build_code, notes, visibility, updated_at
                FROM public.noctis_global_pob_builds
               WHERE share_fingerprint = encode(sha256(convert_to('noctis-pob-share-v1:' || $1, 'UTF8')), 'hex')
                 AND visibility = 'public'",
@@ -60,7 +61,7 @@ impl Storage {
             return Ok(None);
         };
         Ok(sqlx::query_as(
-            "SELECT legacy_id::text AS id, title, game, build_code, notes, visibility
+            "SELECT legacy_id::text AS id, title, game, build_code, notes, visibility, updated_at
                FROM public.noctis_global_pob_builds
               WHERE legacy_id = $1::text::numeric AND user_id = $2",
         )
@@ -112,11 +113,29 @@ impl Storage {
             .transpose()
     }
 
-    /// Export the signed-in account's global data, including after it has left every guild.
+    /// Export the existing registry projections, including archived-message metadata.
     pub async fn export_noctis_global_user_data(
         &self,
         sessions: &SessionStore,
         session_id: &str,
+    ) -> Result<NoctisUserData> {
+        self.export_global_user(sessions, session_id, false).await
+    }
+
+    /// The account download includes the author's archived text in the same snapshot.
+    pub async fn export_noctis_global_account(
+        &self,
+        sessions: &SessionStore,
+        session_id: &str,
+    ) -> Result<NoctisUserData> {
+        self.export_global_user(sessions, session_id, true).await
+    }
+
+    async fn export_global_user(
+        &self,
+        sessions: &SessionStore,
+        session_id: &str,
+        include_archive_text: bool,
     ) -> Result<NoctisUserData> {
         let session = sessions
             .get_session(session_id)
@@ -134,6 +153,22 @@ impl Storage {
             .execute(&mut *tx)
             .await?;
         for (table, rule) in privacy_rules(true) {
+            if include_archive_text && table == "noctis_unscoped_archive" {
+                let messages = super::noctis_unscoped_archive::read_unscoped_archive(
+                    &mut tx,
+                    user_id,
+                    store.credential_crypto().map(AsRef::as_ref),
+                )
+                .await?;
+                export.insert(
+                    table,
+                    messages
+                        .into_iter()
+                        .map(serde_json::to_value)
+                        .collect::<Result<_, _>>()?,
+                );
+                continue;
+            }
             let columns = rule.export_fields.join(", ");
             let subjects = match table {
                 // A fork can keep private ownership independently from its origin.
@@ -204,6 +239,24 @@ impl Storage {
         .execute(&mut *tx)
         .await?;
         let mut affected = 0;
+        // Revoke pending attribution before deleting aggregates. A delivery
+        // finalizer locks its reservation before it touches the recipient total.
+        for (table, rule) in privacy_rules(true) {
+            if matches!(
+                table,
+                "noctis_global_pob_builds" | "noctis_global_pob_versions"
+            ) {
+                continue;
+            }
+            for field in rule.clear_fields {
+                let sql = format!("UPDATE public.{table} SET {field} = NULL WHERE {field} = $1");
+                affected += sqlx::query(AssertSqlSafe(sql))
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            }
+        }
         for (table, rule) in privacy_rules(true) {
             for field in rule.delete_fields {
                 let sql = format!("DELETE FROM public.{table} WHERE {field} = $1");

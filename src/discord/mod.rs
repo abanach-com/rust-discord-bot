@@ -25,6 +25,7 @@ pub mod music;
 mod noctis_catalog;
 pub(crate) mod noctis_community;
 mod noctis_modmail;
+pub mod noctis_recurring;
 mod noctis_tiers;
 mod noctis_xp;
 mod probot_log;

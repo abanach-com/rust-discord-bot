@@ -140,14 +140,33 @@ async fn economy(
     }
     .bounds()?;
     sqlx::query_scalar(
-        "SELECT jsonb_build_object('key', c.currency_key, 'name', LEFT(c.name, 200),
-            'price', e.price, 'sampled_at', e.sampled_at)
-         FROM poe2_economy_currency AS e JOIN poe2_currencies AS c ON c.legacy_id = e.currency_id
-         WHERE e.league = $1 ORDER BY e.sampled_at DESC, e.currency_id LIMIT $2 OFFSET $3",
+        "WITH rates AS (
+             SELECT rate_chaos FROM public.poe2_economy_meta
+             WHERE league = $1 AND primary_currency = 'divine'
+               AND rate_chaos > 0 AND rate_chaos < 'Infinity'::FLOAT8
+             ORDER BY (market = $4) DESC, updated_at DESC LIMIT 1
+         ), published AS (
+             SELECT q.currency_id AS key, q.name,
+                 CASE WHEN r.rate_chaos <= 1.7976931348623157e308 / GREATEST(q.divine, 1)
+                      THEN q.divine * r.rate_chaos END AS price,
+                 q.divine, q.volume, q.updated_at AS sampled_at
+             FROM public.noctis_poe2_economy_quotes q LEFT JOIN rates r ON TRUE
+             WHERE q.league_name = $1
+         )
+         SELECT to_jsonb(quote) FROM (
+             SELECT key, name, price, divine, volume, sampled_at FROM published
+             UNION ALL
+             SELECT c.currency_key, LEFT(c.name, 200), e.price, NULL, NULL, e.sampled_at
+             FROM public.poe2_economy_currency e JOIN public.poe2_currencies c ON c.legacy_id = e.currency_id
+             WHERE e.league = $1 AND NOT EXISTS (SELECT 1 FROM published)
+             ORDER BY volume DESC NULLS LAST, sampled_at DESC, key
+             LIMIT $2 OFFSET $3
+         ) AS quote",
     )
     .bind(query.league)
     .bind(limit)
     .bind(offset)
+    .bind(crate::integrations::providers::gaming_hub::poe2_recurring::MARKET)
     .fetch_all(database(&state)?)
     .await
     .map(Json)

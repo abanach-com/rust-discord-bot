@@ -390,6 +390,9 @@ pub(super) async fn component(
 pub(super) async fn cleanup(ctx: &Context, pool: &PgPool, scope: Option<GuildId>) -> Result<()> {
     for guild in guilds(ctx, scope) {
         let guild_key = guild.to_string();
+        if !super::noctis_recurring::native_owns(pool, "tempvoice_cleanup", &guild_key).await? {
+            continue;
+        }
         let occupied = match ctx.cache.guild(guild) {
             Some(data) => data
                 .voice_states
@@ -481,7 +484,7 @@ async fn remove_record(pool: &PgPool, guild_id: &str, channel_id: &str) -> Resul
     Ok(())
 }
 
-fn is_unknown_channel(error: &serenity::Error) -> bool {
+pub(super) fn is_unknown_channel(error: &serenity::Error) -> bool {
     matches!(error, serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response))
         if response.error.code == 10003)
 }

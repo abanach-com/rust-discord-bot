@@ -153,7 +153,8 @@ async fn claim_day(pool: &PgPool, config: &Schedule, day: &str) -> Result<bool> 
         "UPDATE daily_blessing_config
          SET settings = jsonb_set(settings, '{last_post_on}', to_jsonb($2::TEXT), true)
          WHERE guild_id = $1 AND enabled AND channel_id = $3 AND local_time = $4
-            AND timezone = $5 AND COALESCE(settings->>'last_post_on', '') < $2",
+            AND timezone = $5 AND COALESCE(settings->>'last_post_on', '') < $2
+            AND settings->'use_global_catalog' IS DISTINCT FROM 'true'::JSONB",
     )
     .bind(&config.guild_id)
     .bind(day)

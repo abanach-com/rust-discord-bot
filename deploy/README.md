@@ -94,8 +94,7 @@ checksums, and the old and new Nginx routes in the private operations log.
    A dry run of a partial importer does not clear the remaining datasets.
 2. Stage the reviewed images and Nginx configuration. Run the offline
    RustyBot readiness check, verify the mounted storage and rehearse
-   the media copy. For example, preview a copy with
-   `rsync -ani -- "$legacy_media/" "$staged_media/"`. Compare file
+   the media copy with the checksum-based procedure below. Compare file
    counts and hashes and retain the legacy media. Keep production
    Discord credentials out of this rehearsal.
 3. At the start of maintenance, block incoming dashboard writes. Pause
@@ -104,15 +103,12 @@ checksums, and the old and new Nginx routes in the private operations log.
    disable automatic legacy startup. Stop the Noctis bot and confirm
    its Discord process has exited. Preserve MariaDB and the old
    configuration, and keep the frozen source readable for ETL.
-4. Take and verify the final legacy backup. Apply the last database
-   changes with the reviewed final-sync procedure for the frozen source.
-   Run the final media copy and repeat the dataset, checksum and media
-   verification. Stop the ETL launcher, fence its dedicated PostgreSQL
-   login and replay outstanding erasures while both applications are
-   still closed to writes. Record the verified erasure journal watermark
-   in the private handover log. Follow the [importer fence and erasure
-   replay procedure](noctis-privacy-cutover.md). Abort the handoff if any
-   acceptance check fails.
+4. Follow the [final frozen copy procedure](#final-frozen-copy). Import
+   from the verified copy, fence the importer login and replay outstanding
+   erasures while both applications are still closed to writes. Record the
+   verified journal watermark in the private handover log. Follow the
+   [importer fence and erasure replay procedure](noctis-privacy-cutover.md).
+   Abort the handoff if any acceptance check fails.
 5. Start `rustybot-vps@$mount_instance.service`. Check the local
    `/health/ready` endpoint and the Compose health state. Install the
    prepared Nginx route with an atomic rename within its configuration
@@ -125,28 +121,112 @@ checksums, and the old and new Nginx routes in the private operations log.
    accepting the handoff. Keep the legacy startup disabled throughout
    the soak. Retain the old services, media, backups and Nginx route.
 
-If the handoff fails, put the dashboard back into maintenance and stop
-RustyBot writes. If the new service already accepted writes, preserve its
-database and media and reconcile those writes before reopening Noctis.
-Replay erasures accepted since the legacy backup against the legacy
-database and verify the journal watermark before restoring user access.
-The importer is forward-only. A service rollback does not replay target
-writes to MariaDB.
+## Final frozen copy
 
-Keep MariaDB available while restoring the previous Nginx route. Validate
-the route with `nginx -t` and reload while the maintenance gate is still
-in place. Stop the RustyBot timers if enabled. Restart the legacy bot
-using the installed rollback helper:
+Rehearse with disposable databases, a staging directory and an external
+erasure journal. Keep the candidate importer pointed at an isolated
+PostgreSQL target initialized by the reviewed SQLx migrations.
+
+1. Close application writes and inventory every path that can still change
+   MariaDB or media. Stop ingress at the dashboard and Discord, stop the
+   scheduler and watchdog, and stop retention, archive, retry, upload and
+   backfill workers. Drain or isolate outstanding work. Fence the database
+   identities used by these writers and connection pools. Verify that old
+   sessions have exited, reconnects are blocked, and no media worker can
+   rewrite the source tree. Account for privileged database sessions and
+   local scripts separately. Use the reviewed fence for the actual host.
+2. Keep any requests accepted during maintenance in the durable external
+   erasure journal. Record the last erasure applied to both source data
+   and media. Capture a fresh, transactionally consistent MariaDB archive
+   and a checksum manifest of the frozen media. Keep the pair and its
+   watermark in the private handover log. Restore the archive into an
+   isolated MariaDB instance and verify the data and media against that
+   pair. Abort if the source changed after it was fenced.
+3. Build a fresh target from the final copy. An upsert into a previous
+   target can retain rows already deleted from the source. Run the
+   reviewed importer and verify the full scope and checksums. Defer the
+   handover while any required dataset or scheduled task is blocked.
+4. Stop ETL and fence its login. Replay journal entries after the
+   verified watermark against the candidate database and media. Apply
+   each erasure by its verified owner and scope. Verify pending requests,
+   both stores and the unaffected data before opening user access. Hold
+   the handover when replay requires unresolved attribution.
+
+### Media verification
+
+Noctis records the attachment's declared size when ingesting the message.
+Its downloader writes the response body and records whether the file was
+stored. The database length and the archived length can therefore differ.
+The byte count and SHA-256 of the archived file verify the payload copied
+during migration. Keep the declared size as separate source metadata.
+Resolve differences under the reviewed import policy before acceptance.
+A matching manifest establishes that the copy matches the source archive.
+Upstream payload provenance requires separate evidence.
+
+Use a dedicated staging directory. Review the deletion plan in the
+private operations log and check that the source and destination are
+distinct. With the source frozen, preview and apply the same selection.
 
 ```sh
-bash deploy/rollback-noctis.sh "$data_mount" "$legacy_bot_unit"
+rsync -rltci --dry-run --delete-delay -- "$legacy_media/" "$staged_media/"
+rsync -rltci --delete-delay -- "$legacy_media/" "$staged_media/"
 ```
 
-The helper disables RustyBot startup, stops its systemd stack and checks
-the local Docker daemon for surviving RustyBot bot containers. It starts
-Noctis only after those checks pass. Confirm legacy Discord, MariaDB and
-the HTTPS dashboard before reopening traffic. Restore the legacy
-watchdog and timer enablement after the checks pass.
+Repeat the preview and compare the full manifests. Verify the database
+references, file counts, actual bytes and content hashes before applying
+pending journal entries. Recheck the retained files and erasures after
+replay.
+
+## Returning to Noctis
+
+Keep the dashboard and both applications closed to writes. Pause
+RustyBot jobs and timers. Keep MariaDB available for controlled
+reconciliation. Use the rollback helper to disable boot startup, apply
+a runtime mask and stop the RustyBot stack.
+
+```sh
+freeze=$(bash deploy/rollback-noctis.sh freeze "$data_mount" "$legacy_bot_unit")
+freeze_id=${freeze#freeze_id=}
+```
+
+Preserve the stopped target database and media as a pair. Verify the
+database backup by restoring it in the isolated environment and compare
+the media manifest. Use an isolated copy for inspection while the
+managed stack remains stopped. Compare target changes since the
+handover against the durable write log or verified baseline. Reconcile
+every accepted database or media change into Noctis, including
+deletions. Replay erasures through the verified journal watermark using
+the [privacy rollback procedure](noctis-privacy-cutover.md). Keep
+Noctis stopped if any changes cannot be represented or verified.
+The importer handles the forward direction. The operator owns the
+reverse reconciliation and records its evidence in the private log.
+
+After verifying the target backup, both change sets and the erasure
+watermark, place a mode-0600 receipt in the private rollback state
+directory. Set each write result to `replayed` for a reconciled change
+set or `none` when the comparison proved that no writes occurred.
+Populate the values from the private verification log.
+
+```sh
+receipt_dir="$data_mount/backups/.noctis-rollback"
+receipt=$(mktemp "$receipt_dir/.receipt.XXXXXXXX")
+printf '%s\n' \
+  "freeze_id=$freeze_id" \
+  target_snapshot_verified=yes \
+  "database_writes=$verified_database_result" \
+  "media_writes=$verified_media_result" \
+  erasure_replay_verified=yes > "$receipt"
+mv -T -- "$receipt" "$receipt_dir/$freeze_id.verified"
+bash deploy/rollback-noctis.sh resume "$data_mount" "$legacy_bot_unit"
+```
+
+The helper accepts a receipt only for the current stop, boot and legacy
+service. It checks the runtime mask, systemd state and all RustyBot
+project containers before starting Noctis. Check the preserved data,
+Noctis readiness and the restored Nginx route before reopening traffic
+or re-enabling the legacy watchdog. Run `nginx -t` before reloading the
+route. A new RustyBot cutover attempt requires an explicit runtime
+unmask after the operator has closed legacy writes again.
 
 ## Local validation
 
@@ -166,6 +246,8 @@ Run the isolated backup and rollback regressions on a disposable Linux host:
 
 ```sh
 bash tests/vps-rollback.sh
+bash tests/vps-media-delta.sh
+bash tests/noctis-final-copy.sh
 sudo bash tests/vps-backup-rehearsal.sh
 ```
 
@@ -175,4 +257,9 @@ mount, and synthetic rows. It restores to an empty database with
 constraints, and checks that a failed dump publishes no new archive.
 Set `REHEARSAL_BOT_IMAGE` to a preloaded RustyBot image to also exercise
 offline startup, readiness and persistence across a stack restart.
-The rollback test uses local doubles for systemd and Docker.
+The rollback test uses local doubles for systemd and Docker. The final
+copy test uses preloaded MariaDB images in two network-disabled containers.
+It fences two writer identities, verifies a fresh dump and media sync,
+and replays an erasure accepted after the snapshot. Its assertions cover
+the backup, staging and handover procedure. Importer coverage and the
+production writer inventory require separate acceptance.

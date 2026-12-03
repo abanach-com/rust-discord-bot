@@ -1,3 +1,6 @@
+#[path = "web/noctis_readers.rs"]
+mod noctis_readers;
+
 use jiff::SignedDuration;
 use rusty_discord_bot::datetime::{Timestamp, days};
 use std::sync::Arc;
@@ -21185,8 +21188,8 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
             .json::<serde_json::Value>()
             .await
             .unwrap();
-        let published = json!({
-            "title": "Public text", "status": "published", "body": "Synthetic",
+        let next_draft = json!({
+            "title": "Public text", "body": "Synthetic",
             "expected_updated_at": draft["updated_at"],
         });
 
@@ -21199,12 +21202,35 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
                 .put(&edit_url)
                 .header(COOKIE, &cookie)
                 .header("x-csrf-token", csrf)
-                .json(&published)
+                .json(&next_draft)
         };
         let (first, second) = tokio::join!(write().send(), write().send());
-        let successes = [first.unwrap(), second.unwrap()].map(|response| response.status());
-        assert!(successes.contains(&StatusCode::OK));
-        assert!(successes.contains(&StatusCode::CONFLICT));
+        let (saved, conflict) = match (first.unwrap(), second.unwrap()) {
+            (first, second) if first.status() == StatusCode::OK => (first, second),
+            (first, second) => (second, first),
+        };
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let saved: serde_json::Value = saved.error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(
+            client.get(&public_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let approved: serde_json::Value = client
+            .post(format!(
+                "{edit_url}/revisions/{}/publish",
+                saved["draft_revision"]
+            ))
+            .header(COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .json(&json!({"expected_updated_at": saved["updated_at"]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         let public = client
             .get(&public_url)
             .send()
@@ -21227,7 +21253,7 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(revisions, 1);
+        assert_eq!(revisions, 2);
         let history_url = format!("{edit_url}/revisions");
         let history: Vec<serde_json::Value> = client
             .get(&history_url)
@@ -21240,13 +21266,14 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
             .json()
             .await
             .unwrap();
-        assert_eq!(history[0]["revision"], 1);
+        assert_eq!(history[0]["revision"], 2);
+        assert_eq!(history[0]["is_published"], true);
         assert!(history[0].get("editor_user_id").is_none());
         let restore_url = format!("{history_url}/1/restore");
         let without_csrf = client
             .post(&restore_url)
             .header(COOKIE, &cookie)
-            .json(&json!({"expected_updated_at": public["updated_at"]}))
+            .json(&json!({"expected_updated_at": approved["updated_at"]}))
             .send()
             .await
             .unwrap();
@@ -21256,7 +21283,7 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
                 .post(&restore_url)
                 .header(COOKIE, &cookie)
                 .header("x-csrf-token", csrf)
-                .json(&json!({"expected_updated_at": public["updated_at"]}))
+                .json(&json!({"expected_updated_at": approved["updated_at"]}))
         };
         let restored: serde_json::Value = restore()
             .send()
@@ -21273,6 +21300,23 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
             restore().send().await.unwrap().status(),
             StatusCode::CONFLICT
         );
+        assert_eq!(
+            client.get(&public_url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            restored["published_revision"],
+            approved["published_revision"]
+        );
+        let unpublished = client
+            .post(format!("{edit_url}/unpublish"))
+            .header(COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .json(&json!({"expected_updated_at": restored["updated_at"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unpublished.status(), StatusCode::OK);
         assert_eq!(
             client.get(&public_url).send().await.unwrap().status(),
             StatusCode::NOT_FOUND
@@ -22083,6 +22127,62 @@ async fn poe_planner_and_craft_routes(pool: &sqlx::PgPool) {
         .unwrap();
         assert_eq!(points[0]["price"], price);
     }
+
+    let market_url = "/api/public/poe2/meta/economy?league=Fixture";
+    sqlx::query(
+        "INSERT INTO poe2_currencies (legacy_id, currency_key, name)
+                 VALUES (901, 'fallback-orb', 'Fallback Orb')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO poe2_economy_currency (league, currency_id, sampled_at, price)
+                 VALUES ('Fixture', 901, NOW(), 9)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let quotes = check_poe_status(
+        fixture.request(Method::GET, market_url, None, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(quotes[0]["key"], "fallback-orb");
+    assert_eq!(quotes[0]["price"], 9.0);
+
+    sqlx::query(
+        "INSERT INTO poe2_economy_meta (league, market, primary_currency, rate_chaos)
+                 VALUES ('Fixture', 'poe_ninja_currency', 'divine', 100),
+                        ('Other', 'divine', 'divine', 999)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO noctis_poe2_economy_quotes
+                 (league_name, currency_id, name, divine, volume, updated_at)
+                 VALUES ('Fixture', 'fixture-orb', 'Fixture Orb', 0.4, 10, NOW()),
+                        ('Other', 'other-orb', 'Other Orb', 0.8, 999, NOW())",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let quotes = check_poe_status(
+        fixture.request(Method::GET, market_url, None, false),
+        Status::OK,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(quotes.as_array().unwrap().len(), 1);
+    assert_eq!(quotes[0]["key"], "fixture-orb");
+    assert_eq!(quotes[0]["price"], 40.0);
+    assert_eq!(quotes[0]["divine"], 0.4);
 
     let class = "synthetic-ring";
     let item = json!({"level":50,"rarity":"magic","corrupted":false,"modifiers":[]});

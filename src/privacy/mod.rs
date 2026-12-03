@@ -824,6 +824,14 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         ]
     ),
     noctis_global_dataset!(
+        "noctis_blessing_pending_delivery",
+        "Unresolved Daily Blessing delivery",
+        "daily_blessing",
+        [],
+        ["recipient_id"],
+        ["guild_id", "scheduled_for", "civil_day", "created_at"]
+    ),
+    noctis_global_dataset!(
         "noctis_global_blessing_recipients",
         "Global Daily Blessing totals",
         "daily_blessing",

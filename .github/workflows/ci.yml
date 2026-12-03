@@ -73,6 +73,12 @@ jobs:
           cargo check --locked
           git diff --exit-code Cargo.lock
 
+      - name: Verify the voice dependency build policy
+        run: |
+          rustc --edition 2024 --test build.rs -o "$RUNNER_TEMP/voice-build-policy"
+          "$RUNNER_TEMP/voice-build-policy"
+          bash scripts/check-dalek-build.sh dev
+
       - name: Run Clippy
         shell: bash
         run: |
@@ -100,7 +106,9 @@ jobs:
           for fixture in m02_parity_fixture m04_fixture m05_community_fixture m06_fixture; do
             createdb --host 127.0.0.1 --username zuckerbot --template zuckerbot_migration_check "$fixture"
           done
-          createdb --host 127.0.0.1 --username zuckerbot noctis_parity
+          for fixture in noctis_parity m02_recurring_fixture m05_recurring_fixture; do
+            createdb --host 127.0.0.1 --username zuckerbot "$fixture"
+          done
           psql --host 127.0.0.1 --port 5432 --username zuckerbot --dbname template1 --set ON_ERROR_STOP=1 -c "DROP DATABASE zuckerbot_migration_check;"
 
       - name: Run tests (including PostgreSQL integration tests)
@@ -125,12 +133,20 @@ jobs:
               cargo test --locked --all-features --test noctis_parity -- --ignored --exact message_xp_boosts_respect_development_guild_scope
           done
 
+      - name: Verify recurring workers and Discord delivery reconciliation
+        env:
+          M02_RECURRING_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m02_recurring_fixture
+          M05_RECURRING_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m05_recurring_fixture
+        run: |
+          cargo test --locked --all-features --lib recurring_workers_preserve_schedule_across_failure_and_restart -- --ignored
+          cargo test --locked --all-features --lib discord::noctis_recurring:: -- --include-ignored --test-threads=1
+
       - name: Exercise portal and Marketplace HTTP routes against PostgreSQL
         env:
           NOCTIS_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m06_fixture
           NOCTIS_PUBLIC_GUILD_ID: "901"
         run: |
-          cargo test --locked --all-features --test web -- --test-threads=1 noctis_portal_checks_session_guild_csrf_and_input_before_storage marketplace_release_limits_and_pagination_http
+          cargo test --locked --all-features --test web -- --test-threads=1 noctis_portal_checks_session_guild_csrf_and_input_before_storage marketplace_release_limits_and_pagination_http noctis_readers::
 
       - name: Validate Docker Compose configuration
         shell: bash
@@ -184,6 +200,9 @@ jobs:
 
       - name: Install workspace build dependencies
         run: bash scripts/install-ci-dependencies.sh
+
+      - name: Verify the migrator voice dependency backend
+        run: bash scripts/check-dalek-build.sh dev --manifest-path tools/noctis-migrator/Cargo.toml
 
       - name: Run migrator Clippy
         run: cargo clippy --locked --manifest-path tools/noctis-migrator/Cargo.toml --all-targets --all-features -- -D warnings
@@ -252,6 +271,12 @@ jobs:
           cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml --all-features \
             --test synthetic -- --ignored --exact synthetic_mariadb_to_postgres_round_trip
 
+      - name: Rehearse the frozen copy, media reconciliation and rollback
+        run: |
+          bash tests/noctis-final-copy.sh
+          bash tests/vps-media-delta.sh
+          bash tests/vps-rollback.sh
+
   container:
     name: Build production container
     runs-on: ubuntu-latest
@@ -309,5 +334,5 @@ jobs:
           arguments: --all-features
 
       - name: Dependency Review
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         uses: actions/dependency-review-action@v4

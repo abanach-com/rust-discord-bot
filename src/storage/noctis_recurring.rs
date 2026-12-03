@@ -1,29 +1,30 @@
 use anyhow::Result;
+use sqlx::{Postgres, Transaction};
 
-use crate::datetime::Timestamp;
+use crate::{
+    datetime::Timestamp,
+    scheduler::recurring::{RecurringKind, RunOutcome, run_due_kind},
+};
 
 use super::Storage;
 
 impl Storage {
-    /// Run the imported XP snapshot only after the cutover operator activates it.
-    /// PostgreSQL commits both the snapshot and schedule advancement or neither.
+    /// Run one due snapshot through the same supervisor used by the bot.
     pub async fn run_due_noctis_xp_snapshot(&self, now: Timestamp) -> Result<bool> {
         let Self::Postgres(store) = self else {
             return Ok(false);
         };
-        let mut tx = store.pool().begin().await?;
-        let due: Option<bool> = sqlx::query_scalar(
-            "SELECT TRUE FROM public.noctis_recurring_runtime
-             WHERE job_kind = 'member_xp_snapshot' AND next_run_at <= $1
-             FOR UPDATE",
+        Ok(
+            run_due_kind(store.pool(), RecurringKind::MemberXpSnapshot, now).await?
+                == RunOutcome::Completed,
         )
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if due.is_none() {
-            return Ok(false);
-        }
+    }
 
+    /// The supervisor owns the transaction and commits the snapshot and schedule together.
+    pub(crate) async fn write_noctis_xp_snapshot(
+        tx: &mut Transaction<'_, Postgres>,
+        now: Timestamp,
+    ) -> Result<()> {
         sqlx::query(
             "INSERT INTO public.member_xp_snapshots
                     (guild_id, user_id, snapshot_date, text_xp, voice_xp, level, message_count, voice_seconds)
@@ -33,18 +34,8 @@ impl Storage {
              ON CONFLICT (guild_id, snapshot_date, user_id) DO NOTHING",
         )
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        sqlx::query(
-            "UPDATE public.noctis_recurring_runtime
-             SET next_run_at = $1::timestamptz + interval '86400 seconds',
-                 completed_runs = completed_runs + 1
-             WHERE job_kind = 'member_xp_snapshot'",
-        )
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(true)
+        Ok(())
     }
 }
