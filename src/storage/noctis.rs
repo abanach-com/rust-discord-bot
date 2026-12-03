@@ -87,7 +87,7 @@ impl Storage {
         let mut export = NoctisUserData::new();
         match self {
             Self::Memory(store) => {
-                for (table, _) in privacy_rules() {
+                for (table, _) in privacy_rules(false) {
                     export.insert(table, Vec::new());
                 }
                 let mut snapshots: Vec<_> = store
@@ -108,11 +108,16 @@ impl Storage {
                 sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     .execute(&mut *tx)
                     .await?;
-                for (table, rule) in privacy_rules() {
+                for (table, rule) in privacy_rules(false) {
                     let columns = rule.export_fields.join(", ");
                     let subjects =
                         subject_predicate(rule.delete_fields.iter().chain(rule.clear_fields));
-                    let filter = rule.filter;
+                    let filter = match table {
+                        "archived_messages" | "noctis_guild_message_cache" => {
+                            "(expires_at IS NULL OR expires_at > NOW())"
+                        }
+                        _ => rule.filter,
+                    };
                     let sql = format!(
                         "SELECT to_jsonb(projected) FROM (
                              SELECT {columns} FROM {table}
@@ -140,7 +145,7 @@ pub(super) async fn erase_noctis_user_data(
     user_id: &str,
 ) -> anyhow::Result<usize> {
     let mut affected = 0;
-    for (table, rule) in privacy_rules() {
+    for (table, rule) in privacy_rules(false) {
         let filter = rule.filter;
         if !rule.delete_fields.is_empty() {
             let subjects = subject_predicate(rule.delete_fields.iter());
@@ -176,11 +181,14 @@ pub(super) async fn erase_noctis_user_data(
 }
 
 // SQL identifiers, clauses and projections come only from the static registry.
-fn privacy_rules() -> impl Iterator<Item = (&'static str, &'static NoctisPrivacy)> {
-    PRIVACY_DATASETS.iter().filter_map(|dataset| {
+pub(super) fn privacy_rules(
+    global: bool,
+) -> impl Iterator<Item = (&'static str, &'static NoctisPrivacy)> {
+    PRIVACY_DATASETS.iter().filter_map(move |dataset| {
         dataset
             .noctis
             .as_ref()
+            .filter(|rule| rule.global == global)
             .map(|rule| (dataset.storage_table, rule))
     })
 }

@@ -1,7 +1,18 @@
 use anyhow::{Context, Result, ensure};
 use rusty_discord_bot::integrations::credentials::CredentialCrypto;
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 use sqlx::{Row, mysql::MySqlRow};
+
+mod active;
+mod archive;
+mod cms;
+mod global;
+mod logging;
+mod network;
+mod poe2;
+mod reference;
+mod schedules;
 
 pub(crate) type Record = Map<String, Value>;
 
@@ -16,13 +27,30 @@ enum Kind {
     OptionalBigint,
     Integer,
     OptionalInteger,
+    SignedInt,
+    OptionalSignedInt,
+    SignedBigint,
+    Float,
+    OptionalFloat,
+    NativeFloat,
+    OptionalNativeFloat,
+    OptionalDecimal,
     TinyUnsigned,
     Date,
     Time,
     Timestamp,
     OptionalTimestamp,
     JsonObject,
+    OptionalJson,
+    SnowflakeArray,
     Credential,
+    Unsigned,
+    OptionalUnsigned,
+    PobShare,
+    PobSummary,
+    TextArray,
+    Digest,
+    ArchiveBody,
 }
 use Kind::*;
 
@@ -34,6 +62,24 @@ pub(crate) struct Dataset {
     pub keys: &'static [&'static str],
     fields: &'static [(&'static str, Kind)],
 }
+
+pub(crate) fn mappings() -> impl Iterator<Item = Dataset> {
+    DATASETS
+        .iter()
+        .chain(active::DATASETS)
+        .chain(global::DATASETS)
+        .chain(poe2::DATASETS)
+        .chain([&schedules::DATASET])
+        .chain(network::DATASETS)
+        .chain(logging::DATASETS)
+        .chain(reference::DATASETS)
+        .chain(archive::DATASETS)
+        .chain(cms::DATASETS)
+        .copied()
+}
+
+// These tables contribute values to the aggregate progression destination.
+pub(crate) const PROGRESSION_INPUTS: &[&str] = &["economy_wallets", "reputation"];
 
 pub(crate) const DATASETS: &[Dataset] = &[
     Dataset {
@@ -79,11 +125,29 @@ pub(crate) const DATASETS: &[Dataset] = &[
     Dataset {
         source: "member_xp",
         target: "member_progress",
-        query: "SELECT CAST(guild_id AS CHAR) AS guild_id, CAST(user_id AS CHAR) AS user_id,
-                       CAST(CAST(text_xp AS DECIMAL(20,0)) + voice_xp AS CHAR) AS xp,
-                       CAST(level AS CHAR) AS level, CAST(message_count AS CHAR) AS messages,
-                       CAST(last_xp_at AS CHAR) AS last_xp_at, CAST(updated_at AS CHAR) AS updated_at
-                FROM member_xp ORDER BY guild_id, user_id LIMIT ? OFFSET ?",
+        query: "WITH progression_keys AS (
+                    SELECT guild_id, user_id FROM member_xp
+                    UNION SELECT guild_id, user_id FROM economy_wallets
+                    UNION SELECT guild_id, user_id FROM reputation
+                )
+                SELECT CAST(k.guild_id AS CHAR) AS guild_id, CAST(k.user_id AS CHAR) AS user_id,
+                       CAST(CAST(COALESCE(x.text_xp, 0) AS DECIMAL(20,0)) + COALESCE(x.voice_xp, 0) AS CHAR) AS xp,
+                       CAST(COALESCE(x.level, 0) AS CHAR) AS level,
+                       CAST(COALESCE(x.message_count, 0) AS CHAR) AS messages,
+                       CAST(COALESCE(w.balance, 0) AS CHAR) AS coins,
+                       CAST(COALESCE(r.points, 0) AS CHAR) AS reputation,
+                       CAST(x.last_xp_at AS CHAR) AS last_xp_at,
+                       CAST(w.last_daily_at AS CHAR) AS last_daily_at,
+                       CAST(r.updated_at AS CHAR) AS noctis_reputation_updated_at,
+                       CAST(GREATEST(
+                           COALESCE(x.updated_at, w.updated_at, r.updated_at),
+                           COALESCE(w.updated_at, x.updated_at, r.updated_at),
+                           COALESCE(r.updated_at, x.updated_at, w.updated_at)
+                       ) AS CHAR) AS updated_at
+                FROM progression_keys k LEFT JOIN member_xp x USING (guild_id, user_id)
+                LEFT JOIN economy_wallets w ON w.guild_id = k.guild_id AND w.user_id = k.user_id
+                LEFT JOIN reputation r ON r.guild_id = k.guild_id AND r.user_id = k.user_id
+                ORDER BY k.guild_id, k.user_id LIMIT ? OFFSET ?",
         keys: &["guild_id", "user_id"],
         fields: &[
             ("guild_id", Snowflake),
@@ -91,7 +155,11 @@ pub(crate) const DATASETS: &[Dataset] = &[
             ("xp", Bigint),
             ("level", Integer),
             ("messages", Bigint),
+            ("coins", Bigint),
+            ("reputation", Bigint),
             ("last_xp_at", OptionalTimestamp),
+            ("last_daily_at", OptionalTimestamp),
+            ("noctis_reputation_updated_at", OptionalTimestamp),
             ("updated_at", Timestamp),
         ],
     },
@@ -309,9 +377,19 @@ pub(crate) struct DeferredSource {
 
 pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
     DeferredSource {
+        table: "archived_messages",
+        count: archive::COUNT_ARCHIVE_RESIDUAL,
+        reason: "guild replies and embeds still require subject-attributed replay",
+    },
+    DeferredSource {
+        table: "message_cache",
+        count: archive::COUNT_CACHE_RESIDUAL,
+        reason: "cached message preview lacks verified guild or author attribution",
+    },
+    DeferredSource {
         table: "scheduled_tasks",
-        count: "SELECT COUNT(*) FROM scheduled_tasks WHERE completed_at IS NULL AND failed_at IS NULL",
-        reason: "pending jobs need guild and subject attribution",
+        count: schedules::COUNT_UNSUPPORTED,
+        reason: "pending jobs need a runtime handoff or trusted subject attribution",
     },
     DeferredSource {
         table: "pob_poe_oauth_tokens",
@@ -327,10 +405,36 @@ pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
 
 impl Dataset {
     pub fn decode_source(self, row: &MySqlRow) -> Result<Record> {
+        if self.target == schedules::DATASET.target {
+            return schedules::decode_source(row);
+        }
+        if self.target == "arpg_steam_discord_monitors" {
+            let diagnostic: String = row
+                .try_get("unattributed_error")
+                .map_err(|_| bad_field("last_error"))?;
+            ensure!(
+                diagnostic == "0",
+                "Steam monitor diagnostic needs subject attribution"
+            );
+        }
         let mut record = Record::new();
         for &(name, kind) in self.fields {
+            if matches!(kind, NativeFloat | OptionalNativeFloat) {
+                let value = row
+                    .try_get::<Option<f64>, _>(name)
+                    .map_err(|_| bad_field(name))?;
+                let value = match value {
+                    Some(number) => Value::Number(
+                        serde_json::Number::from_f64(number).with_context(|| bad_field(name))?,
+                    ),
+                    None if matches!(kind, OptionalNativeFloat) => Value::Null,
+                    None => return Err(bad_field(name)),
+                };
+                record.insert(name.to_owned(), value);
+                continue;
+            }
             let value = match kind {
-                Credential => row
+                Credential | PobShare | ArchiveBody => row
                     .try_get::<Option<Vec<u8>>, _>(name)
                     .map_err(|_| bad_field(name))?
                     .map(String::from_utf8)
@@ -343,12 +447,47 @@ impl Dataset {
             let value = normalize_source(value, kind).map_err(|_| bad_field(name))?;
             record.insert(name.to_owned(), value);
         }
+        if self.target == "noctis_network_item_history" {
+            let source: String = row
+                .try_get("hash_source_type")
+                .map_err(|_| bad_field("item_key"))?;
+            let external = record["external_id"]
+                .as_str()
+                .context("invalid news identity")?;
+            let url = record["url"].as_str().context("invalid news identity")?;
+            // Match the source and M-05 identity: provider, LF, and external ID or URL.
+            let identity = if external.is_empty() { url } else { external };
+            let mut hash = Sha256::new();
+            hash.update(source.as_bytes());
+            hash.update(b"\n");
+            hash.update(identity.as_bytes());
+            let key = hash.finalize();
+            let expected = format!("\\x{}", sha_hex(&key));
+            ensure!(
+                record["item_key"] == expected,
+                "legacy monitor item hash does not match"
+            );
+        }
         if self.target == "voice_affinity" {
             ensure!(
                 record["first_user_id"] != record["second_user_id"],
                 "self-affinity pair"
             );
         }
+        if self.target == "temp_voice_creators" {
+            ensure!(
+                record["ownerless"].as_bool() == Some(false),
+                "ownerless creator needs a runtime mapping"
+            );
+        }
+        if self.target == "temp_voice_channels" {
+            ensure!(
+                record["waiting_room"].as_bool() == Some(false),
+                "waiting room needs a runtime mapping"
+            );
+        }
+        logging::project(self.source, &mut record)?;
+        reference::validate(self.target, row, &record)?;
         Ok(record)
     }
 
@@ -375,10 +514,15 @@ impl Dataset {
             .map(|(name, _)| format!("{name} = EXCLUDED.{name}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let conflict = if updates.is_empty() {
+            "DO NOTHING".to_owned()
+        } else {
+            format!("DO UPDATE SET {updates}")
+        };
         format!(
             "INSERT INTO public.{table} ({columns})
              SELECT {columns} FROM jsonb_populate_recordset(NULL::public.{table}, $1)
-             ON CONFLICT ({keys}) DO UPDATE SET {updates}"
+             ON CONFLICT ({keys}) {conflict}"
         )
     }
 
@@ -387,7 +531,13 @@ impl Dataset {
         let projection = self
             .fields
             .iter()
-            .map(|(name, _)| format!("t.{name}"))
+            .map(|(name, kind)| {
+                if matches!(kind, OptionalDecimal) {
+                    format!("t.{name}::TEXT AS {name}")
+                } else {
+                    format!("t.{name}")
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let matches = self
@@ -429,6 +579,14 @@ impl Dataset {
                     .map_err(|_| bad_field(field))?;
                 row.insert(field.to_owned(), Value::String(timestamp.to_string()));
             }
+            if matches!(
+                kind,
+                Float | OptionalFloat | NativeFloat | OptionalNativeFloat
+            ) && !row[field].is_null()
+            {
+                let number = row[field].as_f64().with_context(|| bad_field(field))?;
+                row.insert(field.to_owned(), Value::from(number));
+            }
         }
         self.map_credentials(row, |guild, entity, id, field, value| {
             ensure!(
@@ -447,21 +605,58 @@ impl Dataset {
         transform: impl Fn(&str, &str, &str, &'static str, &str) -> Result<String>,
     ) -> Result<Record> {
         for &(field, kind) in self.fields {
-            if !matches!(kind, Credential) || row[field].is_null() {
+            if !matches!(kind, Credential | PobShare | ArchiveBody) || row[field].is_null() {
                 continue;
             }
-            let guild = row["guild_id"]
-                .as_str()
-                .context("invalid credential scope")?;
-            let id = row["webhook_id"]
-                .as_str()
-                .context("invalid credential owner")?;
             let value = row[field].as_str().context("invalid credential field")?;
-            let ciphertext = transform(guild, self.target, id, field, value)?;
-            row.insert(field.to_owned(), Value::String(ciphertext));
+            let transformed = if matches!(kind, PobShare) {
+                let owner = row["user_id"].as_str().context("invalid PoB owner")?;
+                let id = row["legacy_id"]
+                    .as_u64()
+                    .context("invalid PoB build identifier")?;
+                transform(
+                    "global-pob-account",
+                    self.target,
+                    &format!("{owner}:{id}"),
+                    field,
+                    value,
+                )?
+            } else if matches!(kind, ArchiveBody) {
+                let owner = row["author_user_id"]
+                    .as_str()
+                    .context("invalid archive owner")?;
+                let id = row["message_id"]
+                    .as_str()
+                    .context("invalid archive message")?;
+                transform(
+                    "global-archive-author",
+                    self.target,
+                    &format!("{owner}:{id}"),
+                    field,
+                    value,
+                )?
+            } else {
+                let guild = row["guild_id"]
+                    .as_str()
+                    .context("invalid credential scope")?;
+                let id = row["webhook_id"]
+                    .as_str()
+                    .context("invalid credential owner")?;
+                transform(guild, self.target, id, field, value)?
+            };
+            row.insert(field.to_owned(), Value::String(transformed));
         }
         Ok(row)
     }
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("write hexadecimal into a string");
+    }
+    hex
 }
 
 fn bad_field(field: &str) -> anyhow::Error {
@@ -471,7 +666,16 @@ fn bad_field(field: &str) -> anyhow::Error {
 fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
     let optional = matches!(
         kind,
-        OptionalText | OptionalSnowflake | OptionalInteger | OptionalBigint | OptionalTimestamp
+        OptionalText
+            | OptionalSnowflake
+            | OptionalInteger
+            | OptionalBigint
+            | OptionalUnsigned
+            | OptionalSignedInt
+            | OptionalTimestamp
+            | OptionalFloat
+            | OptionalDecimal
+            | OptionalJson
     );
     let Some(value) = value else {
         ensure!(optional, "required field is missing");
@@ -481,9 +685,9 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
     match kind {
         Snowflake | OptionalSnowflake => {
             ensure!(
-                (15..=22).contains(&value.len())
-                    && value.bytes().all(|byte| byte.is_ascii_digit())
-                    && value.parse::<u64>().is_ok_and(|id| id > 0),
+                value
+                    .parse::<u64>()
+                    .is_ok_and(|id| id > 0 && id.to_string() == value),
                 "invalid snowflake"
             );
             Ok(Value::String(value))
@@ -493,6 +697,24 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             let number: i64 = value.parse()?;
             ensure!(number >= 0, "negative counter");
             Ok(Value::from(number))
+        }
+        Unsigned | OptionalUnsigned => Ok(Value::from(value.parse::<u64>()?)),
+        SignedBigint => Ok(Value::from(value.parse::<i64>()?)),
+        SignedInt | OptionalSignedInt => Ok(Value::from(value.parse::<i32>()?)),
+        Float | OptionalFloat => {
+            let number = serde_json::Number::from_f64(value.parse()?).context("nonfinite float")?;
+            Ok(Value::Number(number))
+        }
+        OptionalDecimal => {
+            let (whole, fraction) = value.split_once('.').context("missing decimal scale")?;
+            ensure!(
+                whole.bytes().all(|byte| byte.is_ascii_digit())
+                    && (1..=12).contains(&whole.len())
+                    && fraction.len() == 2
+                    && fraction.bytes().all(|byte| byte.is_ascii_digit()),
+                "invalid nonnegative decimal average"
+            );
+            Ok(Value::String(value))
         }
         Integer | OptionalInteger => {
             let number: i32 = value.parse()?;
@@ -513,6 +735,23 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             let utc = format!("{}Z", value.replacen(' ', "T", 1));
             Ok(Value::String(utc.parse::<jiff::Timestamp>()?.to_string()))
         }
+        PobShare => {
+            ensure!(
+                value.len() == 32
+                    && value
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                "invalid PoB share identifier"
+            );
+            Ok(Value::String(value))
+        }
+        PobSummary => {
+            if !value.is_empty() {
+                let summary: Value = serde_json::from_str(&value)?;
+                ensure!(summary.is_object(), "invalid PoB summary");
+            }
+            Ok(Value::String(value))
+        }
         Credential => {
             ensure!(
                 !value.is_empty() && !value.starts_with("enc:"),
@@ -525,7 +764,33 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             ensure!(json.is_object(), "invalid JSON object");
             Ok(json)
         }
-        Text | OptionalText => Ok(Value::String(value)),
+        OptionalJson => Ok(serde_json::from_str(&value)?),
+        SnowflakeArray => {
+            let values = serde_json::from_str::<Vec<String>>(&value)?;
+            values
+                .into_iter()
+                .map(|id| normalize_source(Some(id), Snowflake))
+                .collect()
+        }
+        TextArray => {
+            let words: Vec<String> = serde_json::from_str(&value)?;
+            ensure!(
+                words.iter().all(|word| !word.contains('\0')),
+                "invalid text array"
+            );
+            Ok(Value::from(words))
+        }
+        Digest => {
+            ensure!(
+                value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "invalid digest"
+            );
+            Ok(Value::String(format!("\\x{}", value.to_ascii_lowercase())))
+        }
+        Text | OptionalText | ArchiveBody => Ok(Value::String(value)),
+        NativeFloat | OptionalNativeFloat => {
+            anyhow::bail!("native doubles must use the wire value")
+        }
     }
 }
 
