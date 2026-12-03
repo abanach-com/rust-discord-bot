@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly RustyBot asset updates on %f
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

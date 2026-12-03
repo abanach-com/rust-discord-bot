@@ -1,0 +1,12 @@
+[Unit]
+Description=RustyBot PostgreSQL backup on %f
+BindsTo=%i.mount
+Requisite=rustybot-vps@%i.service
+After=%i.mount rustybot-vps@%i.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/rustybot
+EnvironmentFile=/etc/rustybot/vps.env
+ExecStart=/bin/bash deploy/backup-postgres.sh %f
+TimeoutStartSec=1h
