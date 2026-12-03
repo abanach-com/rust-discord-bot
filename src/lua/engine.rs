@@ -301,6 +301,14 @@ impl LuaEngine {
         })
     }
 
+    pub(crate) async fn is_prefix_reserved(&self, name: &str) -> bool {
+        let registry = self.registry.read().await;
+        registry
+            .command_to_module
+            .contains_key(registry.command_groups.prefix_name(name))
+            || registry.command_groups.is_group(name)
+    }
+
     pub async fn module_for_command(&self, command: &str) -> Option<String> {
         self.registry
             .read()

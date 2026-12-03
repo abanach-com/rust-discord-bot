@@ -1,87 +1,62 @@
 use anyhow::Result;
-use serde::Deserialize;
 use serenity::all::{Context, CreateAllowedMentions, CreateMessage, GuildId, Message};
 use sqlx::PgPool;
 
-use crate::AppState;
-
-#[derive(Clone, Copy, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum MatchMode {
-    Exact,
-    Contains,
+pub(super) async fn exact_response(
+    pool: &PgPool,
+    guild_id: &str,
+    name: &str,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT definition->>'response' FROM custom_commands
+         WHERE guild_id = $1 AND name = $2 AND definition->'enabled' = 'true'::JSONB
+           AND definition->>'match_mode' = 'exact'
+           AND jsonb_typeof(definition->'response') = 'string'
+           AND LENGTH(definition->>'response') BETWEEN 1 AND 2000",
+    )
+    .bind(guild_id)
+    .bind(name)
+    .fetch_optional(pool)
+    .await?
+    .filter(|response: &String| !response.trim().is_empty()))
 }
 
-#[derive(Deserialize)]
-struct Definition {
-    enabled: bool,
-    match_mode: MatchMode,
-    response: String,
+fn normalized_text(content: &str) -> Option<String> {
+    let content = content.trim();
+    (!content.is_empty() && !content.starts_with('!')).then(|| content.to_ascii_lowercase())
 }
 
-fn prefix_name(content: &str) -> Option<String> {
-    let name = content.strip_prefix('!')?.split_whitespace().next()?;
-    (name.len() <= 96).then(|| name.to_ascii_lowercase())
-}
-
-fn choose<'a>(
-    content: &str,
-    name: Option<&str>,
-    commands: &'a [(String, Definition)],
-) -> Option<&'a str> {
-    let lower = content.to_ascii_lowercase();
-    commands.iter().find_map(|(trigger, definition)| {
-        let matches = match definition.match_mode {
-            MatchMode::Exact => name == Some(trigger.as_str()),
-            MatchMode::Contains => lower.contains(&trigger.to_ascii_lowercase()),
-        };
-        (matches
-            && definition.enabled
+fn choose_text_response<'a>(content: &str, rules: &'a [(String, String)]) -> Option<&'a str> {
+    rules.iter().find_map(|(trigger, response)| {
+        (content.contains(&trigger.to_ascii_lowercase())
             && !trigger.trim().is_empty()
-            && !definition.response.trim().is_empty())
-        .then_some(definition.response.as_str())
+            && !response.trim().is_empty())
+        .then_some(response.as_str())
     })
 }
 
-pub(super) async fn respond(
+pub(super) async fn respond_to_text(
     ctx: &Context,
-    state: &AppState,
     pool: &PgPool,
     guild_id: GuildId,
     message: &Message,
 ) -> Result<()> {
-    if message.content.trim().is_empty() {
+    let Some(text) = normalized_text(&message.content) else {
         return Ok(());
-    }
-    let name = prefix_name(&message.content);
-    if let Some(name) = name.as_deref()
-        && state.scripts.module_for_command(name).await.is_some()
-    {
-        return Ok(());
-    }
-
-    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
-        "SELECT name, definition FROM custom_commands
+    };
+    let rows = sqlx::query_as(
+        "SELECT name, definition->>'response' FROM custom_commands
          WHERE guild_id = $1 AND definition->'enabled' = 'true'::JSONB
+           AND definition->>'match_mode' = 'contains'
+           AND jsonb_typeof(definition->'response') = 'string'
            AND LENGTH(name) BETWEEN 1 AND 96
            AND LENGTH(definition->>'response') BETWEEN 1 AND 2000
-           AND (definition->>'match_mode' = 'contains'
-                OR (definition->>'match_mode' = 'exact' AND name = $2))
-         ORDER BY (definition->>'match_mode' = 'exact') DESC, name LIMIT 26",
+         ORDER BY name LIMIT 26",
     )
     .bind(guild_id.to_string())
-    .bind(name.as_deref())
     .fetch_all(pool)
     .await?;
-    let definitions = rows
-        .into_iter()
-        .filter_map(|(name, value)| {
-            serde_json::from_value(value)
-                .ok()
-                .map(|definition| (name, definition))
-        })
-        .collect::<Vec<_>>();
-    if let Some(response) = choose(&message.content, name.as_deref(), &definitions) {
+    if let Some(response) = choose_text_response(&text, &rows) {
         message
             .channel_id
             .send_message(
@@ -101,31 +76,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_command_has_priority_and_contains_is_literal_case_insensitive() {
-        let rules = [
-            (
-                "tip".into(),
-                Definition {
-                    enabled: true,
-                    match_mode: MatchMode::Exact,
-                    response: "exact".into(),
-                },
-            ),
-            (
-                "[tip]".into(),
-                Definition {
-                    enabled: true,
-                    match_mode: MatchMode::Contains,
-                    response: "contains".into(),
-                },
-            ),
-        ];
-        let command = "!TIP [tip]";
-        assert_eq!(
-            choose(command, prefix_name(command).as_deref(), &rules),
-            Some("exact")
-        );
-        assert_eq!(choose("I saw [TIP].", None, &rules), Some("contains"));
-        assert_eq!(choose("I saw tip.", None, &rules), None);
+    fn text_triggers_cannot_consume_a_denied_command() {
+        let rules = [("tip".into(), "matched".into())];
+        let text = normalized_text("Read this TIP").unwrap();
+        assert_eq!(choose_text_response(&text, &rules), Some("matched"));
+        assert_eq!(normalized_text(" !tip"), None);
+        assert_eq!(normalized_text("!price tip"), None);
+        assert_eq!(normalized_text(" "), None);
     }
 }

@@ -15,11 +15,12 @@ use serenity::{
 use crate::{
     AppState,
     lua::{LuaAction, LuaEventContext, ModmailOperation},
-    storage::GuildModuleSettings,
+    storage::{GuildModuleSettings, UpdateModuleSettingsParams},
 };
 
 use super::{
     executor::{self, ActionOrigin, parse_snowflake},
+    handler::command_denial,
     host_actions::require_target_permissions,
     prefix::guild_channel,
     scheduler::DeliveryAccessContext,
@@ -69,13 +70,24 @@ pub(super) async fn handle_dm(ctx: &Context, state: &AppState, message: &Message
 
     // Only the guild explicitly addressed by this DM may receive its contents.
     let member = guild.member(&ctx.http, message.author.id).await?;
-    if !state
-        .rate_limiter
-        .check_command("modmail_dm", &user_id, Some(&guild_id))
-        .allowed
+    let origin = ActionOrigin {
+        guild_id: Some(guild),
+        channel_id: Some(message.channel_id),
+        actor_id: Some(message.author.id),
+        actor_permissions: Permissions::empty(),
+        actor_roles: member.roles,
+        app_permissions: Permissions::empty(),
+        enforce_actor_permissions: false,
+        interaction_id: None,
+    };
+    ensure_dm(&ctx.http, &origin, message.channel_id, message.author.id).await?;
+    if command_denial(ctx, state, &origin, MODULE_ID, "modmail_dm", "en")
+        .await
+        .is_some()
     {
         return Ok(());
     }
+
     let event = LuaEventContext {
         name: DM_EVENT.to_owned(),
         guild_id: Some(guild_id),
@@ -99,16 +111,6 @@ pub(super) async fn handle_dm(ctx: &Context, state: &AppState, message: &Message
     }) else {
         return Ok(());
     };
-    let origin = ActionOrigin {
-        guild_id: Some(guild),
-        channel_id: Some(message.channel_id),
-        actor_id: Some(message.author.id),
-        actor_permissions: Permissions::empty(),
-        actor_roles: member.roles,
-        app_permissions: Permissions::empty(),
-        enforce_actor_permissions: false,
-        interaction_id: None,
-    };
     if let Some(receipt) = executor::execute_action(ctx, state, MODULE_ID, &origin, action).await? {
         message
             .channel_id
@@ -131,6 +133,48 @@ pub(super) async fn execute(
         "modmail action is restricted to the modmail module"
     );
     let actor = origin.actor_id.context("missing modmail actor")?;
+    if let ModmailOperation::Setup { staff_channel_id } = operation {
+        ensure_staff_owner(&ctx.http, origin, actor).await?;
+        let access = DeliveryAccessContext::fetch(&ctx.http, guild_id, actor).await?;
+        let target = guild_channel(
+            &ctx.http,
+            guild_id,
+            ChannelId::new(parse_snowflake(staff_channel_id)?),
+        )
+        .await?;
+        ensure_private_parent(&target)?;
+        require_target_permissions(
+            &access,
+            &target,
+            STAFF_PERMISSIONS,
+            BOT_THREAD_PERMISSIONS | Permissions::CREATE_PRIVATE_THREADS | Permissions::EMBED_LINKS,
+        )?;
+        let guild = guild_id.to_string();
+        let actor = actor.to_string();
+        let mut config = state
+            .storage
+            .get_module_settings(&guild, MODULE_ID)
+            .await?
+            .and_then(|settings| settings.config.as_object().cloned())
+            .unwrap_or_default();
+        config.insert(
+            "staff_channel_id".to_owned(),
+            serde_json::json!(target.id.to_string()),
+        );
+        state
+            .storage
+            .update_module_settings_with_audit(UpdateModuleSettingsParams {
+                guild_id: &guild,
+                module_id: MODULE_ID,
+                enabled: true,
+                config: serde_json::Value::Object(config),
+                actor_id: Some(&actor),
+                audit_event: "modmail_staff_channel_set",
+                audit_data: serde_json::json!({"channel_id": target.id.to_string()}),
+            })
+            .await?;
+        return Ok(Some("Modmail staff channel configured.".to_owned()));
+    }
     let source = origin
         .channel_id
         .context("missing modmail source channel")?;
@@ -148,6 +192,7 @@ pub(super) async fn execute(
     let http = &*ctx.http;
 
     let response = match operation {
+        ModmailOperation::Setup { .. } => unreachable!("setup is handled before active settings"),
         ModmailOperation::Open { content } => {
             ensure_dm(http, origin, source, actor).await?;
             require_bot(
@@ -194,10 +239,7 @@ pub(super) async fn execute(
             Some("Your message was delivered to the modmail case.".to_owned())
         }
         ModmailOperation::Reply { .. } | ModmailOperation::Close => {
-            ensure!(
-                origin.enforce_actor_permissions,
-                "staff modmail action requires an interactive command"
-            );
+            ensure_staff_owner(http, origin, actor).await?;
             require_target_permissions(
                 &access,
                 &parent,
@@ -226,6 +268,26 @@ pub(super) async fn execute(
         }
     };
     Ok(response)
+}
+
+async fn ensure_staff_owner(http: &Http, origin: &ActionOrigin, actor: UserId) -> Result<()> {
+    ensure!(
+        origin.enforce_actor_permissions,
+        "staff modmail action requires an interactive command"
+    );
+    let application = http.get_current_application_info().await?;
+    ensure!(
+        application
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.id == actor)
+            || application
+                .team
+                .as_ref()
+                .is_some_and(|team| team.owner_user_id == actor),
+        "only the Discord application owner can operate staff modmail"
+    );
+    Ok(())
 }
 
 async fn enabled_settings(state: &AppState, guild_id: &str) -> Result<Option<GuildModuleSettings>> {

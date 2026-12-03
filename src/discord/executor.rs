@@ -577,6 +577,7 @@ fn action_rate_limit_scope(action: &LuaAction) -> Option<&'static str> {
         LuaAction::TempVoice { .. } => Some("destructive_admin"),
         LuaAction::LogEmbed { .. } => Some("log_embed"),
         LuaAction::Modmail { .. } => Some("modmail"),
+        LuaAction::Poe { .. } => Some("poe_read"),
         LuaAction::RenderCard { .. } => Some("render_card"),
 
         LuaAction::BanMember { .. }
@@ -665,47 +666,51 @@ pub(super) async fn execute_action(
             }
         };
 
-        let user_id_str = origin
-            .actor_id
-            .map(|u| u.get().to_string())
-            .unwrap_or_default();
-        let channel_id_str = origin
-            .channel_id
-            .map(|c| c.get().to_string())
-            .unwrap_or_default();
-        let is_owner = if let Some(actor_id) = origin.actor_id {
-            ctx.cache
-                .guild(guild_id)
-                .is_some_and(|g| g.owner_id == actor_id)
+        let policy_ctx = if origin.enforce_actor_permissions || module_id == "modmail" {
+            super::handler::actor_policy_context(ctx, origin, guild_id).await?
         } else {
-            false
-        };
-        let is_admin = origin
-            .actor_permissions
-            .contains(serenity::all::Permissions::ADMINISTRATOR);
+            let user_id_str = origin
+                .actor_id
+                .map(|u| u.get().to_string())
+                .unwrap_or_default();
+            let channel_id_str = origin
+                .channel_id
+                .map(|c| c.get().to_string())
+                .unwrap_or_default();
+            let is_owner = if let Some(actor_id) = origin.actor_id {
+                ctx.cache
+                    .guild(guild_id)
+                    .is_some_and(|g| g.owner_id == actor_id)
+            } else {
+                false
+            };
+            let is_admin = origin
+                .actor_permissions
+                .contains(serenity::all::Permissions::ADMINISTRATOR);
 
-        let roles_with_pos = if let Some(guild) = ctx.cache.guild(guild_id) {
-            origin
-                .actor_roles
-                .iter()
-                .map(|rid| {
-                    let pos = guild.roles.get(rid).map(|r| r.position as i64).unwrap_or(0);
-                    (rid.get().to_string(), pos)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+            let roles_with_pos = if let Some(guild) = ctx.cache.guild(guild_id) {
+                origin
+                    .actor_roles
+                    .iter()
+                    .map(|rid| {
+                        let pos = guild.roles.get(rid).map(|r| r.position as i64).unwrap_or(0);
+                        (rid.get().to_string(), pos)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
-        let policy_ctx = crate::policy::PolicyContext {
-            guild_id: guild_id_str,
-            user_id: user_id_str,
-            roles: roles_with_pos,
-            channel_id: channel_id_str,
-            thread_parent_id: None,
-            voice_channel_id: None,
-            is_guild_owner: is_owner,
-            is_administrator: is_admin,
+            crate::policy::PolicyContext {
+                guild_id: guild_id_str,
+                user_id: user_id_str,
+                roles: roles_with_pos,
+                channel_id: channel_id_str,
+                thread_parent_id: None,
+                voice_channel_id: None,
+                is_guild_owner: is_owner,
+                is_administrator: is_admin,
+            }
         };
 
         let resource = crate::policy::PolicyResource::Action {
@@ -727,6 +732,8 @@ pub(super) async fn execute_action(
         LuaAction::TempVoice { .. }
         | LuaAction::LogEmbed { .. }
         | LuaAction::Modmail { .. }
+        | LuaAction::Poe { .. }
+        | LuaAction::NoctisCatalog { .. }
         | LuaAction::RenderCard { .. } => {
             super::host_actions::execute(ctx, state, module_id, origin, action).await
         }
