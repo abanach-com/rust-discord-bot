@@ -27,6 +27,7 @@ pub struct PrivacyDataset {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoctisPrivacy {
+    pub global: bool,
     pub delete_fields: &'static [&'static str],
     pub clear_fields: &'static [&'static str],
     pub export_fields: &'static [&'static str],
@@ -48,6 +49,7 @@ macro_rules! noctis_dataset {
             export_key: None,
             description: concat!($name, " imported from Noctis"),
             noctis: Some(NoctisPrivacy {
+                global: false,
                 delete_fields: &[$($delete),*],
                 clear_fields: &[$($clear),*],
                 export_fields: &[$($export),*],
@@ -55,6 +57,17 @@ macro_rules! noctis_dataset {
             }),
         }
     };
+}
+
+macro_rules! noctis_global_dataset {
+    ($table:literal, $name:literal, $module:literal,
+     $delete:tt, $clear:tt, $export:tt) => {{
+        let mut dataset = noctis_dataset!($table, $name, $module, $delete, $clear, $export);
+        if let Some(ref mut rule) = dataset.noctis {
+            rule.global = true;
+        }
+        dataset
+    }};
 }
 
 const fn noctis_action(delete_fields: &[&str]) -> PrivacyAction {
@@ -737,6 +750,86 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         [],
         ["actor_user_id"],
         ["legacy_id", "event_kind", "created_at"]
+    ),
+    noctis_global_dataset!(
+        "noctis_global_users",
+        "Global Discord profile",
+        "accounts",
+        ["user_id"],
+        [],
+        [
+            "user_id",
+            "username",
+            "global_name",
+            "avatar_hash",
+            "bot",
+            "created_at",
+            "updated_at"
+        ]
+    ),
+    noctis_global_dataset!(
+        "noctis_global_blessing_recipients",
+        "Global Daily Blessing totals",
+        "daily_blessing",
+        ["user_id"],
+        [],
+        ["user_id", "times_blessed", "last_blessed_at"]
+    ),
+    noctis_global_dataset!(
+        "noctis_global_pob_builds",
+        "Global PoB cloud builds",
+        "pob_planner",
+        ["user_id"],
+        ["forked_from_user_id"],
+        [
+            "legacy_id",
+            "title",
+            "game",
+            "build_code",
+            "notes",
+            "visibility",
+            "created_at",
+            "updated_at"
+        ]
+    ),
+    noctis_global_dataset!(
+        "noctis_global_pob_versions",
+        "Global PoB build revisions",
+        "pob_planner",
+        [],
+        ["author_id"],
+        [
+            "legacy_id",
+            "build_id",
+            "version_no",
+            "source",
+            "created_at"
+        ]
+    ),
+    noctis_global_dataset!(
+        "noctis_global_pob_storage",
+        "Global PoB storage and quotas",
+        "pob_planner",
+        ["user_id"],
+        [],
+        [
+            "user_id",
+            "build_count",
+            "head_bytes",
+            "history_bytes",
+            "file_count",
+            "file_bytes",
+            "proposal_count",
+            "proposal_bytes",
+            "comment_count",
+            "comment_bytes",
+            "quota_bytes",
+            "build_quota",
+            "file_quota",
+            "proposal_quota",
+            "comment_quota",
+            "updated_at"
+        ]
     ),
 ];
 

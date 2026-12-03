@@ -133,6 +133,28 @@ async fn run(mode: Mode) -> Result<()> {
         ensure!(roles_match, "roster role projections do not match");
     }
 
+    if mode != Mode::DryRun {
+        let heads_match: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM public.noctis_global_pob_builds b
+                 LEFT JOIN public.noctis_global_pob_versions v
+                   ON v.build_id = b.legacy_id AND v.legacy_id = b.current_version_id
+                 WHERE (b.current_version_id IS NOT NULL AND v.build_code IS DISTINCT FROM b.build_code)
+                    OR b.version_count <> (
+                       SELECT COUNT(*) FROM public.noctis_global_pob_versions h WHERE h.build_id = b.legacy_id
+                    )
+                    OR (b.version_count > 0) <> (b.current_version_id IS NOT NULL)
+             )",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| anyhow::anyhow!("could not compare global PoB heads"))?;
+        ensure!(
+            heads_match,
+            "global PoB head, artifact or version count does not match"
+        );
+    }
+
     if mode == Mode::Apply {
         let run_id = Uuid::new_v4();
         for &(name, count) in &results {
@@ -309,15 +331,28 @@ async fn setup_target(target: &mut PgConnection, mode: Mode) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("could not set PostgreSQL session timezone"))?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public._sqlx_migrations WHERE version BETWEEN 70 AND 80 AND success",
+        "SELECT count(*) FROM public._sqlx_migrations WHERE version BETWEEN 70 AND 83 AND success",
     )
     .fetch_one(&mut *target)
     .await
     .map_err(|_| anyhow::anyhow!("could not read PostgreSQL migration history"))?;
     ensure!(
-        count == 11,
-        "apply SQLx migrations 0070 through 0080 before running ETL"
+        count == 14,
+        "apply SQLx migrations 0070 through 0083 before running ETL"
     );
+    if mode == Mode::Apply {
+        let sealed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.noctis_etl_seal)
+             OR EXISTS (SELECT 1 FROM public.noctis_recurring_runtime)",
+        )
+        .fetch_one(&mut *target)
+        .await
+        .map_err(|_| anyhow::anyhow!("could not check the ETL seal"))?;
+        ensure!(
+            !sealed,
+            "Noctis import is sealed after activation or authenticated erasure"
+        );
+    }
     Ok(())
 }
 
@@ -347,6 +382,7 @@ async fn process_dataset(
     let mut seen = 0;
     let mut written = 0;
     let mut previous_key = None;
+    let mut recurring_kinds = BTreeSet::new();
     let mut source_hash = Sha256::new();
     let mut target_hash = Sha256::new();
     loop {
@@ -362,6 +398,13 @@ async fn process_dataset(
         let mut batch = Vec::with_capacity(source_rows.len());
         for source_row in &source_rows {
             let row = dataset.decode_source(source_row)?;
+            if dataset.source == "scheduled_tasks" {
+                let kind = row["job_kind"].as_str().context("missing schedule kind")?;
+                ensure!(
+                    recurring_kinds.insert(kind.to_owned()),
+                    "duplicate recurring job kind"
+                );
+            }
             let key = dataset.key(&row)?;
             ensure!(previous_key.as_ref() != Some(&key), "duplicate source key");
             previous_key = Some(key);

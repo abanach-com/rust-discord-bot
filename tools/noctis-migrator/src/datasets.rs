@@ -4,6 +4,9 @@ use serde_json::{Map, Value};
 use sqlx::{Row, mysql::MySqlRow};
 
 mod active;
+mod global;
+mod poe2;
+mod schedules;
 
 pub(crate) type Record = Map<String, Value>;
 
@@ -19,9 +22,12 @@ enum Kind {
     Integer,
     OptionalInteger,
     SignedInt,
+    OptionalSignedInt,
     SignedBigint,
     Float,
     OptionalFloat,
+    NativeFloat,
+    OptionalNativeFloat,
     OptionalDecimal,
     TinyUnsigned,
     Date,
@@ -32,6 +38,10 @@ enum Kind {
     OptionalJson,
     SnowflakeArray,
     Credential,
+    Unsigned,
+    OptionalUnsigned,
+    PobShare,
+    PobSummary,
 }
 use Kind::*;
 
@@ -45,7 +55,13 @@ pub(crate) struct Dataset {
 }
 
 pub(crate) fn mappings() -> impl Iterator<Item = Dataset> {
-    DATASETS.iter().chain(active::DATASETS).copied()
+    DATASETS
+        .iter()
+        .chain(active::DATASETS)
+        .chain(global::DATASETS)
+        .chain(poe2::DATASETS)
+        .chain([&schedules::DATASET])
+        .copied()
 }
 
 // These tables contribute values to the aggregate progression destination.
@@ -348,7 +364,7 @@ pub(crate) struct DeferredSource {
 pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
     DeferredSource {
         table: "scheduled_tasks",
-        count: "SELECT COUNT(*) FROM scheduled_tasks WHERE completed_at IS NULL AND failed_at IS NULL",
+        count: schedules::COUNT_UNSUPPORTED,
         reason: "pending jobs need a runtime handoff or trusted subject attribution",
     },
     DeferredSource {
@@ -365,6 +381,9 @@ pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
 
 impl Dataset {
     pub fn decode_source(self, row: &MySqlRow) -> Result<Record> {
+        if self.target == schedules::DATASET.target {
+            return schedules::decode_source(row);
+        }
         if self.target == "arpg_steam_discord_monitors" {
             let diagnostic: String = row
                 .try_get("unattributed_error")
@@ -376,8 +395,22 @@ impl Dataset {
         }
         let mut record = Record::new();
         for &(name, kind) in self.fields {
+            if matches!(kind, NativeFloat | OptionalNativeFloat) {
+                let value = row
+                    .try_get::<Option<f64>, _>(name)
+                    .map_err(|_| bad_field(name))?;
+                let value = match value {
+                    Some(number) => Value::Number(
+                        serde_json::Number::from_f64(number).with_context(|| bad_field(name))?,
+                    ),
+                    None if matches!(kind, OptionalNativeFloat) => Value::Null,
+                    None => return Err(bad_field(name)),
+                };
+                record.insert(name.to_owned(), value);
+                continue;
+            }
             let value = match kind {
-                Credential => row
+                Credential | PobShare => row
                     .try_get::<Option<Vec<u8>>, _>(name)
                     .map_err(|_| bad_field(name))?
                     .map(String::from_utf8)
@@ -499,7 +532,11 @@ impl Dataset {
                     .map_err(|_| bad_field(field))?;
                 row.insert(field.to_owned(), Value::String(timestamp.to_string()));
             }
-            if matches!(kind, Float | OptionalFloat) && !row[field].is_null() {
+            if matches!(
+                kind,
+                Float | OptionalFloat | NativeFloat | OptionalNativeFloat
+            ) && !row[field].is_null()
+            {
                 let number = row[field].as_f64().with_context(|| bad_field(field))?;
                 row.insert(field.to_owned(), Value::from(number));
             }
@@ -521,18 +558,32 @@ impl Dataset {
         transform: impl Fn(&str, &str, &str, &'static str, &str) -> Result<String>,
     ) -> Result<Record> {
         for &(field, kind) in self.fields {
-            if !matches!(kind, Credential) || row[field].is_null() {
+            if !matches!(kind, Credential | PobShare) || row[field].is_null() {
                 continue;
             }
-            let guild = row["guild_id"]
-                .as_str()
-                .context("invalid credential scope")?;
-            let id = row["webhook_id"]
-                .as_str()
-                .context("invalid credential owner")?;
             let value = row[field].as_str().context("invalid credential field")?;
-            let ciphertext = transform(guild, self.target, id, field, value)?;
-            row.insert(field.to_owned(), Value::String(ciphertext));
+            let transformed = if matches!(kind, PobShare) {
+                let owner = row["user_id"].as_str().context("invalid PoB owner")?;
+                let id = row["legacy_id"]
+                    .as_u64()
+                    .context("invalid PoB build identifier")?;
+                transform(
+                    "global-pob-account",
+                    self.target,
+                    &format!("{owner}:{id}"),
+                    field,
+                    value,
+                )?
+            } else {
+                let guild = row["guild_id"]
+                    .as_str()
+                    .context("invalid credential scope")?;
+                let id = row["webhook_id"]
+                    .as_str()
+                    .context("invalid credential owner")?;
+                transform(guild, self.target, id, field, value)?
+            };
+            row.insert(field.to_owned(), Value::String(transformed));
         }
         Ok(row)
     }
@@ -549,6 +600,8 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             | OptionalSnowflake
             | OptionalInteger
             | OptionalBigint
+            | OptionalUnsigned
+            | OptionalSignedInt
             | OptionalTimestamp
             | OptionalFloat
             | OptionalDecimal
@@ -575,8 +628,9 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             ensure!(number >= 0, "negative counter");
             Ok(Value::from(number))
         }
+        Unsigned | OptionalUnsigned => Ok(Value::from(value.parse::<u64>()?)),
         SignedBigint => Ok(Value::from(value.parse::<i64>()?)),
-        SignedInt => Ok(Value::from(value.parse::<i32>()?)),
+        SignedInt | OptionalSignedInt => Ok(Value::from(value.parse::<i32>()?)),
         Float | OptionalFloat => {
             let number = serde_json::Number::from_f64(value.parse()?).context("nonfinite float")?;
             Ok(Value::Number(number))
@@ -611,6 +665,23 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
             let utc = format!("{}Z", value.replacen(' ', "T", 1));
             Ok(Value::String(utc.parse::<jiff::Timestamp>()?.to_string()))
         }
+        PobShare => {
+            ensure!(
+                value.len() == 32
+                    && value
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                "invalid PoB share identifier"
+            );
+            Ok(Value::String(value))
+        }
+        PobSummary => {
+            if !value.is_empty() {
+                let summary: Value = serde_json::from_str(&value)?;
+                ensure!(summary.is_object(), "invalid PoB summary");
+            }
+            Ok(Value::String(value))
+        }
         Credential => {
             ensure!(
                 !value.is_empty() && !value.starts_with("enc:"),
@@ -632,6 +703,9 @@ fn normalize_source(value: Option<String>, kind: Kind) -> Result<Value> {
                 .collect()
         }
         Text | OptionalText => Ok(Value::String(value)),
+        NativeFloat | OptionalNativeFloat => {
+            anyhow::bail!("native doubles must use the wire value")
+        }
     }
 }
 

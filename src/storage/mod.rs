@@ -8,9 +8,14 @@ mod memory;
 mod postgres;
 
 mod noctis;
+mod noctis_global;
+mod noctis_poe2;
+mod noctis_recurring;
 mod progression;
 
 pub use noctis::{MemberXpSnapshot, NoctisUserData};
+pub use noctis_global::NoctisGlobalPobBuild;
+pub use noctis_poe2::{NoctisPoe2Quote, NoctisPoe2Tier};
 
 use std::collections::HashMap;
 

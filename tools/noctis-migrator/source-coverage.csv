@@ -45,8 +45,8 @@ community_squads,deferred,community_squads,Map global game keys and guild contex
 community_staff_shifts,deferred,community_staff_shifts,Map global game keys and guild context before importing dependent records.
 custom_commands,deferred,custom_commands,"Review source fields, destination behavior, retention and subject attribution before mapping."
 daily_blessing_config,import,daily_blessing_config,Preserve the Warsaw schedule and last-post date used by the M-05 duplicate-post guard.
-daily_blessing_messages,deferred,daily_blessing_messages,Legacy catalog is global. Destination requires a guild per message. Preserve sent counters with the approved scope.
-daily_blessing_recipients,deferred,daily_blessing_recipients,Legacy counters are global per user. Destination requires guild and message for each delivery.
+daily_blessing_messages,import,noctis_global_blessing_messages,Global rotation catalog with historical usage counters.
+daily_blessing_recipients,import,noctis_global_blessing_recipients,Global recipient counters. Does not fabricate deliveries.
 dashboard_sessions,excluded,,Require fresh OAuth sessions after switching.
 discord_cms_interaction_logs,deferred,discord_cms_interaction_logs,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
 discord_cms_templates,deferred,discord_cms_templates,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
@@ -93,20 +93,20 @@ module_settings,deferred,guild_module_settings,Map host settings and policy acti
 module_state,deferred,guild_module_settings,Map host settings and policy actions explicitly and validate legacy authorization.
 music_queues,deferred,,Reconcile queue and source policy before restoring playback state.
 music_tracks,deferred,,Reconcile queue and source policy before restoring playback state.
-pob_build_versions,deferred,pob_build_versions,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
-pob_builds,deferred,pob_builds,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
+pob_build_versions,import,noctis_global_pob_versions,Global build history with same-build head validation.
+pob_builds,import,noctis_global_pob_builds,Global account ownership. Private or public visibility and AEAD-protected share links.
 pob_comments,deferred,pob_comments,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
 pob_poe_oauth_tokens,deferred,pob_poe_oauth_tokens,Source credentials are encrypted and keyed globally by user. Approve scope and decrypt with the verified legacy key or require re-authorization.
 pob_proposals,deferred,pob_proposals,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
 pob_reactions,deferred,pob_reactions,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
-pob_storage_usage,deferred,pob_storage_usage,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
+pob_storage_usage,import,noctis_global_pob_storage,Global usage counters and quotas.
 pob_user_files,deferred,pob_user_files,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
-poe2_affix_tiers,deferred,poe2_affix_tiers,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_affix_tiers,import,noctis_poe2_affix_tiers,Preserve independent category and group tiers and source weights.
 poe2_affixes,import,poe2_affixes,Preserve signed value ranges and source classification in typed fields.
 poe2_build,deferred,poe2_build,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
 poe2_build_asset,deferred,poe2_build_asset,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
 poe2_currencies,import,poe2_currencies,"Preserve real source config JSON and typed limits, prices and timestamp."
-poe2_economy_currency,deferred,poe2_economy_currency,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_economy_currency,import,noctis_poe2_economy_quotes,Preserve the league and external market key with native double values.
 poe2_economy_meta,import,poe2_economy_meta,"Preserve both currencies, conversion rates and source time."
 poe2_meta_build,import,poe2_meta_build,Link each ranking to its source league and preserve the typed ranking fields.
 poe2_meta_history,deferred,poe2_meta_history,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
@@ -129,7 +129,7 @@ reaction_roles,deferred,reaction_role_bindings,"Reconcile message/role identitie
 reminders,deferred,scheduled_jobs,"Review source fields, destination behavior, retention and subject attribution before mapping."
 reputation,import,member_progress,Merge totals by guild and user and preserve the source modification timestamp.
 reputation_events,import,reputation_events,"Preserve both subjects, reason and event identity. The source has no numeric event amount."
-scheduled_tasks,filtered,noctis_pending_jobs / scheduled_jobs,Terminal history remains excluded. Active legacy rows are recurring maintenance and delivery jobs. Require a destination-owned schedule and verified handoff for each kind.
+scheduled_tasks,import,noctis_recurring_schedules,Known recurring jobs only. Validates scope and payload. Terminal rows excluded; unsupported pending jobs block replay.
 schema_version,excluded,,Track PostgreSQL migrations through SQLx and imports through noctis_etl_runs.
 script_packages,deferred,guild_module_settings,Map host settings and policy actions explicitly and validate legacy authorization.
 script_state,deferred,guild_module_settings,Map host settings and policy actions explicitly and validate legacy authorization.
@@ -153,7 +153,7 @@ temp_voice_user_profiles,import,temp_voice_user_profiles,Require exactly one cre
 thread_registry,deferred,,"Review source fields, destination behavior, retention and subject attribution before mapping."
 ticket_panels,deferred,ticket_panels,Define UUID mappings and validate active panel permissions and channel IDs.
 tickets,deferred,tickets / ticket_transcripts,Map numeric ticket keys and validate reference files before storing transcripts with TranscriptCrypto.
-users,deferred,discord_users,Source users are global and have nullable names. Destination is guild-scoped. Establish a roster-derived membership policy.
+users,import,noctis_global_users,Global verified account identity. No guild attribution.
 verification_events,deferred,audit_events,Map event identity and privacy-safe retention to the destination runtime.
 voice_affinity,import,voice_affinity,Canonicalize user pair ordering and preserve elapsed seconds and nullable last meeting.
 voice_state_cache,deferred,voice_state_cache,"Reconcile live sessions, nullable channels and mute/deaf flags before restoring transient state."
