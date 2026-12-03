@@ -97,7 +97,7 @@ jobs:
               --set ON_ERROR_STOP=1 \
               --file "${migration}"
           done
-          for fixture in m02_parity_fixture m04_fixture m05_community_fixture; do
+          for fixture in m02_parity_fixture m04_fixture m05_community_fixture m06_fixture; do
             createdb --host 127.0.0.1 --username zuckerbot --template zuckerbot_migration_check "$fixture"
           done
           createdb --host 127.0.0.1 --username zuckerbot noctis_parity
@@ -124,6 +124,13 @@ jobs:
             NOCTIS_COMMUNITY_ENABLED=true DISCORD_DEV_GUILD_ID="$guild" \
               cargo test --locked --all-features --test noctis_parity -- --ignored --exact message_xp_boosts_respect_development_guild_scope
           done
+
+      - name: Exercise portal and Marketplace HTTP routes against PostgreSQL
+        env:
+          NOCTIS_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m06_fixture
+          NOCTIS_PUBLIC_GUILD_ID: "901"
+        run: |
+          cargo test --locked --all-features --test web -- --test-threads=1 noctis_portal_checks_session_guild_csrf_and_input_before_storage marketplace_release_limits_and_pagination_http
 
       - name: Validate Docker Compose configuration
         shell: bash

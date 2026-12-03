@@ -21028,7 +21028,7 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let guild_id = "910000000000000001";
+    let guild_id = "901";
     let session_id = "fixture_portal_session";
     let csrf = "fixture_portal_csrf";
     state
@@ -21037,7 +21037,7 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
         .save_session(
             session_id,
             DashboardUser {
-                id: "920000000000000001".into(),
+                id: "921".into(),
                 username: "Fixture editor".into(),
                 global_name: None,
                 avatar: None,
@@ -21079,9 +21079,7 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
         (client.get(&edit_url), StatusCode::UNAUTHORIZED),
         (
             client
-                .get(format!(
-                    "{base}/api/guilds/910000000000000002/portal/operations/levels"
-                ))
+                .get(format!("{base}/api/guilds/902/portal/operations/levels"))
                 .header(COOKIE, &cookie),
             StatusCode::FORBIDDEN,
         ),
@@ -21350,7 +21348,7 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
         );
         sqlx::query(
             "INSERT INTO daily_blessing_recipients(guild_id, user_id, message_id, delivered_at)
-            VALUES ($1, '920000000000000001', $2, NOW())",
+            VALUES ($1, '921', $2, NOW())",
         )
         .bind(guild_id)
         .bind(blessing_id.parse::<i64>().unwrap())
@@ -21377,8 +21375,9 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
         .unwrap();
         assert_eq!(retained, (false, true));
         sqlx::query(
-            "INSERT INTO cms_site_settings(guild_id, branding)
-            VALUES ($1, $2) ON CONFLICT(guild_id) DO UPDATE SET branding = EXCLUDED.branding",
+            "INSERT INTO cms_site_settings(guild_id, branding, updated_by_user_id)
+             VALUES ($1, $2, '905') ON CONFLICT(guild_id) DO UPDATE
+             SET branding = EXCLUDED.branding, updated_by_user_id = EXCLUDED.updated_by_user_id",
         )
         .bind(guild_id)
         .bind(json!({"portal_subtitle":{"fixture":"unlisted"}, "theme":{"fixture":"preserved"}}))
@@ -21425,14 +21424,16 @@ async fn noctis_portal_checks_session_guild_csrf_and_input_before_storage() {
             .unwrap();
         assert_eq!(public_branding["portal_title"], "Fixture portal");
         assert!(public_branding.get("theme").is_none());
-        let theme: serde_json::Value = sqlx::query_scalar(
-            "SELECT branding->'theme' FROM cms_site_settings WHERE guild_id = $1",
+        assert!(public_branding.get("updated_by_user_id").is_none());
+        let (theme, editor): (serde_json::Value, String) = sqlx::query_as(
+            "SELECT branding->'theme', updated_by_user_id FROM cms_site_settings WHERE guild_id = $1",
         )
         .bind(guild_id)
         .fetch_one(&pool)
         .await
         .unwrap();
         assert_eq!(theme, json!({"fixture":"preserved"}));
+        assert_eq!(editor, "921");
 
         assert!(
             client

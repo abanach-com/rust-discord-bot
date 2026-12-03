@@ -110,7 +110,7 @@ async fn save(
     headers: HeaderMap,
     Json(input): Json<Save>,
 ) -> Result<Json<Settings>, ApiError> {
-    admin(&state, &headers, &guild, true).await?;
+    let session = admin(&state, &headers, &guild, true).await?;
     input.branding.validate()?;
     let branding = sqlx::types::Json(input.branding);
     let pool = database(&state)?;
@@ -119,22 +119,25 @@ async fn save(
             "UPDATE cms_site_settings
              SET branding = CASE WHEN JSONB_TYPEOF(branding) = 'object'
                      THEN branding || $2 ELSE $2 END,
-                 updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+                 updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond'),
+                 updated_by_user_id = $4
              WHERE guild_id = $1 AND updated_at = $3
              RETURNING {SETTINGS_COLUMNS}"
         )))
         .bind(guild)
         .bind(branding)
         .bind(expected)
+        .bind(&session.user.id)
         .fetch_optional(pool)
         .await
     } else {
         sqlx::query_as(AssertSqlSafe(format!(
-            "INSERT INTO cms_site_settings (guild_id, branding) VALUES ($1, $2)
+            "INSERT INTO cms_site_settings (guild_id, branding, updated_by_user_id) VALUES ($1, $2, $3)
              ON CONFLICT (guild_id) DO NOTHING RETURNING {SETTINGS_COLUMNS}"
         )))
         .bind(guild)
         .bind(branding)
+        .bind(&session.user.id)
         .fetch_optional(pool)
         .await
     };
