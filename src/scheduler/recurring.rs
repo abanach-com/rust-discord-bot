@@ -1,0 +1,440 @@
+//! Operator activation and transactional execution of imported Noctis schedules.
+
+mod retention;
+
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use jiff::SignedDuration;
+use sqlx::{Acquire, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use tokio::{sync::broadcast, time::MissedTickBehavior};
+
+use crate::{datetime::Timestamp, storage::Storage};
+
+use self::retention::RetentionPolicy;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecurringKind {
+    DailyBlessing,
+    DataRetention,
+    MemberXpSnapshot,
+    Poe2Builds,
+    Poe2Economy,
+    Poe2Meta,
+    Poe2Stats,
+    TempVoiceCleanup,
+    VoiceAffinity,
+    VoiceXp,
+}
+
+impl RecurringKind {
+    const ALL: [Self; 10] = [
+        Self::DailyBlessing,
+        Self::DataRetention,
+        Self::MemberXpSnapshot,
+        Self::Poe2Builds,
+        Self::Poe2Economy,
+        Self::Poe2Meta,
+        Self::Poe2Stats,
+        Self::TempVoiceCleanup,
+        Self::VoiceAffinity,
+        Self::VoiceXp,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::DailyBlessing => "daily_blessing",
+            Self::DataRetention => "data_retention",
+            Self::MemberXpSnapshot => "member_xp_snapshot",
+            Self::Poe2Builds => "poe2_builds_sync",
+            Self::Poe2Economy => "poe2_economy_sync",
+            Self::Poe2Meta => "poe2_meta_sync",
+            Self::Poe2Stats => "poe2_stats_sync",
+            Self::TempVoiceCleanup => "tempvoice_cleanup",
+            Self::VoiceAffinity => "voice_affinity_tick",
+            Self::VoiceXp => "voice_xp_tick",
+        }
+    }
+
+    fn from_key(key: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.key() == key)
+            .context("unknown Noctis recurring job kind")
+    }
+
+    fn has_executor(self) -> bool {
+        matches!(self, Self::DataRetention | Self::MemberXpSnapshot)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum RunOutcome {
+    Idle,
+    Completed,
+    RetryScheduled,
+    Blocked,
+}
+
+#[derive(sqlx::FromRow)]
+struct DueOccurrence {
+    due_at: Timestamp,
+    failed_attempts: i64,
+    max_attempts: i64,
+}
+
+async fn execute(
+    kind: RecurringKind,
+    tx: &mut Transaction<'_, Postgres>,
+    started_at: Timestamp,
+    retention: Option<RetentionPolicy>,
+) -> Result<i64> {
+    match kind {
+        RecurringKind::MemberXpSnapshot => {
+            Storage::write_noctis_xp_snapshot(tx, started_at).await?;
+            Ok(86_400)
+        }
+        RecurringKind::DataRetention => {
+            retention
+                .context("missing retention policy for the claimed job")?
+                .sweep(tx, started_at)
+                .await
+        }
+        _ => bail!("executor is unavailable"),
+    }
+}
+
+/// A row lock owns one occurrence. A savepoint rolls back a failed effect
+/// while the outer transaction persists its retry. A lost session rolls
+/// back both the effect and the claim.
+pub(crate) async fn run_due_kind(
+    pool: &PgPool,
+    kind: RecurringKind,
+    now: Timestamp,
+) -> Result<RunOutcome> {
+    if !kind.has_executor() {
+        return Ok(RunOutcome::Blocked);
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '8s'")
+        .execute(&mut *tx)
+        .await?;
+    let due = sqlx::query_as::<_, DueOccurrence>(
+        "SELECT r.next_run_at AS due_at, COALESCE(r.failed_attempts, s.attempt_count) AS failed_attempts, s.max_attempts
+         FROM public.noctis_recurring_runtime r
+         JOIN public.noctis_recurring_schedules s USING (job_kind)
+         WHERE r.job_kind = $1 AND NOT r.paused AND r.next_run_at <= $2
+           AND (r.retry_at IS NULL OR r.retry_at <= $2)
+           AND COALESCE(r.failed_attempts, s.attempt_count) < s.max_attempts
+         FOR UPDATE OF r SKIP LOCKED",
+    )
+    .bind(kind.key())
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(due) = due else {
+        tx.rollback().await?;
+        return Ok(RunOutcome::Idle);
+    };
+
+    let retention = if kind == RecurringKind::DataRetention {
+        let policy = RetentionPolicy::load(&mut tx).await?;
+        if let Err(error) = policy.validate() {
+            sqlx::query(
+                "UPDATE public.noctis_recurring_runtime SET paused = TRUE WHERE job_kind = $1",
+            )
+            .bind(kind.key())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            tracing::warn!(job = kind.key(), %error, "Noctis retention paused");
+            return Ok(RunOutcome::Blocked);
+        }
+        Some(policy)
+    } else {
+        None
+    };
+
+    let mut effect = tx.begin().await?;
+    let outcome = match execute(kind, &mut effect, now, retention).await {
+        Ok(interval) => {
+            effect.commit().await?;
+            let next_run = now.checked_add(SignedDuration::from_secs(interval))?;
+            sqlx::query(
+                "UPDATE public.noctis_recurring_runtime
+                 SET next_run_at = $2, completed_runs = completed_runs + 1,
+                     failed_attempts = 0, retry_at = NULL
+                 WHERE job_kind = $1",
+            )
+            .bind(kind.key())
+            .bind(next_run)
+            .execute(&mut *tx)
+            .await?;
+            RunOutcome::Completed
+        }
+        Err(error) => {
+            effect.rollback().await?;
+            let failures = due.failed_attempts + 1;
+            let retry_at = if failures < due.max_attempts {
+                let delay = (30 * (1_i64 << (failures - 1).min(5))).min(900);
+                Some(now.checked_add(SignedDuration::from_secs(delay))?)
+            } else {
+                None
+            };
+            sqlx::query(
+                "UPDATE public.noctis_recurring_runtime
+                 SET failed_attempts = $2, retry_at = $3 WHERE job_kind = $1",
+            )
+            .bind(kind.key())
+            .bind(failures)
+            .bind(retry_at)
+            .execute(&mut *tx)
+            .await?;
+            let db_error = error
+                .downcast_ref::<sqlx::Error>()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|error| error.code());
+            tracing::warn!(
+                job = kind.key(),
+                failures,
+                max_attempts = due.max_attempts,
+                sqlstate = db_error.as_deref(),
+                "Noctis recurring effect failed"
+            );
+            if retry_at.is_some() {
+                RunOutcome::RetryScheduled
+            } else {
+                RunOutcome::Blocked
+            }
+        }
+    };
+    tx.commit().await?;
+    tracing::debug!(job = kind.key(), due_at = %due.due_at, ?outcome, "Noctis recurring occurrence settled");
+    Ok(outcome)
+}
+
+async fn poll(pool: &PgPool) {
+    for kind in RecurringKind::ALL
+        .into_iter()
+        .filter(|kind| kind.has_executor())
+    {
+        let result = async {
+            // Use one database clock across replicas, including after a restart.
+            let now: Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(pool)
+                .await?;
+            run_due_kind(pool, kind, now).await
+        }
+        .await;
+        if let Err(error) = result {
+            let db_error = error
+                .downcast_ref::<sqlx::Error>()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|error| error.code());
+            tracing::warn!(
+                job = kind.key(),
+                sqlstate = db_error.as_deref(),
+                "Noctis recurring poll failed"
+            );
+        }
+    }
+}
+
+/// Start the normal runtime worker. Staged schedules are inert before activation.
+pub async fn run_worker(storage: Storage, mut shutdown: broadcast::Receiver<()>) {
+    let Storage::Postgres(store) = storage else {
+        return;
+    };
+    supervise(store.pool(), &mut shutdown, Duration::from_secs(5)).await;
+}
+
+async fn supervise(pool: &PgPool, shutdown: &mut broadcast::Receiver<()>, interval: Duration) {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return,
+            _ = async { ticks.tick().await; poll(pool).await; } => {}
+        }
+    }
+}
+
+async fn activate(pool: &PgPool, kind: RecurringKind, resume: bool) -> Result<()> {
+    ensure!(
+        kind.has_executor(),
+        "Noctis recurring executor is unavailable"
+    );
+    let mut tx = pool.begin().await?;
+    let staged = sqlx::query_scalar::<_, bool>(
+        "SELECT TRUE FROM public.noctis_recurring_schedules WHERE job_kind = $1 FOR SHARE",
+    )
+    .bind(kind.key())
+    .fetch_optional(&mut *tx)
+    .await?;
+    ensure!(staged.is_some(), "Noctis schedule has not been staged");
+    if kind == RecurringKind::DataRetention {
+        RetentionPolicy::load(&mut tx).await?.validate()?;
+    }
+    if resume {
+        let update = sqlx::query(
+            "UPDATE public.noctis_recurring_runtime r
+             SET paused = FALSE, failed_attempts = 0, retry_at = NULL
+             FROM public.noctis_recurring_schedules s
+             WHERE r.job_kind = $1 AND s.job_kind = r.job_kind
+               AND (r.paused OR COALESCE(r.failed_attempts, s.attempt_count) >= s.max_attempts)",
+        )
+        .bind(kind.key())
+        .execute(&mut *tx)
+        .await?;
+        ensure!(
+            update.rows_affected() == 1,
+            "schedule is not paused or exhausted"
+        );
+    } else {
+        sqlx::query(
+            "INSERT INTO public.noctis_recurring_runtime (job_kind, next_run_at, failed_attempts)
+             SELECT job_kind, initial_run_at, attempt_count
+             FROM public.noctis_recurring_schedules WHERE job_kind = $1
+             ON CONFLICT (job_kind) DO NOTHING",
+        )
+        .bind(kind.key())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct ScheduleStatus {
+    job_kind: String,
+    initial_run_at: Timestamp,
+    next_run_at: Option<Timestamp>,
+    retry_at: Option<Timestamp>,
+    failed_attempts: i64,
+    max_attempts: i64,
+    completed_runs: i64,
+    paused: bool,
+}
+
+impl ScheduleStatus {
+    fn state(&self, ready: bool) -> &'static str {
+        if self.next_run_at.is_none() {
+            "staged"
+        } else if self.paused {
+            "paused"
+        } else if !ready {
+            "blocked"
+        } else if self.failed_attempts >= self.max_attempts {
+            "exhausted"
+        } else if self.retry_at.is_some() {
+            "retry_wait"
+        } else {
+            "active"
+        }
+    }
+}
+
+async fn status(pool: &PgPool) -> Result<()> {
+    let records = sqlx::query_as::<_, ScheduleStatus>(
+        "SELECT s.job_kind, s.initial_run_at, r.next_run_at, r.retry_at,
+                COALESCE(r.failed_attempts, s.attempt_count) AS failed_attempts, s.max_attempts,
+                COALESCE(r.completed_runs, 0) AS completed_runs, COALESCE(r.paused, FALSE) AS paused
+         FROM public.noctis_recurring_schedules s LEFT JOIN public.noctis_recurring_runtime r USING (job_kind)
+         ORDER BY s.job_kind",
+    )
+    .fetch_all(pool)
+    .await?;
+    for record in records {
+        let kind = RecurringKind::from_key(&record.job_kind)?;
+        let readiness = if !kind.has_executor() {
+            "executor unavailable".to_owned()
+        } else if kind == RecurringKind::DataRetention {
+            let mut tx = pool.begin().await?;
+            let policy = RetentionPolicy::load(&mut tx).await?;
+            tx.rollback().await?;
+            policy
+                .validate()
+                .map_or_else(|error| error.to_string(), |()| "ready".to_owned())
+        } else {
+            "ready".to_owned()
+        };
+        println!(
+            "{} {} initial={} next={} retry={} attempts={}/{} completed={} readiness={}",
+            record.job_kind,
+            record.state(readiness == "ready"),
+            record.initial_run_at,
+            record
+                .next_run_at
+                .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+            record
+                .retry_at
+                .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+            record.failed_attempts,
+            record.max_attempts,
+            record.completed_runs,
+            readiness,
+        );
+    }
+    Ok(())
+}
+
+enum OperatorAction {
+    Status,
+    Activate { kind: RecurringKind, resume: bool },
+    Pause(RecurringKind),
+}
+
+impl OperatorAction {
+    fn parse(args: &[String]) -> Result<Self> {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            ["status"] => Ok(Self::Status),
+            [
+                verb @ ("activate" | "resume"),
+                key,
+                "--legacy-scheduler-stopped",
+            ] => Ok(Self::Activate {
+                kind: RecurringKind::from_key(key)?,
+                resume: *verb == "resume",
+            }),
+            ["pause", key] => Ok(Self::Pause(RecurringKind::from_key(key)?)),
+            _ => bail!(
+                "usage: --noctis-recurring status | activate KIND --legacy-scheduler-stopped | \
+                 pause KIND | resume KIND --legacy-scheduler-stopped"
+            ),
+        }
+    }
+}
+
+/// Execute an operator-only CLI command using the database credentials.
+/// This entry point needs no Discord token or network client.
+pub async fn run_operator_command(args: &[String]) -> Result<()> {
+    let action = OperatorAction::parse(args)?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("DATABASE_URL").context("DATABASE_URL is required")?)
+        .await?;
+    match action {
+        OperatorAction::Status => status(&pool).await,
+        OperatorAction::Activate { kind, resume } => activate(&pool, kind, resume).await,
+        OperatorAction::Pause(kind) => {
+            let changed = sqlx::query(
+                "UPDATE public.noctis_recurring_runtime SET paused = TRUE WHERE job_kind = $1",
+            )
+            .bind(kind.key())
+            .execute(&pool)
+            .await?;
+            ensure!(
+                changed.rows_affected() == 1,
+                "schedule has no active runtime row"
+            );
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
