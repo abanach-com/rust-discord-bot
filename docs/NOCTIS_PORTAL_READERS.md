@@ -3,13 +3,15 @@
 ## Account routes
 
 Requests authenticate with the current Discord dashboard session. The subject is the
-session's Discord user ID, even when its guild list is empty. The account routes do not
-accept a subject or guild selector.
+session's Discord user ID, even when its guild list is empty. A guild ID in an
+attachment download identifies a stored file. The session determines the author.
 
 | Route | Contract |
 | --- | --- |
 | `GET /api/account/privacy` | Read the imported account profile, Daily Blessing recipient totals and global dataset descriptions. |
 | `POST /api/account/privacy/export` | Require the session CSRF header. Return a JSON download with the registered global datasets and the authenticated author's unexpired archive text. |
+| `GET /api/account/privacy/attachments` | List up to 50 verified, unexpired files owned by the session user. Pass the returned `next` cursor as `after` for the next page. |
+| `POST /api/account/privacy/attachments/{guild_id}/{attachment_id}` | Require CSRF and a matching message and file author. Return the bytes as a private binary download. Expired, absent and other authors' files return 404. |
 | `POST /api/account/privacy/delete` | Require the session CSRF header and `{"confirm":true}`. Erase the registered global data and clear foreign PoB authorship and fork attribution in one transaction. |
 | `GET /api/account/pob-builds/{id}` | Read an owned imported PoB build, including a private one. |
 | `GET /api/account/pob-builds/{id}/share-link` | Recover its stable share path with the importer credential keyring. The result is delivered only to the owner. |

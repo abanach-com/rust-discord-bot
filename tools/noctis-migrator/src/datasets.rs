@@ -379,7 +379,12 @@ pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
     DeferredSource {
         table: "archived_messages",
         count: archive::COUNT_ARCHIVE_RESIDUAL,
-        reason: "guild replies and embeds still require subject-attributed replay",
+        reason: "guild archive row lacks a valid guild, channel, message or author ID",
+    },
+    DeferredSource {
+        table: "archived_attachments",
+        count: archive::COUNT_ATTACHMENTS_RESIDUAL,
+        reason: "retained attachment lacks a matching guild, channel, message, author or storage flag",
     },
     DeferredSource {
         table: "message_cache",
@@ -507,13 +512,25 @@ impl Dataset {
             .collect::<Vec<_>>()
             .join(", ");
         let keys = self.keys.join(", ");
-        let updates = self
+        let mut updates = self
             .fields
             .iter()
             .filter(|(name, _)| !self.keys.contains(name))
             .map(|(name, _)| format!("{name} = EXCLUDED.{name}"))
             .collect::<Vec<_>>()
             .join(", ");
+        if table == "archived_attachments" {
+            for field in [
+                "actual_byte_size",
+                "media_sha256",
+                "manifest_sha256",
+                "media_bytes",
+            ] {
+                updates.push_str(&format!(
+                    ", {field} = CASE WHEN EXCLUDED.source_stored THEN archived_attachments.{field} END"
+                ));
+            }
+        }
         let conflict = if updates.is_empty() {
             "DO NOTHING".to_owned()
         } else {

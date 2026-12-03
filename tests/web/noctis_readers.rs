@@ -189,6 +189,103 @@ async fn seed_global_user(
 }
 
 #[tokio::test]
+async fn personal_archive_download_checks_session_owner_expiry_and_scope() {
+    let Some((pool, crypto)) = fixture().await else {
+        return;
+    };
+    let web = web(&pool, crypto, true).await;
+    let base = "/api/account/privacy/attachments";
+    let message = random_id().to_string();
+    let file = random_id().to_string();
+    let url = format!("{base}/{GUILD}/{file}");
+    sqlx::query("INSERT INTO archived_messages (guild_id, channel_id, message_id, author_user_id, created_at)
+                 VALUES ($1, '12', $2, $3, NOW())")
+        .bind(GUILD).bind(&message).bind(&web.alice.id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO archived_attachments
+                 (guild_id, channel_id, message_id, author_user_id, attachment_id, filename, content_type,
+                  byte_size, actual_byte_size, media_key, source_stored, media_bytes, media_sha256, manifest_sha256)
+                 VALUES ($1, '12', $2, $3, $4, 'page.html', 'text/html', 91, 6, $4, true,
+                         'sample'::bytea, sha256('sample'::bytea), sha256('manifest'::bytea))")
+        .bind(GUILD).bind(&message).bind(&web.alice.id).bind(&file).execute(&pool).await.unwrap();
+    status(
+        web.client.get(format!("{}{base}", web.base)),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let inventory = read(web.alice.request(&web, Method::GET, base)).await;
+    assert_eq!(
+        inventory["files"],
+        json!([{"guild_id": GUILD, "attachment_id": file, "filename": "page.html", "actual_byte_size": 6}])
+    );
+    assert!(inventory["next"].is_null());
+    assert_eq!(
+        read(
+            web.alice
+                .request(&web, Method::GET, &format!("{base}?after={GUILD}.{file}"))
+        )
+        .await["files"],
+        json!([])
+    );
+    assert_eq!(
+        read(web.bob.request(&web, Method::GET, base)).await["files"],
+        json!([])
+    );
+    status(
+        web.client
+            .post(format!("{}{url}", web.base))
+            .header(header::COOKIE, &web.alice.cookie),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    status(
+        web.bob.request(&web, Method::POST, &url),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    status(
+        web.alice
+            .request(&web, Method::POST, &format!("{base}/{OTHER}/{file}")),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let response = status(web.alice.request(&web, Method::POST, &url), StatusCode::OK).await;
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert_eq!(
+        response.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=archive-attachment.bin"
+    );
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"sample");
+    sqlx::query(
+        "UPDATE archived_messages SET expires_at = NOW() WHERE guild_id = $1 AND message_id = $2",
+    )
+    .bind(GUILD)
+    .bind(&message)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        read(web.alice.request(&web, Method::GET, base)).await["files"],
+        json!([])
+    );
+    status(
+        web.alice.request(&web, Method::POST, &url),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn global_account_http_requires_only_its_current_session() {
     let Some((pool, crypto)) = fixture().await else {
         return;

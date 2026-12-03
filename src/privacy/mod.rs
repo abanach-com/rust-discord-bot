@@ -276,7 +276,9 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
             "created_at",
             "edited_at",
             "deleted_at",
-            "expires_at"
+            "expires_at",
+            "reply_import_status",
+            "had_unverified_embeds"
         ]
     ),
     noctis_dataset!(
@@ -306,6 +308,8 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
             "filename",
             "content_type",
             "byte_size",
+            "actual_byte_size",
+            "source_stored",
             "expires_at"
         ]
     ),

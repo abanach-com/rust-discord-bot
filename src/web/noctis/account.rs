@@ -1,6 +1,7 @@
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    body::Bytes,
+    extract::{Path, Query, State},
     http::{HeaderMap, header},
     middleware,
     response::{IntoResponse, Response},
@@ -23,6 +24,11 @@ pub(super) fn router() -> Router<WebState> {
     Router::new()
         .route("/api/account/privacy", get(summary))
         .route("/api/account/privacy/export", post(export))
+        .route("/api/account/privacy/attachments", get(attachments))
+        .route(
+            "/api/account/privacy/attachments/{guild_id}/{attachment_id}",
+            post(download_attachment),
+        )
         .route("/api/account/privacy/delete", post(erase))
         .route("/api/account/pob-builds/{id}", get(owned_build))
         .route(
@@ -79,6 +85,100 @@ async fn export(State(state): State<WebState>, headers: HeaderMap) -> Result<Res
         Json(json!({"user_id": session.user.id, "datasets": datasets})),
     )
         .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentPage {
+    after: Option<String>,
+}
+
+async fn attachments(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(page): Query<AttachmentPage>,
+) -> Result<Json<Value>, ApiError> {
+    let (_, session) = authenticate(&state, &headers).await?;
+    let cursor = match page.after.as_deref() {
+        None => ("", ""),
+        Some(value) => value
+            .split_once('.')
+            .filter(|(g, a)| valid_archive_ids(g, a))
+            .ok_or_else(|| ApiError::bad_request("Invalid attachment cursor."))?,
+    };
+    let mut files = state
+        .app
+        .storage
+        .list_owned_archive_files(&session.user.id, cursor)
+        .await
+        .map_err(|_| ApiError::internal("Archive attachment listing failed"))?;
+    let next = if files.len() > 50 {
+        files.truncate(50);
+        files
+            .last()
+            .map(|file| format!("{}.{}", file.guild_id, file.attachment_id))
+    } else {
+        None
+    };
+    Ok(Json(json!({"files": files, "next": next})))
+}
+
+fn valid_archive_ids(guild: &str, attachment: &str) -> bool {
+    crate::storage::validate_snowflake("guild_id", guild).is_ok()
+        && crate::storage::validate_snowflake("attachment_id", attachment).is_ok()
+}
+
+async fn download_attachment(
+    State(state): State<WebState>,
+    Path((guild, attachment)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (session_id, session) = authenticate(&state, &headers).await?;
+    verify_csrf(&headers, &session)?;
+    let missing = || ApiError::not_found("Attachment was not found.");
+    if !valid_archive_ids(&guild, &attachment) {
+        return Err(missing());
+    }
+    let slot = state
+        .archive_download_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            message: "Archive downloads are busy. Try again shortly.".into(),
+            details: None,
+        })?;
+    let bytes = state
+        .app
+        .storage
+        .export_noctis_archive_attachment(&state.app.sessions, &session_id, &guild, &attachment)
+        .await
+        .map_err(|_| ApiError::internal("Archive attachment download failed"))?
+        .ok_or_else(missing)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=archive-attachment.bin",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Bytes::from_owner(ArchiveDownload { bytes, _slot: slot }),
+    )
+        .into_response())
+}
+
+// Keep the memory reservation until the response body has actually been sent or dropped.
+struct ArchiveDownload {
+    bytes: Vec<u8>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for ArchiveDownload {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 #[derive(Deserialize)]

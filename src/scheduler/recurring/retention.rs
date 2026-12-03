@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use sqlx::{Postgres, Transaction};
 
-use crate::datetime::Timestamp;
+use crate::{datetime::Timestamp, storage::noctis_archive_media::sweep_noctis_guild_archive};
 
 const BACKLOG_DELAY: i64 = 3600;
 
@@ -14,14 +14,13 @@ pub(super) struct RetentionPolicy {
     voice_state_days: Option<i32>,
     error_history_days: Option<i32>,
     voice_affinity_days: Option<i32>,
-    archived_attachments_days: Option<i32>,
 }
 
 impl RetentionPolicy {
     pub(super) async fn load(tx: &mut Transaction<'_, Postgres>) -> Result<Self> {
         Ok(sqlx::query_as(
             "SELECT interval_seconds, batch_size, modmail_days, automod_events_days,
-                    voice_state_days, error_history_days, voice_affinity_days, archived_attachments_days
+                    voice_state_days, error_history_days, voice_affinity_days
              FROM public.noctis_recurring_schedules WHERE job_kind = 'data_retention'",
         )
         .fetch_one(&mut **tx)
@@ -37,7 +36,6 @@ impl RetentionPolicy {
             ("voice_state_days", self.voice_state_days),
             ("error_history_days", self.error_history_days),
             ("voice_affinity_days", self.voice_affinity_days),
-            ("archived_attachments_days", self.archived_attachments_days),
         ]
         .into_iter()
         .filter_map(|(field, days)| (days.unwrap_or(0) > 0).then_some(field))
@@ -56,9 +54,8 @@ impl RetentionPolicy {
         now: Timestamp,
     ) -> Result<i64> {
         let batch = i64::from(self.batch_size.unwrap_or(500).clamp(1, 10_000));
-        // Replay materializes the source deadlines. The imported archive query
-        // does not tag guild messages, so M-05 retains ownership of that table.
-        let mut backlog = false;
+        // The archive stores individual deadlines, including files that expire before their parent.
+        let mut backlog = sweep_noctis_guild_archive(tx, now, batch).await?;
         for query in [
             "DELETE FROM public.noctis_unscoped_archive
              WHERE message_id IN (

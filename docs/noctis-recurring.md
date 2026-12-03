@@ -69,8 +69,8 @@ activated through this worker until adapters implement those requirements.
 
 The supervised sweep deletes expired author-only archive rows
 (`noctis_unscoped_archive`), expired attributed message previews
-(`noctis_guild_message_cache`), and expired dashboard sessions. The two
-imported stores use their original absolute expiry deadlines. Rows with a
+(`noctis_guild_message_cache`), archived guild messages, their attachments,
+and expired dashboard sessions. The imported stores use their original absolute expiry deadlines. Rows with a
 future or absent expiry stay in place. The normal OAuth flow may still
 reclaim expired sessions opportunistically.
 
@@ -79,15 +79,13 @@ clamped to 1–10,000) from each table in one transaction. A full batch sets
 the next occurrence one hour later. An empty or partial sweep uses the
 imported interval with a one-hour floor and a one-day default.
 
-Guild archive expiry stays with the M-05 ProBot lifecycle because imported
-guild messages share its table and do not have a source ownership marker.
-Stored attachment bytes, embedded authors, and archive cascades require a
-media deletion and reconciliation contract before extending coverage.
+Attachments are swept against their own deadline first. Deleting a due
+parent message also removes its child attachments and clears incoming
+reply links. The archive sweep and schedule advancement commit together.
 Gateway event payloads, terminal Noctis scheduled tasks and source dashboard
 sessions are excluded from replay. The job will stay staged if the
 imported policy requests a positive deletion window for Modmail, automod,
-voice state, diagnostic error history, voice affinity, or archived
-attachments. If such a policy appears after activation, the worker pauses
+voice state, diagnostic error history or voice affinity. If such a policy appears after activation, the worker pauses
 the runtime row before deleting anything. Global accounts and privacy
 erasure stay in their authenticated subject-scoped workflows.
 

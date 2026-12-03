@@ -91,6 +91,10 @@ checksums, and the old and new Nginx routes in the private operations log.
    the integrated importer in dry-run mode, then apply twice and verify
    counts and checksums after both runs. Include deferred datasets,
    encryption, retention and media references in the acceptance review.
+   Record the reported counts of unresolved replies and unverified embeds.
+   A successful checksum comparison covers the projected fields only.
+   Resolve any omitted source content and verify the frozen file manifest
+   before switching the production service.
    A dry run of a partial importer does not clear the remaining datasets.
 2. Stage the reviewed images and Nginx configuration. Run the offline
    RustyBot readiness check, verify the mounted storage and rehearse

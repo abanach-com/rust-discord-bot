@@ -285,11 +285,16 @@ pub(super) async fn archive_edit(
     if updated.rows_affected() != 0
         && let Some(attachments) = &event.attachments
     {
-        sqlx::query("DELETE FROM archived_attachments WHERE guild_id = $1 AND message_id = $2")
-            .bind(&guild_id)
-            .bind(&message_id)
-            .execute(&mut *tx)
-            .await?;
+        let retained: Vec<String> = attachments.iter().map(|file| file.id.to_string()).collect();
+        sqlx::query(
+            "DELETE FROM archived_attachments WHERE guild_id = $1 AND message_id = $2
+               AND NOT (attachment_id = ANY($3::TEXT[]))",
+        )
+        .bind(&guild_id)
+        .bind(&message_id)
+        .bind(&retained)
+        .execute(&mut *tx)
+        .await?;
         upsert_attachments(&mut tx, &guild_id, &message_id, attachments).await?;
     }
     tx.commit().await?;
@@ -308,7 +313,11 @@ async fn upsert_attachments(
                (guild_id, message_id, attachment_id, author_user_id, filename, content_type, byte_size, expires_at)
              SELECT guild_id, message_id, $3, author_user_id, $4, $5, $6, expires_at
              FROM archived_messages WHERE guild_id = $1 AND message_id = $2
-             ON CONFLICT DO NOTHING",
+             ON CONFLICT (guild_id, attachment_id) DO UPDATE SET
+               filename = EXCLUDED.filename, content_type = EXCLUDED.content_type,
+               byte_size = EXCLUDED.byte_size
+             WHERE archived_attachments.message_id = EXCLUDED.message_id
+               AND archived_attachments.channel_id IS NULL",
         )
         .bind(guild_id)
         .bind(message_id)
@@ -398,6 +407,74 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(remaining, ["5104"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated M-05 PostgreSQL fixture"]
+    async fn database_archive_edit_preserves_verified_files_until_removed() {
+        let pool = super::super::noctis_community::test_pool().await;
+        sqlx::raw_sql(
+            r#"INSERT INTO logging_settings (guild_id, config)
+                 VALUES ('5117', '{"archive_enabled":true,"archive_channel_ids":["12"]}');
+               INSERT INTO archived_messages
+                 (guild_id, message_id, channel_id, author_user_id, created_at, expires_at)
+                 VALUES ('5117', '14', '12', '1', NOW(), NOW() + interval '2 days');
+               INSERT INTO archived_attachments
+                 (guild_id, message_id, channel_id, author_user_id, attachment_id, filename,
+                  byte_size, actual_byte_size, media_key, source_stored, media_bytes, media_sha256,
+                  manifest_sha256, expires_at)
+                 SELECT guild_id, message_id, channel_id, author_user_id, '15', 'original.bin',
+                        90, 5, './attachments/15', true, 'bytes'::bytea, sha256('bytes'::bytea),
+                        sha256('manifest'::bytea), expires_at - interval '1 day' FROM archived_messages
+                 WHERE guild_id = '5117' AND message_id = '14';"#,
+        ).execute(&pool).await.unwrap();
+        let file = |id| {
+            json!({"id": id, "filename": "current.bin", "size": 20,
+            "url": "https://example.invalid/file", "proxy_url": "https://example.invalid/file"})
+        };
+        let edit = |attachments| {
+            serde_json::from_value(json!({
+                "id": "14", "channel_id": "12", "guild_id": "5117", "attachments": attachments
+            }))
+            .unwrap()
+        };
+        archive_edit(
+            &pool,
+            GuildId::new(5117),
+            &edit(vec![file("15"), file("16")]),
+        )
+        .await
+        .unwrap();
+        let verified: bool = sqlx::query_scalar(
+            "SELECT a.media_bytes IS NOT DISTINCT FROM 'bytes'::bytea AND a.byte_size = 90
+                AND a.actual_byte_size = 5 AND a.filename = 'original.bin'
+                AND a.expires_at = m.expires_at - interval '1 day'
+             FROM archived_attachments a JOIN archived_messages m USING (guild_id, message_id)
+             WHERE a.guild_id = '5117' AND a.attachment_id = '15'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(verified);
+        archive_edit(&pool, GuildId::new(5117), &edit(vec![file("16")]))
+            .await
+            .unwrap();
+        let remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT attachment_id FROM archived_attachments WHERE guild_id = '5117'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, ["16"]);
+        archive_edit(&pool, GuildId::new(5117), &edit(vec![]))
+            .await
+            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM archived_attachments WHERE guild_id = '5117'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

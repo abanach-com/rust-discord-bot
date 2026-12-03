@@ -229,7 +229,7 @@ async fn test_retention(first: &PgPool, second: &PgPool, due: Timestamp) {
     .unwrap();
     let blocked = activate(first, RETENTION, false).await.unwrap_err();
     assert!(blocked.to_string().contains("modmail_days"));
-    sqlx::query("UPDATE public.noctis_recurring_schedules SET modmail_days = NULL WHERE job_kind = 'data_retention'")
+    sqlx::query("UPDATE public.noctis_recurring_schedules SET modmail_days = NULL, archived_attachments_days = 7 WHERE job_kind = 'data_retention'")
         .execute(first).await.unwrap();
     let active_until = due + SignedDuration::from_secs(86_400);
     sqlx::raw_sql(
@@ -253,6 +253,24 @@ async fn test_retention(first: &PgPool, second: &PgPool, due: Timestamp) {
     .execute(first)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO public.archived_messages
+            (guild_id, channel_id, message_id, author_user_id, created_at, expires_at)
+         VALUES ('101', '201', '51', '901', $1, $2), ('102', '201', '52', '902', $1, $1)",
+    )
+    .bind(due)
+    .bind(active_until)
+    .execute(first)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO public.archived_attachments
+            (guild_id, channel_id, message_id, author_user_id, attachment_id, filename, byte_size, expires_at)
+         VALUES ('101', '201', '51', '901', '71', 'due.bin', 0, $1),
+                ('101', '201', '51', '901', '72', 'retained.bin', 0, $2),
+                ('102', '201', '52', '902', '73', 'parent-due.bin', 0, NULL)",
+    )
+    .bind(due).bind(active_until).execute(first).await.unwrap();
     sqlx::query(
         "INSERT INTO public.noctis_guild_message_cache
             (guild_id, channel_id, message_id, author_user_id, deleted, created_at, updated_at, expires_at)
@@ -278,6 +296,11 @@ async fn test_retention(first: &PgPool, second: &PgPool, due: Timestamp) {
     );
     let retry = due + SignedDuration::from_secs(30);
     assert_eq!(runtime(second, RETENTION).await, (due, 0, 1, Some(retry)));
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.archived_attachments")
+        .fetch_one(second)
+        .await
+        .unwrap();
+    assert_eq!(before, 3);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.noctis_unscoped_archive")
         .fetch_one(second)
         .await
@@ -334,6 +357,12 @@ async fn test_retention(first: &PgPool, second: &PgPool, due: Timestamp) {
             .await
             .unwrap();
     assert_eq!(guilds, ["102"]);
+    let retained_files: Vec<String> =
+        sqlx::query_scalar("SELECT attachment_id FROM public.archived_attachments")
+            .fetch_all(second)
+            .await
+            .unwrap();
+    assert_eq!(retained_files, ["72"]);
     let sessions: Vec<String> =
         sqlx::query_scalar("SELECT session_hash FROM public.dashboard_sessions")
             .fetch_all(second)

@@ -389,12 +389,11 @@ async function loadAccount() {
   }
 }
 
-byId("account-export").addEventListener("click", async (event) => {
-  const button = event.currentTarget;
+async function downloadPrivateFile(button, path, filename) {
   const status = byId("account-status");
   button.disabled = true;
   try {
-    const response = await request("/api/account/privacy/export", {
+    const response = await request(path, {
       method: "POST",
       headers: { "x-csrf-token": csrf },
     });
@@ -402,10 +401,42 @@ byId("account-export").addEventListener("click", async (event) => {
     const link = document.createElement("a");
     const url = URL.createObjectURL(blob);
     link.href = url;
-    link.download = "account-data.json";
+    link.download = filename;
     status.textContent = "";
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 0);
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+byId("account-export").addEventListener("click", (event) =>
+  downloadPrivateFile(event.currentTarget, "/api/account/privacy/export", "account-data.json"));
+
+let fileCursor = null;
+byId("account-files").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const list = byId("account-file-list");
+  const status = byId("account-status");
+  button.disabled = true;
+  try {
+    const query = fileCursor ? `?after=${encodeURIComponent(fileCursor)}` : "";
+    const { files, next } = await requestJson(`/api/account/privacy/attachments${query}`);
+    if (!fileCursor) list.replaceChildren();
+    for (const file of files) {
+      const item = document.createElement("li");
+      const path = `/api/account/privacy/attachments/${encodeURIComponent(file.guild_id)}/${encodeURIComponent(file.attachment_id)}`;
+      const download = action(file.filename, () =>
+        downloadPrivateFile(download, path, `attachment-${file.attachment_id}.bin`));
+      item.append(download);
+      list.append(item);
+    }
+    fileCursor = next;
+    list.hidden = list.childElementCount === 0;
+    status.textContent = list.hidden ? "Brak dostępnych załączników." : "";
+    button.textContent = next ? "Pokaż kolejne załączniki" : "Odśwież listę załączników";
   } catch (error) {
     status.textContent = error.message;
   } finally {

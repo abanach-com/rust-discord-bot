@@ -121,6 +121,7 @@ pub struct WebState {
     pub login_rate_limiter: Arc<auth::LoginRateLimiter>,
     pub permissions_cache: Arc<DashMap<(String, String), auth::CachedGuildPermission>>,
     pub sse_global_slots: Arc<tokio::sync::Semaphore>,
+    archive_download_slots: Arc<tokio::sync::Semaphore>,
     pub sse_quota: Arc<SseQuota>,
     pub poe_league_provider: Option<Arc<crate::integrations::providers::gaming_hub::PoeEconomy>>,
 }
@@ -137,6 +138,7 @@ impl WebState {
             login_rate_limiter,
             permissions_cache,
             sse_global_slots: Arc::new(tokio::sync::Semaphore::new(256)),
+            archive_download_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             sse_quota: Arc::new(SseQuota::default()),
             poe_league_provider: crate::integrations::providers::gaming_hub::shared_poe_economy()
                 .ok()

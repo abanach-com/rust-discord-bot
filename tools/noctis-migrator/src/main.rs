@@ -1,3 +1,4 @@
+mod archive_media;
 mod datasets;
 mod network_replay;
 
@@ -107,12 +108,20 @@ async fn run(mode: Mode) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("PostgreSQL transaction failed"))?;
     setup_target(&mut tx, mode).await?;
 
+    let media = archive_media::MediaInput::from_env()?;
+    let mut media_results = archive_media::MediaResults::default();
     let mut results = Vec::new();
     let mut written = 0;
     for dataset in mappings() {
         let (rows, changed) = process_dataset(&mut source, &mut tx, dataset, mode, &crypto)
             .await
             .with_context(|| format!("{} -> {}", dataset.source, dataset.target))?;
+        if dataset.target == "archived_attachments" {
+            media_results =
+                archive_media::sync(&mut source, &mut tx, dataset, mode, media.as_ref())
+                    .await
+                    .context("archived attachment payloads")?;
+        }
         results.push((dataset.target, rows));
         written += changed;
     }
@@ -184,6 +193,10 @@ async fn run(mode: Mode) -> Result<()> {
     for (name, count) in results {
         println!("{name}: {count} rows {}", mode.result_label());
     }
+    println!(
+        "archive payloads: {} verified, {} differ from Discord's declared length, {} updated",
+        media_results.verified, media_results.declared_size_differences, media_results.updated
+    );
     if mode == Mode::Apply {
         println!("{written} destination rows written (excluding the run audit)");
     }
@@ -335,14 +348,14 @@ async fn setup_target(target: &mut PgConnection, mode: Mode) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("could not set PostgreSQL session timezone"))?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public._sqlx_migrations WHERE (version BETWEEN 70 AND 83 OR version BETWEEN 85 AND 86) AND success",
+        "SELECT count(*) FROM public._sqlx_migrations WHERE (version BETWEEN 70 AND 83 OR version BETWEEN 85 AND 86 OR version = 97) AND success",
     )
     .fetch_one(&mut *target)
     .await
     .map_err(|_| anyhow::anyhow!("could not read PostgreSQL migration history"))?;
     ensure!(
-        count == 16,
-        "apply SQLx migrations 0070 through 0083 and 0085 through 0086 before running ETL"
+        count == 17,
+        "apply SQLx migrations 0070 through 0083, 0085 through 0086 and 0097 before running ETL"
     );
     if mode == Mode::Apply {
         let sealed: bool = sqlx::query_scalar(
@@ -387,6 +400,7 @@ async fn process_dataset(
     let mut written = 0;
     let mut previous_key = None;
     let mut recurring_kinds = BTreeSet::new();
+    let mut archive_evidence = [0; 4];
     let mut source_hash = Sha256::new();
     let mut target_hash = Sha256::new();
     loop {
@@ -408,6 +422,18 @@ async fn process_dataset(
                     recurring_kinds.insert(kind.to_owned()),
                     "duplicate recurring job kind"
                 );
+            }
+            if dataset.target == "archived_messages" {
+                let status = row["reply_import_status"]
+                    .as_str()
+                    .context("missing archive reply status")?;
+                let embeds = row["had_unverified_embeds"]
+                    .as_bool()
+                    .context("missing archive embed status")?;
+                archive_evidence[0] += u64::from(status != "none" || embeds);
+                archive_evidence[1] += u64::from(status == "verified_at_import" && !embeds);
+                archive_evidence[2] += u64::from(status == "unresolved");
+                archive_evidence[3] += u64::from(embeds);
             }
             let key = dataset.key(&row)?;
             ensure!(previous_key.as_ref() != Some(&key), "duplicate source key");
@@ -468,6 +494,13 @@ async fn process_dataset(
         ensure!(
             source_hash.finalize() == target_hash.finalize(),
             "table checksum mismatch"
+        );
+    }
+    if dataset.target == "archived_messages" {
+        let [non_plain, verified, unresolved, embeds] = archive_evidence;
+        println!(
+            "guild archive: {non_plain} messages with replies or embeds, {verified} fully represented, \
+             {unresolved} unresolved replies, {embeds} unverified embeds"
         );
     }
     Ok((seen, written))

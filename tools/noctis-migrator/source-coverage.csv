@@ -1,6 +1,6 @@
 MariaDB source,Disposition,PostgreSQL candidate,Mapping or unresolved requirement
-archived_attachments,deferred,archived_attachments,"Verify local asset inventory, retention and deletion of copied media."
-archived_messages,import,archived_messages / noctis_unscoped_archive,Imports retained plain guild messages and author-scoped unscoped messages. Guild replies and embeds block full replay.
+archived_attachments,import,archived_attachments,"Retained metadata is attributed to the parent author. Stored bytes require length and SHA-256 from the private freeze manifest."
+archived_messages,import,archived_messages / noctis_unscoped_archive,Imports retained messages and verified same-channel reply references. Unresolved replies and embeds retain presence markers without foreign content.
 arpg_api_clients,deferred,arpg_api_clients,"Preserve only verified hashes and reconcile scopes, expiry and revocation."
 arpg_api_tokens,deferred,arpg_api_tokens,"Preserve only verified hashes and reconcile scopes, expiry and revocation."
 arpg_games,import,arpg_games,"Preserve slug, source ID, public settings and timestamps."
