@@ -222,8 +222,11 @@ bash deploy/rollback-noctis.sh resume "$data_mount" "$legacy_bot_unit"
 
 The helper accepts a receipt only for the current stop, boot and legacy
 service. It checks the runtime mask, systemd state and all RustyBot
-project containers before starting Noctis. Check the preserved data,
-Noctis readiness and the restored Nginx route before reopening traffic
+project containers before starting Noctis. The start attempt consumes the
+current freeze before contacting systemd. If the start or its confirmation
+is interrupted, check the service and its writes. A second attempt requires
+a fresh freeze and reconciliation after stopping the legacy writer.
+Check the preserved data, Noctis readiness and the restored Nginx route before reopening traffic
 or re-enabling the legacy watchdog. Run `nginx -t` before reloading the
 route. A new RustyBot cutover attempt requires an explicit runtime
 unmask after the operator has closed legacy writes again.

@@ -93,6 +93,7 @@ mapfile -t verification < "$receipt"
     ${verification[4]} == erasure_replay_verified=yes ]] ||
     deny 'The receipt must record verified preservation and reconciliation'
 require_frozen
+# The service may reopen writes even if systemctl never confirms the start.
+rm -- "$current"
 systemctl start "$legacy_unit"
 systemctl is-active --quiet "$legacy_unit"
-rm -- "$current"

@@ -40,6 +40,7 @@ case $1 in
     start)
         echo "start $2" >> "$CALLS"
         touch "$FIXTURE/legacy-active"
+        [[ ${MOCK_FAILURE:-} != lost_start_reply ]]
         ;;
     is-active)
         echo "active $3" >> "$CALLS"
@@ -112,6 +113,23 @@ rm -- "$FIXTURE/masked"
 refuse resume
 touch "$FIXTURE/masked"
 MOCK_FAILURE=running refuse resume
+
+# Either call may fail after the legacy writer has already started.
+for failure in lost_start_reply inactive; do
+    : > "$CALLS"
+    if MOCK_FAILURE=$failure switch resume; then
+        echo "Expected the simulated service failure: $failure" >&2
+        exit 1
+    fi
+    grep -qx 'start legacy-fixture.service' "$CALLS"
+    [[ -e "$FIXTURE/legacy-active" ]]
+    rm -- "$FIXTURE/legacy-active"
+    refuse resume
+    id=$(switch freeze)
+    id=${id#freeze_id=}
+    receipt "$id" replayed
+done
+
 : > "$CALLS"
 switch resume
 diff -u <(printf '%s\n' 'check project containers' 'start legacy-fixture.service' \
