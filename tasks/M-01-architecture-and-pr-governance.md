@@ -30,13 +30,16 @@ Coordinate the 8-agent engineering team migrating all features and database stat
 
 ## Combined review on 2026-12-03
 
-[PR #432](https://github.com/abanach-com/rust-discord-bot/pull/432) brings
-the changes from #424 through #431 onto one integration branch. Review and
-exercise the combined result before promoting the migration branch to main.
+At `073f8b1`, [PR #432](https://github.com/abanach-com/rust-discord-bot/pull/432)
+includes #424 through #431 and #434 through #439. The release binary and
+container built successfully. The application suite passed 618 tests on
+PostgreSQL 18.6, and the isolated Discord, PoB and XP step passed 12 more.
+[Integration CI](https://github.com/abanach-com/rust-discord-bot/actions/runs/47139258263)
 
 | Area | Evidence on the integration branch | Still required for cutover |
 | --- | --- | --- |
 | Discord and dashboard | The league fallback regression exercises the HTTP route with its provider disabled. The dashboard form regression runs alongside the new portal. | Verify the command and administration paths against the legacy catalog and run the Discord staging smoke tests. |
-| Database | The importer checks all 162 known source tables. Its first 12 mappings and the two-pass synthetic fixture run in a dedicated CI job. | Implement the outstanding mappings and verify every populated source table against the restored snapshot. See the [coverage matrix](../tools/noctis-migrator/source-coverage.csv). |
+| Database | The importer checks an inventory of 162 source tables. The combined fixture verified 54 direct mappings, wrote 1,083 rows on the first pass and zero on replay. | The reviewed snapshot still has 28 unmapped populated tables and a guild-scoped archive to reconcile. Recheck the [coverage matrix](../tools/noctis-migrator/source-coverage.csv) against the frozen source. |
+| Recurring tasks | The importer stages ten schedules. The XP snapshot fixture exercises a concurrent claim and a restart. | Verify execution and restart behavior for the other nine tasks before transferring ownership. See [schedule handoff](../tools/noctis-migrator/ACTIVE-HANDOFF.md). |
 | Erasure and recovery | The disposable PostgreSQL rehearsal terminates two connected importer sessions, blocks historical retries and replays erasures twice after restore. | Verify the actual target role, restore the production backup privately and reconcile final writes and erasures before either service takes traffic. See the [cutover procedure](../deploy/README.md#cutover-and-rollback). |
-| Dependencies | The bot and importer lockfiles both use the updated URL parser. | Resolve the outstanding voice dependency check across the all-features build. |
+| Dependencies | The updated URL parser passes the audit. The all-feature audit reports RUSTSEC-2026-0620 in the voice dependency chain. | Resolve [#416](https://github.com/abanach-com/rust-discord-bot/issues/416) before merging or deploying. |
