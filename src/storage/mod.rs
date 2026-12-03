@@ -1968,6 +1968,22 @@ pub struct LinkedAccount {
     pub synced_role_id: Option<String>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LinkedAccountConflict {
+    #[error("That account is already linked to another member.")]
+    SubjectInUse,
+    #[error("A verified profile is already linked for this provider.")]
+    Protected,
+}
+
+impl LinkedAccount {
+    pub(crate) fn is_self_reported(&self) -> bool {
+        self.synced_role_id.is_none()
+            && self.attributes.get("self_reported") == Some(&Value::Bool(true))
+            && self.attributes.get("verified") != Some(&Value::Bool(true))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct SteamLfgPost {
     pub id: Uuid,
@@ -6867,6 +6883,32 @@ impl Storage {
             Self::Memory(store) => store.link_account(link),
 
             Self::Postgres(store) => store.link_account(link).await,
+        }
+    }
+
+    pub async fn save_self_reported_account(&self, link: LinkedAccount) -> anyhow::Result<bool> {
+        anyhow::ensure!(link.is_self_reported(), "Expected a self-reported profile");
+        match self {
+            Self::Memory(store) => store.save_self_reported_account(link),
+            Self::Postgres(store) => store.save_self_reported_account(link).await,
+        }
+    }
+
+    pub async fn remove_self_reported_account(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        provider: &str,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Self::Memory(store) => {
+                Ok(store.remove_self_reported_account(guild_id, user_id, provider))
+            }
+            Self::Postgres(store) => {
+                store
+                    .remove_self_reported_account(guild_id, user_id, provider)
+                    .await
+            }
         }
     }
 

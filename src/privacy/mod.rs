@@ -562,12 +562,31 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         ["name", "updated_at"]
     ),
     noctis_dataset!(
+        "linked_accounts",
+        "Self-reported PoE profiles",
+        "memberlinks",
+        ["discord_user_id"],
+        [],
+        ["provider", "provider_subject"],
+        r#"provider IN ('poe_account', 'poe_ninja') AND synced_role_id IS NULL AND attributes @> '{"self_reported": true}'::jsonb AND attributes -> 'verified' IS DISTINCT FROM 'true'::jsonb"#
+    ),
+    noctis_dataset!(
         "poe_price_watchlist",
         "Price watches",
         "poe",
         ["user_id"],
         [],
-        ["game", "league", "item_key", "threshold", "created_at"]
+        [
+            "game",
+            "league",
+            "item_key",
+            "threshold",
+            "created_at",
+            "direction",
+            "enabled",
+            "matched",
+            "triggered_at"
+        ]
     ),
     noctis_dataset!(
         "poe_builds",

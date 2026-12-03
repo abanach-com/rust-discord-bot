@@ -102,6 +102,27 @@ impl Storage {
                     .map(serde_json::to_value)
                     .collect::<Result<Vec<_>, _>>()?;
                 export.insert("member_xp_snapshots", snapshots);
+                let mut links: Vec<_> = store
+                    .list_linked_accounts(guild_id, user_id)
+                    .into_iter()
+                    .filter(|link| {
+                        matches!(link.provider.as_str(), "poe_account" | "poe_ninja")
+                            && link.is_self_reported()
+                    })
+                    .collect();
+                links.sort_unstable_by(|a, b| a.provider.cmp(&b.provider));
+                export.insert(
+                    "linked_accounts",
+                    links
+                        .into_iter()
+                        .map(|link| {
+                            serde_json::json!({
+                                "provider": link.provider,
+                                "provider_subject": link.provider_subject,
+                            })
+                        })
+                        .collect(),
+                );
             }
             Self::Postgres(store) => {
                 let mut tx = store.pool().begin().await?;

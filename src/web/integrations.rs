@@ -11,9 +11,9 @@ use uuid::Uuid;
 use crate::datetime::Timestamp;
 use crate::integrations::{
     oauth::OAuthManager,
-    providers::build_default_provider_registry,
     providers::marketplace::verify_package_sha256,
     providers::workflow::{WorkflowDag, WorkflowEdge, WorkflowNode},
+    providers::{build_default_provider_registry, gaming_hub},
     webhook::{verify_hmac_sha256, verify_secret_token},
 };
 use crate::storage::{
@@ -459,6 +459,12 @@ pub async fn link_identity(
     verify_csrf(&headers, &session)?;
     ensure_guild_access(&state, &session, &guild_id).await?;
 
+    if gaming_hub::MemberLinkProvider::from_provider(&payload.provider).is_some() {
+        return Err(ApiError::bad_request(
+            "Use the PoE MemberLinks endpoint for this provider.",
+        ));
+    }
+
     let link = LinkedAccount {
         id: Uuid::new_v4(),
         guild_id,
@@ -507,12 +513,21 @@ pub async fn unlink_identity(
     verify_csrf(&headers, &session)?;
     ensure_guild_access(&state, &session, &guild_id).await?;
 
-    let unlinked = state
-        .app
-        .storage
-        .unlink_account(&guild_id, &session.user.id, &provider)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let unlinked = if let Some(provider) = gaming_hub::MemberLinkProvider::from_provider(&provider)
+    {
+        state
+            .app
+            .storage
+            .remove_self_reported_account(&guild_id, &session.user.id, provider.provider())
+            .await
+    } else {
+        state
+            .app
+            .storage
+            .unlink_account(&guild_id, &session.user.id, &provider)
+            .await
+    }
+    .map_err(|_| ApiError::internal("Could not unlink the identity"))?;
 
     Ok(Json(json!({"unlinked": unlinked, "provider": provider})))
 }

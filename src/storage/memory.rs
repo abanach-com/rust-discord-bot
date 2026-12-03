@@ -212,7 +212,7 @@ pub struct MemoryStore {
 
     integration_delivery_logs: Arc<DashMap<Uuid, IntegrationDeliveryLog>>,
 
-    linked_accounts: Arc<DashMap<Uuid, LinkedAccount>>,
+    linked_accounts: Arc<Mutex<HashMap<Uuid, LinkedAccount>>>,
 
     steam_lfg_posts: Arc<DashMap<Uuid, SteamLfgPost>>,
 
@@ -828,6 +828,10 @@ impl MemoryStore {
             .retain(|(g, _), r| !(g == guild_id && r.user_id == user_id));
         related_erased += before_purchase_reqs.saturating_sub(self.economy_purchase_requests.len());
 
+        for provider in ["poe_account", "poe_ninja"] {
+            related_erased +=
+                usize::from(self.remove_self_reported_account(guild_id, user_id, provider));
+        }
         let before_identities = self.identity_history.len();
         self.identity_history
             .retain(|_, r| !(r.guild_id == guild_id && r.user_id == user_id));
@@ -6641,76 +6645,107 @@ impl MemoryStore {
 
     // Agent 04 (#93): Unified Identity
 
+    fn linked_accounts_guard(&self) -> MutexGuard<'_, HashMap<Uuid, LinkedAccount>> {
+        self.linked_accounts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn link_account(&self, link: LinkedAccount) -> anyhow::Result<LinkedAccount> {
-        // Enforce uniqueness
-
-        for item in self.linked_accounts.iter() {
-            if item.guild_id == link.guild_id && item.provider == link.provider {
-                if item.provider_subject == link.provider_subject
-                    && item.discord_user_id != link.discord_user_id
-                {
-                    anyhow::bail!("Provider account already linked to another Discord user");
-                }
-
-                if item.discord_user_id == link.discord_user_id
-                    && item.provider_subject != link.provider_subject
-                {
-                    anyhow::bail!("User already linked to a different account for this provider");
-                }
-            }
-        }
-
-        self.linked_accounts.insert(link.id, link.clone());
-
+        let mut accounts = self.linked_accounts_guard();
+        anyhow::ensure!(
+            !accounts.contains_key(&link.id)
+                && !accounts.values().any(|entry| {
+                    entry.guild_id == link.guild_id
+                        && entry.provider == link.provider
+                        && (entry.provider_subject == link.provider_subject
+                            || entry.discord_user_id == link.discord_user_id)
+                }),
+            "The provider account or Discord user is already linked"
+        );
+        accounts.insert(link.id, link.clone());
         Ok(link)
+    }
+
+    pub fn save_self_reported_account(&self, link: LinkedAccount) -> anyhow::Result<bool> {
+        let mut accounts = self.linked_accounts_guard();
+        anyhow::ensure!(
+            !accounts.values().any(|entry| {
+                entry.guild_id == link.guild_id
+                    && entry.provider == link.provider
+                    && entry.provider_subject == link.provider_subject
+                    && entry.discord_user_id != link.discord_user_id
+            }),
+            super::LinkedAccountConflict::SubjectInUse
+        );
+        if let Some(entry) = accounts.values_mut().find(|entry| {
+            entry.guild_id == link.guild_id
+                && entry.provider == link.provider
+                && entry.discord_user_id == link.discord_user_id
+        }) {
+            if !entry.is_self_reported() {
+                return Ok(false);
+            }
+            if entry.provider_subject != link.provider_subject {
+                entry.provider_subject = link.provider_subject;
+                entry.verified_at = link.verified_at;
+            }
+        } else {
+            anyhow::ensure!(
+                !accounts.contains_key(&link.id),
+                "Account ID is already in use"
+            );
+            accounts.insert(link.id, link);
+        }
+        Ok(true)
+    }
+
+    pub fn remove_self_reported_account(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        provider: &str,
+    ) -> bool {
+        let mut accounts = self.linked_accounts_guard();
+        let size = accounts.len();
+        accounts.retain(|_, entry| {
+            !(entry.guild_id == guild_id
+                && entry.discord_user_id == user_id
+                && entry.provider == provider
+                && entry.is_self_reported())
+        });
+        accounts.len() < size
     }
 
     pub fn get_linked_account(
         &self,
-
         guild_id: &str,
-
         user_id: &str,
-
         provider: &str,
     ) -> Option<LinkedAccount> {
-        self.linked_accounts
-            .iter()
+        self.linked_accounts_guard()
+            .values()
             .find(|e| {
-                e.guild_id == guild_id
-                    && e.discord_user_id == user_id
-                    && e.provider.eq_ignore_ascii_case(provider)
+                e.guild_id == guild_id && e.discord_user_id == user_id && e.provider == provider
             })
-            .map(|e| e.value().clone())
+            .cloned()
     }
 
     pub fn list_linked_accounts(&self, guild_id: &str, user_id: &str) -> Vec<LinkedAccount> {
-        self.linked_accounts
-            .iter()
+        self.linked_accounts_guard()
+            .values()
             .filter(|e| e.guild_id == guild_id && e.discord_user_id == user_id)
-            .map(|e| e.value().clone())
+            .cloned()
             .collect()
     }
 
     pub fn unlink_account(&self, guild_id: &str, user_id: &str, provider: &str) -> bool {
-        let to_remove: Vec<Uuid> = self
-            .linked_accounts
-            .iter()
-            .filter(|e| {
-                e.guild_id == guild_id
-                    && e.discord_user_id == user_id
-                    && e.provider.eq_ignore_ascii_case(provider)
-            })
-            .map(|e| e.id)
-            .collect();
-
-        let found = !to_remove.is_empty();
-
-        for id in to_remove {
-            self.linked_accounts.remove(&id);
-        }
-
-        found
+        let mut accounts = self.linked_accounts_guard();
+        let size = accounts.len();
+        accounts.retain(|_, e| {
+            !(e.guild_id == guild_id && e.discord_user_id == user_id && e.provider == provider)
+        });
+        accounts.len() < size
     }
 
     // Agent 05 (#94) & Agent 15 (#104): Steam & Gaming Hub LFG

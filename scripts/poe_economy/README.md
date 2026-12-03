@@ -1,22 +1,50 @@
-# PoE economy and trade
+# Path of Exile migration
 
-The Rust provider reads the public [poe.ninja economy API](https://poe.ninja/docs/api) with fixed HTTPS routes, a public-address resolver, no redirects and bounded responses. The provider caches each market by game, league and category, uses ETags, and distinguishes fresh and stale data. It exposes prices in Chaos Orbs. PoE 2's exchange sparkline follows the exchange pair indicated in the response. Treat it as a different series from the displayed Chaos price when the pair uses another currency.
+The Rust provider reads the public [poe.ninja economy API](https://poe.ninja/docs/api) through fixed HTTPS routes and a public-address resolver. Responses are bounded and redirects are disabled. The cache isolates game, league and category, honors ETags, and distinguishes fresh and stale data. Prices are in Chaos Orbs. For PoE2, the upstream trend can come from an exchange pair with another counter currency.
 
 The installer registers the guild-only `/poe` group. Activate the package through the guild module settings. Choose a default game and optionally configure each economy league and the trade channel. Trade sends a mention-disabled offer through the Rust executor. With the prefix bridge enabled, use `!wts Item name | 2 ex` or `!wts poe2 "Item name" "2 ex"`. [The command matrix](../../docs/LUA_API.md#noctis-migration-coverage) lists the routing and policy resources.
 
-The dashboard serves public league data at GET /api/gaming-hub/leagues/{version} and quotes at GET /api/gaming-hub/prices/{version}. Both routes accept poe1 or poe2. Pass an item such as divine to the prices route to resolve one currency. The optional league selects an active economy league for that game and category=fragments selects fragment prices.
+## Supported requests
 
+The guild routes require a Discord session and current membership. Writes also require the session CSRF token. Guild and user scope come from the route and session. The API accepts game values of `poe1` or `poe2` and returns PoB IDs as strings.
 
-## Migration status
-
-| Noctis path | Port and integration dependency |
+| Request | Behavior |
 | --- | --- |
-| League, price and trend | Public dashboard routes for leagues and typed price snapshots. League selection follows the upstream catalog for the chosen game. Trend shows the upstream change and its counter currency. Durable history, dated league descriptions, countdown, and full legacy price search remain open. |
-| Trade board | The grouped commands and legacy pipe-delimited aliases use the shared command quota. The separate legacy trade cooldown setting remains open. |
-| Watchlist | Direction and threshold comparison covered. M-03's watch model must preserve direction, enabled state, notify-channel or DM delivery and last-successful notification state. Add a worker and durable claim/update semantics before enabling delivery. |
-| Member Links | Rust validates and saves self-reported PoE accounts and poe.ninja profiles in the existing identity store. Unlink with an atomic self-reported-provider predicate, safe replacement, command registration, legacy member_links import and privacy export/deletion for linked_accounts remain open. |
-| PoE2 crafting and meta | Reference reads against M-03 tables, seeded core simulation, and weighted odds for a single roll. The dashboard needs trusted conversion of imported item-class, weight, range, exclusion and omen data into the simulation pool. Full omen and currency modifiers, optimizer search, assay, dispensary, quiz and admin reseed remain open. Supported public poe.ninja economy routes cannot replace the legacy private build feed. |
-| PoB planner | Guild and game scoped PostgreSQL create/list/read/edit/delete, append-only versions, private forks, and owner quotas for saved codes and versions. Discord lists builds visible in the current guild and game. The remaining Discord and web workflows, memory persistence parity, legacy command metadata/notes, proposal and comment threads, target-specific reactions and a combined storage quota remain open. |
-| PoB import/runtime | PostgreSQL OAuth credential storage uses CredentialCrypto with guild, user and field as authenticated context. M-06 supplies a POB_STATIC_DIR mount in its separate PR. GGG client configuration, callback and refresh, character export and an artifact update job remain open. M-03 defers legacy OAuth token import. Legacy POESESSID routes are outside the [documented GGG API](https://www.pathofexile.com/developer/docs/reference). |
+| `GET /api/gaming-hub/leagues/{version}` | Economy leagues for one game |
+| `GET /api/gaming-hub/prices/{version}` | Quotes and upstream changes. Optional `league`, `item` and `category=fragments` |
+| `GET /api/gaming-hub/history/{game}?league=…&item=…` | Up to 168 hourly or finer Chaos-price samples, newest first |
+| `GET /api/guilds/{guild}/poe/links` | The current member's PoE account and poe.ninja profiles, including verification status |
+| `PUT /api/guilds/{guild}/poe/links/{provider}` | Create or replace a self-reported profile using `{"value":"..."}`. Providers are `poe_account` and `poe_ninja` |
+| `DELETE /api/guilds/{guild}/poe/links/{provider}` | Remove the current member's self-reported profile |
+| `GET /api/guilds/{guild}/poe/{game}/watches` | List the member's watches and the latest threshold match |
+| `PUT /api/guilds/{guild}/poe/{game}/watches` | Set a watch with `league`, `item`, `direction` (`above` or `below`) and a positive Chaos `threshold` |
+| `DELETE /api/guilds/{guild}/poe/{game}/watches?league=…&item=…` | Delete that watch |
+| `GET`, `POST /api/guilds/{guild}/poe/{game}/builds` | List visible PoB builds or create one with `title`, `league`, `visibility` and `code` |
+| `GET`, `PUT`, `DELETE /api/guilds/{guild}/poe/{game}/builds/{id}` | Read the latest share code or edit `title` and `visibility` or delete the owned build |
+| `GET`, `POST /api/guilds/{guild}/poe/{game}/builds/{id}/versions` | List versions without their codes or append a new `code` as owner |
+| `GET /api/guilds/{guild}/poe/{game}/builds/{id}/versions/{version}` | Read one visible version |
+| `POST /api/guilds/{guild}/poe/{game}/builds/{id}/fork` | Create a private copy of a visible build using a new `title` |
+| `POST /api/public/poe2/craft/simulate/{class}` | Run seeded crafting steps against the stored pool using `item`, `steps` and `seed` |
+| `POST /api/public/poe2/craft/odds/{class}` | Calculate one-roll odds using `item`, target `group`, `minimum_index`, `cost` and an optional `constraint` |
 
-The migration reuses M-03 migrations 0074 and 0075. It adds no tables. Use an isolated local database named m04_fixture, apply those two migrations, and set M04_TEST_DATABASE_URL to its loopback URL to run the ignored planner and reference test. The ignored live economy test reads public economy data for both games from a temporary loopback HTTP server. The remaining tests use synthetic data.
+Self-reported profiles can be replaced without an unlink and retain their row identity. Protected identities include verified profiles and links with a synced role. The old identity endpoint directs new PoE writes to MemberLinks and applies the same deletion guard to these providers. The privacy export and erasure cover self-reported PoE links in both stores.
+
+PostgreSQL is required for histories, watches, the PoB planner and the reference-backed crafting routes. Migration 0084 adds watch direction, enabled state and evaluation state. Pre-existing rows stay disabled until a member supplies a direction and threshold. The live worker checks the default and explicitly watched active leagues every 15 minutes using the provider's refresh intervals. It stores fresh currency samples for up to 30 days, deduplicates repeated samples, and records the last transition into a matched state. Offline mode suppresses the worker.
+
+Crafting resolves `{class}` against the string array in `poe2_affixes.item_classes`. Each joined tier needs `group`, `side`, `weight` and an optional `value_range` in its `stats` JSON. Tier IDs are `{affix_key}:{tier}`. Exclusions use the pair of imported mod groups. A request can supply the starting item and steps. The server supplies the tier weights. A missing class returns 404.
+
+## Comparison with Noctis
+
+| Noctis source | Implemented | Remaining |
+| --- | --- | --- |
+| `poe_economy/commands.lua`, `history.lua`, `ninja.lua` | Both games' current quotes, upstream pair trends, new Chaos histories, active leagues and Discord price, trend and league aliases | Import historical samples, dated league descriptions and countdowns, legacy partial search ranking and trend presentation. |
+| `poe_economy/trade.lua` | Guild-only WTS and WTB actions, a configurable default game, pipe aliases and safe mentions | The separate legacy trade cooldown remains open. |
+| `poe_economy/watchlist.lua` | Member-scoped add, list and remove, above/below checks, durable matched state and guild/game isolation | Discord command adapter, DM/channel delivery, destination permissions, notification acknowledgement or retry, and migration of legacy watch rows. |
+| `memberlinks/commands.lua` | Ordinary members can link, list, replace and remove self-reported profiles via the dashboard API | Discord command adapter, moderator confirmation UI, legacy profile migration and decisions on the legacy normalization and uniqueness rules. |
+| `poe_planner/init.lua`, PoB web routes | Private and shared guild builds, editing metadata, deletion, version history, forks, persistent quotas and a guild-scoped Discord list | Remaining Discord commands and legacy build notes/metrics, proposals, comments, reactions, share tokens, cloud file manager, combined file quota and browser client integration. |
+| PoB OAuth/import web routes and `tools/pob_update.sh` | Encrypted OAuth credential storage and the configured static mount | GGG OAuth authorization, callback, refresh and character import, legacy POESESSID character/passives/items/build import, runtime update job and migration of encrypted credentials. |
+| `poe2_craft_core.hpp` and `poe2_craft_analysis.hpp` | Seeded step simulation and one-roll odds on a curated item class | The legacy affix-tier importer and exclusion translation must supply the documented pool. Remaining mechanics include advanced currency and omen behavior, variants of Vaal/quality/fracture and special item classes, recipe validation and optimizer search. |
+| Noctis PoE2 craft, meta and admin API | Existing public reference/catalogue and meta summary reads | Meta detail and history, assay, dispensary, quiz, recipe management, mod editing, admin reseed and private upstream build feed. |
+| Noctis dashboard views | Documented server API contract | Existing website screens are covered in M-06. End-to-end use with those screens and a test Discord remains to be verified. |
+
+The offline HTTP price test uses separate cached fixtures for PoE1 and PoE2. Run `cargo test --locked --test web poe_` and `cargo test --locked --lib price_watches_record_transitions` with `DATABASE_URL` pointing to an isolated loopback PostgreSQL instance to exercise the synthetic database paths. The tests create and drop their own databases. The ignored live economy test makes public upstream reads and is outside the offline suite.

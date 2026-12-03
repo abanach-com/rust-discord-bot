@@ -8472,6 +8472,55 @@ impl PostgresStore {
         Ok(row)
     }
 
+    pub async fn save_self_reported_account(&self, link: LinkedAccount) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            r#"
+            INSERT INTO linked_accounts AS account
+                (id, guild_id, discord_user_id, provider, provider_subject, attributes, verified_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (guild_id, discord_user_id, provider) DO UPDATE
+            SET provider_subject = EXCLUDED.provider_subject,
+                verified_at = CASE WHEN account.provider_subject = EXCLUDED.provider_subject
+                    THEN account.verified_at ELSE EXCLUDED.verified_at END
+            WHERE account.synced_role_id IS NULL
+                AND account.attributes @> '{"self_reported": true}'::jsonb
+                AND account.attributes -> 'verified' IS DISTINCT FROM 'true'::jsonb
+            "#,
+        )
+        .bind(link.id)
+        .bind(&link.guild_id)
+        .bind(&link.discord_user_id)
+        .bind(&link.provider)
+        .bind(&link.provider_subject)
+        .bind(&link.attributes)
+        .bind(link.verified_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    pub async fn remove_self_reported_account(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        provider: &str,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM linked_accounts
+            WHERE guild_id = $1 AND discord_user_id = $2 AND provider = $3
+                AND synced_role_id IS NULL AND attributes @> '{"self_reported": true}'::jsonb
+                AND attributes -> 'verified' IS DISTINCT FROM 'true'::jsonb
+            "#,
+        )
+        .bind(guild_id)
+        .bind(user_id)
+        .bind(provider)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
     pub async fn get_linked_account(
         &self,
 
