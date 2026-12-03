@@ -107,7 +107,12 @@ checksums, and the old and new Nginx routes in the private operations log.
 4. Take and verify the final legacy backup. Apply the last database
    changes with the reviewed final-sync procedure for the frozen source.
    Run the final media copy and repeat the dataset, checksum and media
-   verification. Abort the handoff if any acceptance check fails.
+   verification. Stop the ETL launcher, fence its dedicated PostgreSQL
+   login and replay outstanding erasures while both applications are
+   still closed to writes. Record the verified erasure journal watermark
+   in the private handover log. Follow the [importer fence and erasure
+   replay procedure](noctis-privacy-cutover.md). Abort the handoff if any
+   acceptance check fails.
 5. Start `rustybot-vps@$mount_instance.service`. Check the local
    `/health/ready` endpoint and the Compose health state. Install the
    prepared Nginx route with an atomic rename within its configuration
@@ -123,6 +128,8 @@ checksums, and the old and new Nginx routes in the private operations log.
 If the handoff fails, put the dashboard back into maintenance and stop
 RustyBot writes. If the new service already accepted writes, preserve its
 database and media and reconcile those writes before reopening Noctis.
+Replay erasures accepted since the legacy backup against the legacy
+database and verify the journal watermark before restoring user access.
 The importer is forward-only. A service rollback does not replay target
 writes to MariaDB.
 
