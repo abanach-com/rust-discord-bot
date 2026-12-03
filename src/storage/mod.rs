@@ -13,12 +13,17 @@ mod noctis;
 mod noctis_global;
 mod noctis_poe2;
 mod noctis_recurring;
+mod noctis_reference;
 mod noctis_unscoped_archive;
 mod progression;
 
 pub use noctis::{MemberXpSnapshot, NoctisUserData};
 pub use noctis_global::NoctisGlobalPobBuild;
-pub use noctis_poe2::{NoctisPoe2Quote, NoctisPoe2Tier};
+pub use noctis_poe2::{
+    NoctisExclusionSet, NoctisMetaPoint, NoctisPoe2Quote, NoctisPoe2Tier, NoctisReconstructedBuild,
+    NoctisSystemRecipe,
+};
+pub use noctis_reference::{NoctisBackfillRun, NoctisCommunityGame};
 pub use noctis_unscoped_archive::NoctisUnscopedMessage;
 
 use std::collections::HashMap;
