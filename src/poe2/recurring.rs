@@ -250,13 +250,22 @@ pub async fn publish_economy(
         .execute(&mut **tx)
         .await?;
 
-    let (already_seen, hash): (bool, Option<String>) = sqlx::query_as(
+    let (already_seen, same_content, latest_market): (bool, bool, bool) = sqlx::query_as(
         "SELECT COALESCE(GREATEST(
             (SELECT MAX(updated_at) FROM public.noctis_poe2_economy_quotes WHERE league_name = $1),
             (SELECT updated_at FROM public.poe2_economy_meta WHERE league = $1 AND market = $2)
-         ) >= $3::TIMESTAMPTZ, FALSE), (SELECT metadata ->> 'digest' FROM public.poe2_economy_meta WHERE league = $1 AND market = $2)",
-    ).bind(&snapshot.league_name).bind(MARKET)
-    .bind(snapshot.sampled_at).fetch_one(&mut **tx).await?;
+         ) >= $3::TIMESTAMPTZ, FALSE),
+           COALESCE((SELECT metadata ->> 'digest' = $4
+               FROM public.poe2_economy_meta WHERE league = $1 AND market = $2), FALSE),
+           $3 > COALESCE((SELECT MAX(updated_at)
+               FROM public.poe2_economy_meta WHERE market = $2), '-infinity'::TIMESTAMPTZ)",
+    )
+    .bind(&snapshot.league_name)
+    .bind(MARKET)
+    .bind(snapshot.sampled_at)
+    .bind(&snapshot.hash)
+    .fetch_one(&mut **tx)
+    .await?;
     if already_seen {
         return Ok(Publication::Unchanged);
     }
@@ -279,31 +288,30 @@ pub async fn publish_economy(
     .execute(&mut **tx)
     .await?;
 
-    if hash.as_deref() == Some(snapshot.hash.as_str()) {
-        return Ok(Publication::Unchanged);
-    }
-
-    sqlx::query("DELETE FROM public.noctis_poe2_economy_quotes WHERE league_name = $1")
-        .bind(&snapshot.league_name)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO public.noctis_poe2_economy_quotes
+    if !same_content {
+        sqlx::query("DELETE FROM public.noctis_poe2_economy_quotes WHERE league_name = $1")
+            .bind(&snapshot.league_name)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO public.noctis_poe2_economy_quotes
             (league_name, currency_id, name, divine, volume, change7d, updated_at)
          SELECT $1, currency_id, name, divine, volume, change7d, $2
          FROM jsonb_to_recordset($3) AS
             q(currency_id TEXT, name TEXT, divine FLOAT8, volume BIGINT, change7d FLOAT8)",
-    )
-    .bind(&snapshot.league_name)
-    .bind(snapshot.sampled_at)
-    .bind(Json(&snapshot.rows))
-    .execute(&mut **tx)
-    .await?;
+        )
+        .bind(&snapshot.league_name)
+        .bind(snapshot.sampled_at)
+        .bind(Json(&snapshot.rows))
+        .execute(&mut **tx)
+        .await?;
+    }
 
     // Imported crafting prices are global estimates for the default league.
     // Match unambiguous exact names and touch only price fields, never mechanics.
-    sqlx::query(
-        "WITH candidates AS (
+    if latest_market {
+        sqlx::query(
+            "WITH candidates AS (
              SELECT c.legacy_id, q.divine, q.change7d, q.exalted_milli,
                     COUNT(*) OVER (PARTITION BY c.legacy_id) AS quotes,
                     COUNT(*) OVER (PARTITION BY q.name) AS currencies
@@ -315,13 +323,18 @@ pub async fn publish_economy(
              value_divine = q.divine, change_7d = q.change7d, price_updated_at = $2
          FROM candidates q WHERE c.legacy_id = q.legacy_id AND q.quotes = 1 AND q.currencies = 1
               AND (c.price_updated_at IS NULL OR c.price_updated_at < $2)",
-    )
-    .bind(Json(&snapshot.rows))
-    .bind(snapshot.sampled_at)
-    .execute(&mut **tx)
-    .await?;
+        )
+        .bind(Json(&snapshot.rows))
+        .bind(snapshot.sampled_at)
+        .execute(&mut **tx)
+        .await?;
+    }
 
-    Ok(Publication::Published)
+    Ok(if same_content {
+        Publication::Unchanged
+    } else {
+        Publication::Published
+    })
 }
 
 #[cfg(test)]
@@ -600,6 +613,45 @@ mod tests {
                 .unwrap()[1]
                 .divine,
             0.5
+        );
+        // A switch back to a previously published league must restore its
+        // crafting estimates even though its exchange rows have not changed.
+        let second_market = prepare_snapshot(
+            "second",
+            "Second fixture league",
+            later + SignedDuration::from_secs(60),
+            &serde_json::from_str(FIXTURE).unwrap(),
+        )
+        .unwrap();
+        let mut switch = restarted.begin().await.unwrap();
+        assert_eq!(
+            publish_economy(&mut switch, &second_market).await.unwrap(),
+            Publication::Published
+        );
+        switch.commit().await.unwrap();
+        let returned_market = prepare_snapshot(
+            "fixture",
+            "Fixture league",
+            later + SignedDuration::from_secs(120),
+            &different,
+        )
+        .unwrap();
+        let mut switch_back = restarted.begin().await.unwrap();
+        assert_eq!(
+            publish_economy(&mut switch_back, &returned_market)
+                .await
+                .unwrap(),
+            Publication::Unchanged
+        );
+        switch_back.commit().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT value_exalt FROM poe2_currencies WHERE legacy_id = 1"
+            )
+            .fetch_one(&restarted)
+            .await
+            .unwrap(),
+            100_000,
         );
         restarted.close().await;
     }
