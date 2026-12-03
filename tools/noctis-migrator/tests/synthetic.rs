@@ -87,6 +87,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
         include_str!("poe2_source_fixture.sql"),
         include_str!("network_source_fixture.sql"),
         include_str!("logging_source_fixture.sql"),
+        include_str!("reference_source_fixture.sql"),
     ]
     .into_iter()
     .flat_map(|fixture| fixture.split(';'))
@@ -157,8 +158,8 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     sqlx::query(
         "INSERT INTO archived_messages
-         (id, guild_id, channel_id, message_id, author_id, content, created_at)
-         VALUES (4, 1101, 778, 883, 1111, 'Synthetic guild archive', UTC_TIMESTAMP())",
+         (id, guild_id, channel_id, message_id, author_id, content, embeds, created_at)
+         VALUES (4, 1101, 778, 883, 1111, 'Synthetic guild archive', '[{}]', UTC_TIMESTAMP())",
     )
     .execute(&mut source)
     .await
@@ -170,6 +171,22 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     );
     assert_eq!(count(&target, "noctis_unscoped_archive").await, 0);
     sqlx::query("DELETE FROM archived_messages WHERE id = 4")
+        .execute(&mut source)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO message_cache (channel_id, message_id, content_preview, deleted, created_at, updated_at)
+         VALUES (778, 887, 'Unattributed synthetic preview', 0, UTC_TIMESTAMP(), UTC_TIMESTAMP())",
+    )
+    .execute(&mut source)
+    .await
+    .unwrap();
+    let unresolved = run("--apply");
+    assert!(!unresolved.status.success());
+    assert!(String::from_utf8_lossy(&unresolved.stdout).contains("message_cache: 1 rows deferred"));
+    assert_eq!(count(&target, "noctis_guild_message_cache").await, 0);
+    sqlx::query("DELETE FROM message_cache WHERE message_id = 887")
         .execute(&mut source)
         .await
         .unwrap();
@@ -243,6 +260,12 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     .execute(&mut source)
     .await
     .expect("grant fixture archive count access");
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT SELECT ON {db}.message_cache TO {reader_account}"
+    )))
+    .execute(&mut source)
+    .await
+    .expect("grant fixture message preview count access");
     let probes = sqlx::query(AssertSqlSafe(format!(
         "GRANT SELECT ON {db}.scheduled_tasks TO {reader_account}"
     )))
@@ -281,8 +304,8 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert!(!run("--verify").status.success());
     let apply = success(run("--apply"));
     assert!(apply.contains("member_xp_snapshots: 1001 rows imported and verified"));
-    assert!(apply.contains("1083 destination rows written"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 54);
+    assert!(apply.contains("1097 destination rows written"));
+    assert_eq!(count(&target, "noctis_etl_runs").await, 65);
     assert_log_excludes_values(&apply, &key);
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     assert_eq!(count(&target, "member_xp_details").await, 1);
@@ -485,7 +508,10 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
                        WHERE state->>'parent_id' = '301' AND NOT state ? 'permission_overwrites')
            AND EXISTS (SELECT 1 FROM logging_guild_state
                        WHERE state->>'verification_level' = '2' AND NOT state ? 'owner_id')"#,
-    ).fetch_one(&target).await.unwrap();
+    )
+    .fetch_one(&target)
+    .await
+    .unwrap();
     assert!(normalized_log_state);
     let archive_envelope: String =
         sqlx::query_scalar("SELECT content FROM noctis_unscoped_archive WHERE message_id = '880'")
@@ -503,7 +529,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     let repeat = success(run("--apply"));
     assert!(repeat.contains("0 destination rows written"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 108);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 130);
     success(run("--verify"));
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     let again: String = sqlx::query_scalar("SELECT token FROM webhook_registry")
@@ -677,6 +703,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     );
     assert_eq!(count(&target, "guild_roster_roles").await, 1);
 
+    assert_reference_reads(&store, &target, &guild_id).await;
     assert_global_account_access(&store, &crypto, &target).await;
     // The test operator deactivates the committed schedule so this probe also
     // exercises the independent GDPR seal.
@@ -730,6 +757,99 @@ async fn assert_xp_snapshot_handoff(store: &Storage, target: &PgPool, target_url
         .execute(target)
         .await
         .unwrap();
+}
+
+async fn assert_reference_reads(store: &Storage, target: &PgPool, guild_id: &str) {
+    let history = store
+        .list_noctis_poe2_meta_history("fixture-league")
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].total, 7);
+    assert_eq!(history[0].shares.as_ref().unwrap().0["fixture"], 52.125);
+    assert!(history[1].shares.is_none());
+    let groups = store.list_noctis_poe2_exclusions().await.unwrap();
+    assert_eq!(groups[0].patterns, ["+# to Sample A", "+# to Sample B"]);
+    let recipes = store.list_noctis_poe2_system_recipes().await.unwrap();
+    assert_eq!(recipes[0].recipe["steps"][0]["action"], "Sample action");
+    let build = store
+        .get_noctis_reconstructed_build("fixture-build")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        build
+            .build_min
+            .unwrap()
+            .starts_with(r#"{"author":"Fixture author","ascendancy":"fixture""#)
+    );
+    assert!(build.pob_export.is_none());
+    let games = store.list_noctis_community_games().await.unwrap();
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0].slug, "fixture-show");
+    assert_eq!(
+        store
+            .get_noctis_archive_backfill(guild_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .messages_archived,
+        42
+    );
+    assert_eq!(count(target, "message_backfill_status").await, 0);
+    assert_eq!(count(target, "noctis_guild_message_cache").await, 1);
+    let cms: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM cms_site_settings s WHERE s.guild_id = $1
+                       AND s.branding->>'portal_title' = 'Fixture portal'
+                       AND s.branding->'theme'->>'accent' = 'example')
+           AND EXISTS (SELECT 1 FROM cms_taxonomies c JOIN cms_taxonomies p
+                       ON c.guild_id = p.guild_id AND c.parent_id = p.legacy_id
+                       WHERE c.guild_id = $1 AND c.slug = 'fixture-child' AND p.slug = 'fixture-parent')",
+    ).bind(guild_id).fetch_one(target).await.unwrap();
+    assert!(cms);
+    let retention: bool = sqlx::query_scalar(
+        "SELECT expires_at - created_at = interval '7 days' FROM archived_messages WHERE message_id = '886'",
+    ).fetch_one(target).await.unwrap();
+    assert!(retention);
+
+    let export = store
+        .export_noctis_user_data(guild_id, "1111")
+        .await
+        .unwrap();
+    assert_eq!(export["archived_messages"].len(), 1);
+    assert_eq!(export["noctis_guild_message_cache"].len(), 1);
+    assert!(export["archived_messages"][0].get("content").is_none());
+    assert!(
+        export["noctis_guild_message_cache"][0]
+            .get("content_preview")
+            .is_none()
+    );
+    let denied = store
+        .export_noctis_user_data(guild_id, "1112")
+        .await
+        .unwrap();
+    assert!(denied["noctis_guild_message_cache"].is_empty());
+    assert!(denied["archived_messages"].is_empty());
+
+    sqlx::query("UPDATE noctis_guild_message_cache SET expires_at = NOW() - interval '1 second'")
+        .execute(target)
+        .await
+        .unwrap();
+    let expired = store
+        .export_noctis_user_data(guild_id, "1111")
+        .await
+        .unwrap();
+    assert!(expired["noctis_guild_message_cache"].is_empty());
+    assert_eq!(store.expire_noctis_message_previews().await.unwrap(), 1);
+    store.erase_guild_user_data(guild_id, "1111").await.unwrap();
+    assert_eq!(count(target, "archived_messages").await, 0);
+    let editor: Option<String> =
+        sqlx::query_scalar("SELECT updated_by_user_id FROM cms_site_settings")
+            .fetch_one(target)
+            .await
+            .unwrap();
+    assert!(editor.is_none());
+    assert_eq!(count(target, "noctis_unscoped_archive").await, 2);
 }
 
 async fn assert_global_account_access(store: &Storage, crypto: &CredentialCrypto, target: &PgPool) {

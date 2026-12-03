@@ -5,10 +5,13 @@ use sha2::{Digest as _, Sha256};
 use sqlx::{Row, mysql::MySqlRow};
 
 mod active;
+mod archive;
+mod cms;
 mod global;
 mod logging;
 mod network;
 mod poe2;
+mod reference;
 mod schedules;
 
 pub(crate) type Record = Map<String, Value>;
@@ -69,6 +72,9 @@ pub(crate) fn mappings() -> impl Iterator<Item = Dataset> {
         .chain([&schedules::DATASET])
         .chain(network::DATASETS)
         .chain(logging::DATASETS)
+        .chain(reference::DATASETS)
+        .chain(archive::DATASETS)
+        .chain(cms::DATASETS)
         .copied()
 }
 
@@ -372,8 +378,13 @@ pub(crate) struct DeferredSource {
 pub(crate) const DEFERRED_SOURCES: &[DeferredSource] = &[
     DeferredSource {
         table: "archived_messages",
-        count: "SELECT COUNT(*) FROM archived_messages WHERE guild_id IS NOT NULL",
-        reason: "guild archives still require a combined media and subject-attribution replay",
+        count: archive::COUNT_ARCHIVE_RESIDUAL,
+        reason: "guild replies and embeds still require subject-attributed replay",
+    },
+    DeferredSource {
+        table: "message_cache",
+        count: archive::COUNT_CACHE_RESIDUAL,
+        reason: "cached message preview lacks verified guild or author attribution",
     },
     DeferredSource {
         table: "scheduled_tasks",
@@ -476,6 +487,7 @@ impl Dataset {
             );
         }
         logging::project(self.source, &mut record)?;
+        reference::validate(self.target, row, &record)?;
         Ok(record)
     }
 

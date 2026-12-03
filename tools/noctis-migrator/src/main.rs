@@ -335,14 +335,14 @@ async fn setup_target(target: &mut PgConnection, mode: Mode) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("could not set PostgreSQL session timezone"))?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public._sqlx_migrations WHERE (version BETWEEN 70 AND 83 OR version = 85) AND success",
+        "SELECT count(*) FROM public._sqlx_migrations WHERE (version BETWEEN 70 AND 83 OR version BETWEEN 85 AND 86) AND success",
     )
     .fetch_one(&mut *target)
     .await
     .map_err(|_| anyhow::anyhow!("could not read PostgreSQL migration history"))?;
     ensure!(
-        count == 15,
-        "apply SQLx migrations 0070 through 0083 and 0085 before running ETL"
+        count == 16,
+        "apply SQLx migrations 0070 through 0083 and 0085 through 0086 before running ETL"
     );
     if mode == Mode::Apply {
         let sealed: bool = sqlx::query_scalar(

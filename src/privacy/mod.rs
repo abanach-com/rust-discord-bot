@@ -257,6 +257,14 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         ["updated_at"]
     ),
     noctis_dataset!(
+        "cms_site_settings",
+        "Portal branding editor metadata",
+        "cms",
+        [],
+        ["updated_by_user_id"],
+        ["updated_at"]
+    ),
+    noctis_dataset!(
         "archived_messages",
         "Archived messages",
         "archive",
@@ -268,6 +276,21 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
             "created_at",
             "edited_at",
             "deleted_at",
+            "expires_at"
+        ]
+    ),
+    noctis_dataset!(
+        "noctis_guild_message_cache",
+        "Archived message preview metadata",
+        "archive",
+        ["author_user_id"],
+        [],
+        [
+            "message_id",
+            "channel_id",
+            "created_at",
+            "edited_at",
+            "deleted",
             "expires_at"
         ]
     ),

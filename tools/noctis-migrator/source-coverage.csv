@@ -1,6 +1,6 @@
 MariaDB source,Disposition,PostgreSQL candidate,Mapping or unresolved requirement
 archived_attachments,deferred,archived_attachments,"Verify local asset inventory, retention and deletion of copied media."
-archived_messages,import,noctis_unscoped_archive,Imports retained unscoped messages. Guild archive rows remain a blocking residual.
+archived_messages,import,archived_messages / noctis_unscoped_archive,Imports retained plain guild messages and author-scoped unscoped messages. Guild replies and embeds block full replay.
 arpg_api_clients,deferred,arpg_api_clients,"Preserve only verified hashes and reconcile scopes, expiry and revocation."
 arpg_api_tokens,deferred,arpg_api_tokens,"Preserve only verified hashes and reconcile scopes, expiry and revocation."
 arpg_games,import,arpg_games,"Preserve slug, source ID, public settings and timestamps."
@@ -29,8 +29,8 @@ cms_menus,deferred,cms_menus,"Reconcile site scope, parent/revision keys and aut
 cms_post_revisions,deferred,cms_post_revisions,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
 cms_posts,deferred,cms_posts,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
 cms_posts_taxonomies,deferred,cms_posts_taxonomies,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
-cms_site_settings,deferred,cms_site_settings,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
-cms_taxonomies,deferred,cms_taxonomies,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
+cms_site_settings,import,cms_site_settings,Fields used by portal branding and remaining named presentation settings with editor attribution.
+cms_taxonomies,import,cms_taxonomies,Keep guild scope taxonomy relationships display names and ordering.
 command_cooldown_rules,deferred,command_policy_rules,Map host settings and policy actions explicitly and validate legacy authorization.
 command_cooldowns,deferred,command_policy_rules,Map host settings and policy actions explicitly and validate legacy authorization.
 command_permissions,deferred,command_policy_rules,Map host settings and policy actions explicitly and validate legacy authorization.
@@ -38,7 +38,7 @@ community_applications,deferred,community_applications,Map global game keys and 
 community_event_signups,deferred,community_event_signups,Map global game keys and guild context before importing dependent records.
 community_events,deferred,community_events,Map global game keys and guild context before importing dependent records.
 community_game_members,deferred,community_game_members,Map global game keys and guild context before importing dependent records.
-community_games,deferred,community_games,Map global game keys and guild context before importing dependent records.
+community_games,import,noctis_community_game_catalog,Keep source visibility and catalog identity. Discord bindings require a separate verified scope.
 community_member_profiles,deferred,community_member_profiles,Map global game keys and guild context before importing dependent records.
 community_squad_members,deferred,community_squad_members,Map global game keys and guild context before importing dependent records.
 community_squads,deferred,community_squads,Map global game keys and guild context before importing dependent records.
@@ -82,8 +82,8 @@ managed_roles,deferred,,"Review source fields, destination behavior, retention a
 member_links,deferred,game_account_links,Reconcile verification and account ownership for provider identities.
 member_xp,import,member_xp_details / member_progress,Preserve text and voice counters separately and project combined XP for Rust progression.
 member_xp_snapshots,import,member_xp_snapshots,Preserve daily counters and dates. Historical level is absent at source.
-message_backfill_status,deferred,message_backfill_status,"Review source fields, destination behavior, retention and subject attribution before mapping."
-message_cache,deferred,archived_messages,Reconcile overlaps with the archive and retention rules before carrying cached content.
+message_backfill_status,import,noctis_archive_backfill_runs,Preserve completed guild runs separately from active per-channel cursors.
+message_cache,import,noctis_guild_message_cache,Preserve attributed guild previews and their original TTL. Unattributed records block replay.
 moderation_cases,deferred,moderation_cases,Map event identity and privacy-safe retention to the destination runtime.
 modmail_messages,deferred,modmail_messages,"Preserve thread identity, message authorship, retention and erasure in the runtime model."
 modmail_settings,deferred,modmail_settings,"Preserve thread identity, message authorship, retention and erasure in the runtime model."
@@ -103,18 +103,18 @@ pob_storage_usage,import,noctis_global_pob_storage,Global usage counters and quo
 pob_user_files,deferred,pob_user_files,"Reconcile build/revision ownership, sharing and access scope with the PoB runtime and private storage."
 poe2_affix_tiers,import,noctis_poe2_affix_tiers,Preserve independent category and group tiers and source weights.
 poe2_affixes,import,poe2_affixes,Preserve signed value ranges and source classification in typed fields.
-poe2_build,deferred,poe2_build,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
-poe2_build_asset,deferred,poe2_build_asset,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_build,import,noctis_poe2_reconstructed_builds,Preserve public source keys and exact ordered build text plus source QA.
+poe2_build_asset,import,noctis_poe2_asset_observations,Version and ETag observations do not verify a local asset file.
 poe2_currencies,import,poe2_currencies,"Preserve real source config JSON and typed limits, prices and timestamp."
 poe2_economy_currency,import,noctis_poe2_economy_quotes,Preserve the league and external market key with native double values.
 poe2_economy_meta,import,poe2_economy_meta,"Preserve both currencies, conversion rates and source time."
 poe2_meta_build,import,poe2_meta_build,Link each ranking to its source league and preserve the typed ranking fields.
-poe2_meta_history,deferred,poe2_meta_history,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_meta_history,import,noctis_poe2_meta_history,Per-league ascendancy series with bounded typed percentages.
 poe2_meta_league,import,poe2_meta_league,Import the real league key and population metadata.
-poe2_mod_exclusions,deferred,poe2_mod_exclusions,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_mod_exclusions,import,noctis_poe2_exclusion_sets,Preserve anchored patterns as one set for resolution in a crafting category.
 poe2_mods,import,poe2_mods,Preserve typed reference fields and the legacy numeric identity.
 poe2_omens,import,poe2_omens,"Preserve source names, effects and affected currency in typed columns."
-poe2_recipes,deferred,poe2_recipes,Design column and identifier conversions for the PoE2 reference schema before enabling consumers.
+poe2_recipes,import,noctis_poe2_system_recipes,Validate typed system recipe steps. Private ownership blocks replay.
 poe2_trade_stats,import,poe2_trade_stats,Preserve the source text key. Keep a deterministic numeric surrogate for the reference reader.
 poe_build_snapshots,deferred,poe_build_snapshots,"Validate game/league namespace and reconcile reference IDs, ownership and price types."
 poe_builds,deferred,poe_builds,"Validate game/league namespace and reconcile reference IDs, ownership and price types."

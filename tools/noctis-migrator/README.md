@@ -1,15 +1,15 @@
 # Noctis migrator
 
-This ETL slice defines 54 direct MariaDB-to-PostgreSQL projections.
+This ETL slice defines 65 direct projections from 64 MariaDB sources.
 The [source coverage matrix](source-coverage.csv) lists every base table
 from the deployed MariaDB catalog observed on 2026-12-02 and identifies
 the destination or outstanding mapping. Read-only catalog and aggregate
 checks found 162 InnoDB tables, including 84 containing rows. Of those,
-51 have complete data mappings, one supplies 10 recurring schedule records,
-one is partially mapped (the author-scoped archive), three are explicitly
-excluded, and 28 have fully deferred data. The guild-scoped archive rows
-also block apply. A staged schedule has no runtime effect. Empty deferred
-tables are checked again at runtime.
+61 have complete data mappings, one supplies 10 recurring schedule records,
+one is partially mapped (the author-scoped and plain guild archive), three
+are explicitly excluded, and 18 have fully deferred data. Guild messages
+with replies or embeds still block apply. A staged schedule has no runtime
+effect. Empty deferred tables are checked again at runtime.
 
 The local source snapshot declares 84 table names across its schema and
 migrations. Of those, 83 exist on the deployed schema and
@@ -36,8 +36,11 @@ the import gate.
 | Network monitors, sources and items | `arpg_network_monitors`, typed history and M-05 monitor tables | Preserve independent monitor scope, compare legacy binary SHA-256 identities, derive supported Steam cursors and seed seen keys across all historical delivery states. |
 | Logging snapshots | `logging_*_state` | Preserve the normalized fields read by M-05 change comparisons, including canonical permission masks and sorted role IDs. |
 | Unscoped archive messages | `noctis_unscoped_archive` | Author-only export and deletion with original retention and account-bound encryption. Guild archive rows remain deferred. |
+| PoE2 historical data | `noctis_poe2_*` | Preserve league-level ascendancy percentages, anchored exclusion sets, system recipes, ordered public builds and asset observations. Assets still require file verification. |
+| Portal branding, taxonomies and game catalog | Typed CMS and catalog tables | Preserve scoped parent relationships, editor attribution and original public visibility. The global catalog contains no active role or channel binding. |
+| Guild message preview and completed backfill | `noctis_guild_message_cache`, `noctis_archive_backfill_runs` | Retain attributed previews within their original deadline. Guild-wide completion history never enters the live per-channel queue. |
 
-PostgreSQL migrations 0078–0083 and 0085 preserve source metadata and nullability
+PostgreSQL migrations 0078–0083 and 0085–0086 preserve source metadata and nullability
 while retaining the checksums of migrations 0070–0077. Imported guild
 prefix metadata does not enable command routing. Enabling M-02 routing
 requires a reviewed mapping of legacy enablement into the existing
@@ -114,9 +117,19 @@ this projection. Wire `Storage::expire_noctis_unscoped_archive`
 into the retention worker before activation. Export always filters expired
 rows even before physical cleanup.
 
+Plain guild archive rows go to the guild-scoped archive table using the
+same source deadline. A row is plain when neither reply field is present
+and its embed list is empty or absent. Everything outside that projection
+blocks apply. Message previews use `message_cache_days` from the same
+source retention task. Guild export returns metadata within the subject
+and expiry predicates. Call `Storage::expire_noctis_message_previews`
+from retention supervision. Preserve NULL expiry for Noctis policies
+without a time-based cutoff. Live archive consumers must treat that value
+as live until policy or an authorized deletion removes the record.
+
 ## Run locally
 
-Apply the application's SQLx migrations through 0083 plus 0085 to an isolated
+Apply the application's SQLx migrations through 0083 plus 0085–0086 to an isolated
 PostgreSQL database first. Set these environment variables for the CLI
 process.
 
@@ -174,9 +187,9 @@ cargo test --locked --manifest-path tools/noctis-migrator/Cargo.toml -- --includ
 ```
 
 In the MariaDB 11.8.10 and PostgreSQL 18.6 rehearsal, the first application
-wrote 1,083 rows across 54 direct projections and three M-05 tables. The second application wrote zero
+wrote 1,097 rows across 65 direct projections and three M-05 tables. The second application wrote zero
 destination rows and retained the webhook and PoB ciphertext. Verification
-matched counts and checksums for all 54 projections and checked the three M-05 tables and rejected a
+matched counts and checksums for all 65 projections and checked the three M-05 tables and rejected a
 deliberately modified target row. The fixture checks private and public
 PoB access, wrong-key rejection, global export and erasure after leaving
 all guilds, and durable import sealing. Ten recurring rows are staged.

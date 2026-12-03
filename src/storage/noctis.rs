@@ -112,7 +112,12 @@ impl Storage {
                     let columns = rule.export_fields.join(", ");
                     let subjects =
                         subject_predicate(rule.delete_fields.iter().chain(rule.clear_fields));
-                    let filter = rule.filter;
+                    let filter = match table {
+                        "archived_messages" | "noctis_guild_message_cache" => {
+                            "(expires_at IS NULL OR expires_at > NOW())"
+                        }
+                        _ => rule.filter,
+                    };
                     let sql = format!(
                         "SELECT to_jsonb(projected) FROM (
                              SELECT {columns} FROM {table}
