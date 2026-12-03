@@ -17,6 +17,10 @@ use serde::de::DeserializeOwned;
 use tokio::sync::Mutex;
 use url::Url;
 
+#[path = "poe_market.rs"]
+pub mod market;
+#[path = "gaming_hub_routes.rs"]
+pub mod member_routes;
 #[path = "../../pob/mod.rs"]
 pub mod pob;
 #[path = "../../poe2/mod.rs"]
@@ -112,30 +116,7 @@ impl PriceSnapshot {
         if query.is_empty() || query.len() > 120 {
             return None;
         }
-        let alias = match query.as_str() {
-            "divine" | "div" | "d" => "divine orb",
-            "exalt" | "exalted" | "ex" | "e" => "exalted orb",
-            "chaos" | "c" => "chaos orb",
-            "mirror" | "mirrors" => "mirror of kalandra",
-            "vaal" => "vaal orb",
-            "annul" | "annulment" => "orb of annulment",
-            "alch" | "alchemy" => "orb of alchemy",
-            "alt" | "alteration" => "orb of alteration",
-            "aug" => "orb of augmentation",
-            "transmute" | "transmutation" => "orb of transmutation",
-            "chrom" | "chromatic" => "chromatic orb",
-            "fuse" | "fusing" => "orb of fusing",
-            "jew" | "jeweller" | "jewellers" => "jeweller's orb",
-            "regal" => "regal orb",
-            "scour" | "scouring" => "orb of scouring",
-            "blessed" => "blessed orb",
-            "chance" => "orb of chance",
-            "gcp" => "gemcutter's prism",
-            "ancient" => "ancient orb",
-            "eternal" => "eternal orb",
-            "hinekora" => "hinekora's lock",
-            _ => query.as_str(),
-        };
+        let alias = currency_alias(&query);
         self.prices
             .get(alias)
             .or_else(|| self.prices.get(&query))
@@ -146,6 +127,33 @@ impl PriceSnapshot {
                     .min_by_key(|(name, _)| (name.len(), *name))
                     .map(|(_, quote)| quote)
             })
+    }
+}
+
+fn currency_alias(query: &str) -> &str {
+    match query {
+        "divine" | "div" | "d" => "divine orb",
+        "exalt" | "exalted" | "ex" | "e" => "exalted orb",
+        "chaos" | "c" => "chaos orb",
+        "mirror" | "mirrors" => "mirror of kalandra",
+        "vaal" => "vaal orb",
+        "annul" | "annulment" => "orb of annulment",
+        "alch" | "alchemy" => "orb of alchemy",
+        "alt" | "alteration" => "orb of alteration",
+        "aug" => "orb of augmentation",
+        "transmute" | "transmutation" => "orb of transmutation",
+        "chrom" | "chromatic" => "chromatic orb",
+        "fuse" | "fusing" => "orb of fusing",
+        "jew" | "jeweller" | "jewellers" => "jeweller's orb",
+        "regal" => "regal orb",
+        "scour" | "scouring" => "orb of scouring",
+        "blessed" => "blessed orb",
+        "chance" => "orb of chance",
+        "gcp" => "gemcutter's prism",
+        "ancient" => "ancient orb",
+        "eternal" => "eternal orb",
+        "hinekora" => "hinekora's lock",
+        _ => query,
     }
 }
 
@@ -464,6 +472,7 @@ async fn refresh<T>(
         }
         Ok(None) => {
             let cached = slot.cached.as_mut().ok_or(EconomyError::InvalidData)?;
+            cached.observed_at = Timestamp::now();
             cached.validated_at = Instant::now();
         }
         Err(error) => {
@@ -769,13 +778,22 @@ struct QuoteResponse<'a> {
 
 /// Public economy reads share the same bounded provider used by the Discord adapter.
 pub fn economy_routes<S: Clone + Send + Sync + 'static>() -> axum::Router<S> {
-    axum::Router::new().route(
-        "/api/gaming-hub/prices/{version}",
-        axum::routing::get(price_endpoint),
-    )
+    economy_routes_with(shared_poe_economy().ok().cloned())
+}
+
+fn economy_routes_with<S: Clone + Send + Sync + 'static>(
+    economy: Option<Arc<PoeEconomy>>,
+) -> axum::Router<S> {
+    axum::Router::new()
+        .route(
+            "/api/gaming-hub/prices/{version}",
+            axum::routing::get(price_endpoint),
+        )
+        .layer(axum::Extension(economy))
 }
 
 async fn price_endpoint(
+    axum::Extension(economy): axum::Extension<Option<Arc<PoeEconomy>>>,
     axum::extract::Path(version): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<QuoteQuery>,
 ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, &'static str)> {
@@ -792,8 +810,7 @@ async fn price_endpoint(
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid league or item"));
     }
-    let economy = global_poe_economy()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Economy unavailable"))?;
+    let economy = economy.ok_or((StatusCode::SERVICE_UNAVAILABLE, "Economy unavailable"))?;
     let data = economy
         .prices(
             game,
@@ -843,6 +860,14 @@ pub enum MemberLinkProvider {
 }
 
 impl MemberLinkProvider {
+    pub(crate) fn from_provider(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "poe_account" => Some(Self::PoeAccount),
+            "poe_ninja" => Some(Self::PoeNinja),
+            _ => None,
+        }
+    }
+
     pub fn provider(self) -> &'static str {
         match self {
             Self::PoeAccount => "poe_account",
@@ -906,24 +931,9 @@ impl MemberLinkProvider {
         value: &str,
     ) -> anyhow::Result<MemberProfile> {
         let profile = self.profile(value).map_err(anyhow::Error::msg)?;
-        // Use the existing identity store. Manual profile claims cannot assign a synced role.
         let (guild, user) = actor.ids();
-        if let Some(existing) = storage
-            .get_linked_account(guild, user, self.provider())
-            .await?
-        {
-            anyhow::ensure!(
-                existing.synced_role_id.is_none()
-                    && existing.attributes.get("self_reported")
-                        == Some(&serde_json::Value::Bool(true))
-                    && existing.provider_subject == profile.subject,
-                "This provider already has a linked profile; unlink it first"
-            );
-            return Ok(profile);
-        }
-
-        storage
-            .link_account(crate::storage::LinkedAccount {
+        let saved = storage
+            .save_self_reported_account(crate::storage::LinkedAccount {
                 id: uuid::Uuid::new_v4(),
                 guild_id: guild.to_owned(),
                 discord_user_id: user.to_owned(),
@@ -934,7 +944,19 @@ impl MemberLinkProvider {
                 synced_role_id: None,
             })
             .await?;
+        anyhow::ensure!(saved, crate::storage::LinkedAccountConflict::Protected);
         Ok(profile)
+    }
+
+    pub async fn remove(
+        self,
+        storage: &crate::storage::Storage,
+        actor: pob::GuildMember<'_>,
+    ) -> anyhow::Result<bool> {
+        let (guild, user) = actor.ids();
+        storage
+            .remove_self_reported_account(guild, user, self.provider())
+            .await
     }
 
     pub async fn show(
@@ -946,9 +968,7 @@ impl MemberLinkProvider {
         storage
             .get_linked_account(guild, user, self.provider())
             .await?
-            .filter(|link| {
-                link.attributes.get("self_reported") == Some(&serde_json::Value::Bool(true))
-            })
+            .filter(crate::storage::LinkedAccount::is_self_reported)
             .map(|link| {
                 self.profile(&link.provider_subject)
                     .map_err(anyhow::Error::msg)
@@ -1280,6 +1300,86 @@ impl ProviderAdapter for GamingHubAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn price_routes_use_separate_cached_markets_offline() {
+        let economy = Arc::new(PoeEconomy::new().unwrap());
+        for (game, league, price, counter) in [
+            (PoeGame::Poe1, "Fixture One", 100.0, "Chaos Orb"),
+            (PoeGame::Poe2, "Fixture Two", 140.0, "Exalted Orb"),
+        ] {
+            let mut state = economy.state(game).lock().await;
+            state.leagues.cached = Some(CachedEconomy {
+                value: Arc::new(vec![EconomyLeague {
+                    id: league.into(),
+                    name: league.into(),
+                }]),
+                observed_at: Timestamp::now(),
+                validated_at: Instant::now(),
+                etag: None,
+            });
+            state
+                .snapshots
+                .entry((league.into(), EconomyCategory::Currency))
+                .or_default()
+                .cached = Some(CachedEconomy {
+                value: Arc::new(PriceSnapshot {
+                    game,
+                    league: league.into(),
+                    category: EconomyCategory::Currency,
+                    prices: BTreeMap::from([(
+                        "divine orb".into(),
+                        CurrencyQuote {
+                            name: "Divine Orb".into(),
+                            chaos: price,
+                            change: Some(TrendChange {
+                                percent: 5.0,
+                                counter_currency: counter.into(),
+                            }),
+                        },
+                    )]),
+                }),
+                observed_at: Timestamp::now(),
+                validated_at: Instant::now(),
+                etag: None,
+            });
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!(
+            "http://{}/api/gaming-hub/prices",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, economy_routes_with::<()>(Some(economy)))
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (game, price, counter) in [("poe1", 100.0, "Chaos Orb"), ("poe2", 140.0, "Exalted Orb")]
+        {
+            let body: serde_json::Value = client
+                .get(format!("{base}/{game}?item=div"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(body["quotes"][0]["chaos"], price);
+            assert_eq!(body["quotes"][0]["change"]["counter_currency"], counter);
+        }
+        let wrong = client
+            .get(format!("{base}/poe1"))
+            .query(&[("league", "Fixture Two")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), reqwest::StatusCode::NOT_FOUND);
+        server.abort();
+    }
 
     #[test]
     fn test_poe_catalog_initial_state_is_unavailable_and_no_settlers_of_kalguur() {
