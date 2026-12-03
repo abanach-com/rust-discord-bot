@@ -148,8 +148,12 @@ PostgreSQL target initialized by the reviewed SQLx migrations.
    pair. Abort if the source changed after it was fenced.
 3. Build a fresh target from the final copy. An upsert into a previous
    target can retain rows already deleted from the source. Run the
-   reviewed importer and verify the full scope and checksums. Defer the
-   handover while any required dataset or scheduled task is blocked.
+   reviewed importer and verify the full scope and checksums. Record its
+   counts of unresolved replies and unverified embeds in the private handover
+   log. Those counts describe source material outside the target checksum.
+   Reconcile them against the [archive handoff](../tools/noctis-migrator/ACTIVE-HANDOFF.md#archive-coverage-against-the-reviewed-source-snapshot).
+   Defer the handover while required content, a dataset or a scheduled task
+   remains unaccounted for.
 4. Stop ETL and fence its login. Replay journal entries after the
    verified watermark against the candidate database and media. Apply
    each erasure by its verified owner and scope. Verify pending requests,
@@ -163,7 +167,9 @@ Its downloader writes the response body and records whether the file was
 stored. The database length and the archived length can therefore differ.
 The byte count and SHA-256 of the archived file verify the payload copied
 during migration. Keep the declared size as separate source metadata.
-Resolve differences under the reviewed import policy before acceptance.
+Record a difference from the declared size when the actual length and hash
+match the frozen manifest. A missing expected file, missing manifest entry,
+or mismatch with the manifest blocks acceptance.
 A matching manifest establishes that the copy matches the source archive.
 Upstream payload provenance requires separate evidence.
 
