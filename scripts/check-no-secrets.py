@@ -326,6 +326,8 @@ def scan_text(text: str, path: str) -> set[str]:
            for m in DATABASE_URL.finditer(text)):
         findings.add("Database URL with hardcoded password")
     if any(int(m[0]) <= 2**64 - 1 and not SYNTHETIC_ID.fullmatch(m[0])
+           and not (int(m[0]) == 2**63 - 1
+                    and re.search(r"\bLEAST\([^()\n]*,\s*$", text[max(0, m.start() - 150):m.start()], re.I))
            and int(m[0]) not in ID_FIXTURES.get(path, ())
            for m in SNOWFLAKE.finditer(text)):
         findings.add("Possible production Discord ID")

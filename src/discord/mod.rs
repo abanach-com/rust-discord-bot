@@ -3,6 +3,8 @@ pub mod birthdays;
 pub(crate) mod commands;
 pub mod companion;
 pub mod components;
+mod custom_commands;
+mod daily_blessing;
 pub mod delete_queue;
 mod prefix;
 pub use delete_queue::{DeleteCoordinator, DeleteOutcome, DeleteRequest, run_delete_queue_janitor};
@@ -18,6 +20,9 @@ mod modmail;
 pub use handler::Handler;
 pub mod moderation_cases;
 pub mod music;
+pub(crate) mod noctis_community;
+mod noctis_xp;
+mod probot_log;
 pub mod progression;
 pub mod quotes;
 pub mod reaction_roles;
@@ -26,6 +31,7 @@ pub mod starboard;
 pub mod sticky;
 pub use sticky::{StickyCoordinator, StickyRefresh};
 pub mod tags;
+mod tempvoice;
 pub mod tickets;
 
 /// Validates whether a Discord channel type can accept direct text message creation.
@@ -87,7 +93,9 @@ pub async fn run_with_shutdown(
         | GatewayIntents::GUILD_VOICE_STATES
         | GatewayIntents::MESSAGE_CONTENT;
 
-    let handler = handler::Handler::new(state.clone());
+    let noctis = noctis_community::migration_pool(&state.storage).await?;
+    let (noctis_shutdown, noctis_rx) = tokio::sync::watch::channel(false);
+    let handler = handler::Handler::new(state.clone()).with_noctis(noctis, noctis_rx);
     let mut client = Client::builder(&state.config.discord_token, intents)
         .application_id(ApplicationId::new(state.config.discord_application_id))
         .event_handler(handler)
@@ -112,6 +120,7 @@ pub async fn run_with_shutdown(
     });
 
     let client_result = client.start_autosharded().await;
+    let _ = noctis_shutdown.send(true);
     scheduler_worker.abort();
     giveaway_worker.abort();
     client_result?;
