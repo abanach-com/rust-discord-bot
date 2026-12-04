@@ -139,6 +139,8 @@ database records outside the static inventory.
 | `ping` | `!ping`, `/ping` · `core/ping` | The bundled core callback replies on both surfaces. |
 | `echo`, `whoami` | `!echo`, `!whoami`, `/legacy echo`, `/legacy whoami` · `noctis_compat/echo`, `noctis_compat/whoami` | The reply disables mentions. The identity reply is private and uses host-supplied Discord IDs. |
 | `remindme` | `!remindme <seconds> <message>`, `/remind` · `scheduler/remind` | Both return the scheduler create action. RustyBot enforces its reminder bounds and mention preferences. |
+| `deposit`, `withdraw` | `!deposit <amount or all>`, `!withdraw <amount or all>`, `/bank deposit` or `/bank withdraw` · `progression/bank` | Move coins between the caller's wallet and bank in the invoking guild. The existing PostgreSQL transaction saves both balances and appends the ledger. |
+| `reptop` | `!reptop`, `/leaderboard metric:reputation` · `progression/leaderboard` | Read the current guild's reputation ranking with the default limit of ten. Both use the same ordering and send a private reply. |
 | `ticket`, `claim`, `close` | Legacy spelling and `/ticket open`, `/ticket claim`, `/ticket close` · `tickets/ticket` | Use the native ticket configuration, private channel and support guards. Free-form legacy subjects also supply the required description. Close follows the RustyBot archive policy. Merge legacy policy rows deliberately because the existing ticket policy resource covers all its subcommands. |
 | `wts`, `wtb` | `!wts <item> \| <price>`, `!wtb <item> \| <price>`, `/poe wts or wtb` · `poe_economy/poe_wts`, `poe_economy/poe_wtb` | Both validate text and dispatch the same mention-disabled action. The configured destination must be usable by the actor and the application in the current guild. Empty destination uses the current channel. Existing explicit-game prefix syntax remains supported. |
 | `price`, `trend`, `league` | Legacy spelling with optional leading `poe1` or `poe2`, `/poe price, trend or league` · `poe_economy/poe_price`, `poe_economy/poe_trend`, `poe_economy/poe_league` | The host reads only from the fixed M-04 provider. `default_game` and `league_poe1` or `league_poe2` select the market. An unset league uses the provider catalog. The current snapshot is bounded. The trend labels its counter currency. Durable history, dated league descriptions, countdown and item-level search require M-04. |
@@ -157,6 +159,34 @@ an opt-in. Translate legacy command policy keys to the canonical resources
 above before enabling the bridge for an imported guild. Interactive action
 rules use the same verified channel, thread-parent, voice and role context
 as command rules. The policy key for market and planner reads is `poe_read`.
+
+The [source-based community notes](../scripts/community/NOCTIS_M05.md#source-based-parity)
+identify the bank and reputation operations. The audited notes and
+[M-05 task](../tasks/M-05-tempvoice-probot-blessing-arpg.md) support the
+`reptop` ranking. Legacy argument spellings, omitted-amount behavior, exact
+replies, and the behavior of `tophelpers` and `ranking` still need the legacy
+handlers. The compatibility prefix accepts decimal integers from 1 to
+1,000,000,000,000 or the explicit, case-insensitive word `all`. A missing
+amount is rejected. The existing slash command moves the full available
+balance when the amount option is omitted.
+
+Bank moves require the enabled Progression module, PostgreSQL and
+`NOCTIS_COMMUNITY_ENABLED=true` within the configured development guild scope
+when one is set. The prefix also requires the guild's opted-in prefix bridge
+and normal channel access. MemoryStore reports that bank storage is
+unavailable through both entry points and leaves the wallet intact. The
+[importer mapping](../tools/noctis-migrator/src/datasets.rs) projects legacy
+wallet and reputation totals into `member_progress`. Its
+[`economy_wallets` mapping](../tools/noctis-migrator/src/datasets/active.rs)
+projects bank balances into `economy_bank_balances`. The current import
+mapping leaves legacy `economy_transactions` history unresolved. Bank moves
+consume those projected balances and preserve existing ledger rows.
+
+The host suppresses a replay of a bank action with the same guild and Discord
+event ID in the running process for ten minutes. A fresh message or
+interaction is a new request. Discord also rejects a second initial
+acknowledgement of the same slash interaction. The in-process replay guard
+does not provide persistence across restart or coordination across workers.
 
 #### Source inventory by package
 
