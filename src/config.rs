@@ -90,17 +90,29 @@ impl fmt::Debug for Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let discord_application_id: u64 = required("DISCORD_APPLICATION_ID")?
-            .parse()
-            .context("DISCORD_APPLICATION_ID must be an unsigned integer")?;
+        Self::from_env_with_dashboard(true)
+    }
 
-        let discord_client_id =
-            env::var("DISCORD_CLIENT_ID").unwrap_or_else(|_| discord_application_id.to_string());
+    pub fn from_env_for_bot() -> Result<Self> {
+        Self::from_env_with_dashboard(false)
+    }
 
-        let dashboard_bind = env::var("DASHBOARD_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:8080".to_owned())
-            .parse()
-            .context("DASHBOARD_BIND must be in host:port format")?;
+    fn from_env_with_dashboard(dashboard_enabled: bool) -> Result<Self> {
+        let offline_mode = env_bool("OFFLINE_MODE", false)?;
+        let offline_bot_only = offline_mode && !dashboard_enabled;
+        let discord_application_id: u64 = if offline_bot_only {
+            optional_parse("DISCORD_APPLICATION_ID")?.unwrap_or(1)
+        } else {
+            required("DISCORD_APPLICATION_ID")?
+                .parse()
+                .context("DISCORD_APPLICATION_ID must be an unsigned integer")?
+        };
+        if !dashboard_enabled {
+            anyhow::ensure!(
+                discord_application_id != 0,
+                "DISCORD_APPLICATION_ID must be nonzero"
+            );
+        }
 
         let music_allowed_hosts = env::var("MUSIC_ALLOWED_HOSTS")
             .unwrap_or_else(|_| {
@@ -121,23 +133,26 @@ impl Config {
             .map(str::to_ascii_lowercase)
             .collect();
 
-        let config = Self {
-            discord_token: required("DISCORD_TOKEN")?,
+        let mut config = Self {
+            // Offline bot-only startup never passes an inherited live token to a worker.
+            discord_token: if offline_bot_only {
+                "offline".to_owned()
+            } else {
+                required("DISCORD_TOKEN")?
+            },
             discord_application_id,
-            discord_client_id,
-            discord_client_secret: required("DISCORD_CLIENT_SECRET")?,
-            discord_oauth_redirect_url: env::var("DISCORD_OAUTH_REDIRECT_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:8080/auth/discord/callback".to_owned()),
+            discord_client_id: String::new(),
+            discord_client_secret: String::new(),
+            discord_oauth_redirect_url: String::new(),
             discord_dev_guild_id: optional_parse("DISCORD_DEV_GUILD_ID")?,
-            dashboard_bind,
-            dashboard_public_url: env::var("DASHBOARD_PUBLIC_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned()),
+            dashboard_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            dashboard_public_url: String::new(),
             database_url: optional_non_empty("DATABASE_URL"),
             scripts_dir: env::var("SCRIPTS_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("scripts")),
-            session_cookie_secure: env_bool("SESSION_COOKIE_SECURE", false)?,
-            session_ttl_seconds: env_parse("SESSION_TTL_SECONDS", 604_800_i64)?,
+            session_cookie_secure: false,
+            session_ttl_seconds: 604_800,
             lua_memory_limit_bytes: env_parse("LUA_MEMORY_LIMIT_BYTES", 8 * 1024 * 1024_usize)?,
             lua_instruction_limit: env_parse("LUA_INSTRUCTION_LIMIT", 500_000_i64)?,
             lua_hook_granularity: env_parse("LUA_HOOK_GRANULARITY", 1_000_u32)?,
@@ -145,14 +160,8 @@ impl Config {
             lua_max_per_guild: env_parse("LUA_MAX_PER_GUILD", 8_usize)?,
             lua_command_timeout_ms: env_parse("LUA_COMMAND_TIMEOUT_MS", 3_000_u64)?,
             music_allowed_hosts,
-            trusted_proxies: env::var("TRUSTED_PROXIES")
-                .unwrap_or_else(|_| "127.0.0.1,::1".to_owned())
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .filter_map(|value| value.parse::<std::net::IpAddr>().ok())
-                .collect(),
-            offline_mode: env_bool("OFFLINE_MODE", false)?,
+            trusted_proxies: HashSet::new(),
+            offline_mode,
             discord_api_base_url: env::var("DISCORD_API_BASE_URL")
                 .unwrap_or_else(|_| "https://discord.com/api/v10".to_owned()),
             transcript_encryption_key: optional_non_empty("TRANSCRIPT_ENCRYPTION_KEY"),
@@ -165,18 +174,38 @@ impl Config {
                 .unwrap_or_else(|_| "v1".to_owned()),
             integration_credential_keyring: optional_non_empty("INTEGRATION_CREDENTIAL_KEYRING"),
             integration_credentials_disabled: env_bool("INTEGRATION_CREDENTIALS_DISABLED", false)?,
-            metrics_token: optional_non_empty("METRICS_TOKEN"),
-            metrics_allowed_ips: env::var("METRICS_ALLOWED_IPS")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .filter_map(|value| value.parse::<std::net::IpAddr>().ok())
-                .collect(),
+            metrics_token: None,
+            metrics_allowed_ips: HashSet::new(),
         };
 
+        if dashboard_enabled {
+            config.read_dashboard_env()?;
+        }
         config.validate()?;
         Ok(config)
+    }
+
+    fn read_dashboard_env(&mut self) -> Result<()> {
+        self.discord_client_id = env::var("DISCORD_CLIENT_ID")
+            .unwrap_or_else(|_| self.discord_application_id.to_string());
+        self.discord_client_secret = required("DISCORD_CLIENT_SECRET")?;
+        self.discord_oauth_redirect_url = env::var("DISCORD_OAUTH_REDIRECT_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8080/auth/discord/callback".to_owned());
+        self.dashboard_bind = env::var("DASHBOARD_BIND")
+            .unwrap_or_else(|_| "0.0.0.0:8080".to_owned())
+            .parse()
+            .context("DASHBOARD_BIND must be in host:port format")?;
+        self.dashboard_public_url =
+            env::var("DASHBOARD_PUBLIC_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned());
+        self.session_cookie_secure = env_bool("SESSION_COOKIE_SECURE", false)?;
+        self.session_ttl_seconds = env_parse("SESSION_TTL_SECONDS", self.session_ttl_seconds)?;
+        self.trusted_proxies = parse_ip_addresses(
+            &env::var("TRUSTED_PROXIES").unwrap_or_else(|_| "127.0.0.1,::1".to_owned()),
+        );
+        self.metrics_token = optional_non_empty("METRICS_TOKEN");
+        self.metrics_allowed_ips =
+            parse_ip_addresses(&env::var("METRICS_ALLOWED_IPS").unwrap_or_default());
+        Ok(())
     }
 
     pub fn is_offline_mode(&self) -> bool {
@@ -220,6 +249,13 @@ impl Config {
 
         Ok(())
     }
+}
+
+fn parse_ip_addresses(values: &str) -> HashSet<std::net::IpAddr> {
+    values
+        .split(',')
+        .filter_map(|value| value.trim().parse().ok())
+        .collect()
 }
 
 fn required(name: &str) -> Result<String> {

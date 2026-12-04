@@ -12,7 +12,7 @@ use serenity::all::{
     Context, EventHandler, GatewayIntents, GuildCreateEvent, HttpBuilder, Interaction, Message,
     Permissions, Ready,
 };
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 
 use crate::{AppState, config::Config, discord::Handler};
 
@@ -63,6 +63,7 @@ pub(super) struct Discord {
     pub(super) application: Arc<Mutex<Value>>,
     pub(super) interaction_messages: Arc<Mutex<Vec<Value>>>,
     acknowledgements: Arc<Mutex<HashSet<String>>>,
+    ping_after_registration: Option<Arc<Notify>>,
 }
 
 async fn rest(
@@ -83,6 +84,17 @@ async fn rest(
         (Method::GET, "/guilds/120") => guild(OTHER_GUILD, OTHER_CHANNEL),
         (Method::GET, "/channels/210") => channel(GUILD, CHANNEL),
         (Method::GET, "/channels/220") => channel(OTHER_GUILD, OTHER_CHANNEL),
+        (Method::PUT, "/applications/310/commands") => {
+            let definitions: Vec<Value> = serde_json::from_slice(&body).unwrap();
+            if let Some(registered) = &discord.ping_after_registration
+                && definitions
+                    .iter()
+                    .any(|definition| definition["name"] == "ping")
+            {
+                registered.notify_one();
+            }
+            json!([])
+        }
         (Method::GET, member) if member.starts_with("/guilds/") && member.contains("/members/") => {
             let id = member.rsplit('/').next().unwrap();
             assert!([BOT, APP_OWNER, GUILD_OWNER].contains(&id));
@@ -141,7 +153,7 @@ async fn rest(
     Json(payload).into_response()
 }
 
-async fn gateway(ws: WebSocketUpgrade) -> Response {
+async fn gateway(State(discord): State<Discord>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(|mut socket| async move {
         socket
             .send(SocketMessage::Text(
@@ -171,6 +183,19 @@ async fn gateway(ws: WebSocketUpgrade) -> Response {
                     .await
                     .unwrap();
                 break;
+            }
+        }
+        if let Some(registered) = &discord.ping_after_registration {
+            registered.notified().await;
+            for event in [
+                json!({"op": 0, "s": 2, "t": "GUILD_CREATE", "d": guild(GUILD, CHANNEL)}),
+                json!({"op": 0, "s": 3, "t": "INTERACTION_CREATE",
+                    "d": interaction_payload("610", GUILD, "ping", None, vec![])}),
+            ] {
+                socket
+                    .send(SocketMessage::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
             }
         }
         while let Some(Ok(_)) = socket.recv().await {}
@@ -234,14 +259,17 @@ pub(super) struct Gateway {
     server: tokio::task::JoinHandle<()>,
 }
 
-impl Gateway {
-    pub(super) async fn start() -> Self {
+impl Discord {
+    pub(super) async fn start(
+        ping_after_registration: bool,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let discord = Discord {
             address: listener.local_addr().unwrap(),
             direct_messages: Default::default(),
             interaction_messages: Default::default(),
             acknowledgements: Default::default(),
+            ping_after_registration: ping_after_registration.then(|| Arc::new(Notify::new())),
             application: Arc::new(Mutex::new(json!({
                 "id": BOT, "name": "Fixture", "description": "", "bot_public": false,
                 "bot_require_code_grant": false, "verify_key": "", "owner": user(APP_OWNER)
@@ -252,13 +280,23 @@ impl Gateway {
             .fallback(rest)
             .with_state(discord.clone());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let http = HttpBuilder::new("mock-token")
-            .proxy(format!("http://{}", discord.address))
+        (discord, server)
+    }
+
+    pub(super) fn http(&self) -> serenity::all::Http {
+        HttpBuilder::new("mock-token")
+            .proxy(format!("http://{}", self.address))
             .ratelimiter_disabled(true)
-            .build();
+            .build()
+    }
+}
+
+impl Gateway {
+    pub(super) async fn start() -> Self {
+        let (discord, server) = Discord::start(false).await;
         let (ready_tx, ready_rx) = oneshot::channel();
         let mut client =
-            serenity::client::ClientBuilder::new_with_http(http, GatewayIntents::all())
+            serenity::client::ClientBuilder::new_with_http(discord.http(), GatewayIntents::all())
                 .event_handler(CaptureContext(Mutex::new(Some(ready_tx))))
                 .await
                 .unwrap();
@@ -315,6 +353,16 @@ pub(super) fn interaction(
     leaf: Option<&str>,
     options: Vec<Value>,
 ) -> Interaction {
+    serde_json::from_value(interaction_payload(id, guild_id, root, leaf, options)).unwrap()
+}
+
+fn interaction_payload(
+    id: &str,
+    guild_id: &str,
+    root: &str,
+    leaf: Option<&str>,
+    options: Vec<Value>,
+) -> Value {
     let options = match leaf {
         Some(leaf) => vec![json!({"type": 1, "name": leaf, "options": options})],
         None => options,
@@ -322,15 +370,14 @@ pub(super) fn interaction(
     let permissions = (Permissions::VIEW_CHANNEL | Permissions::USE_APPLICATION_COMMANDS)
         .bits()
         .to_string();
-    serde_json::from_value(json!({
+    json!({
         "type": 2, "id": id, "application_id": BOT, "token": "fixture-interaction",
         "version": 1, "guild_id": guild_id, "channel_id": channel_for(guild_id), "locale": "en-US",
         "app_permissions": permissions, "entitlements": [], "attachment_size_limit": 10485760,
         "member": {"user": user(APP_OWNER), "roles": [], "permissions": permissions,
             "flags": 0, "deaf": false, "mute": false},
         "data": {"id": "411", "type": 1, "name": root, "options": options}
-    }))
-    .unwrap()
+    })
 }
 
 fn channel_for(guild_id: &str) -> &str {
