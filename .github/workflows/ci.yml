@@ -28,7 +28,7 @@ jobs:
           POSTGRES_USER: zuckerbot
           POSTGRES_PASSWORD: zuckerbot
         ports:
-          - 5432:5432
+          - '127.0.0.1:5432:5432'
         options: >-
           --health-cmd "pg_isready -U zuckerbot -d zuckerbot"
           --health-interval 5s
@@ -106,7 +106,7 @@ jobs:
           for fixture in m02_parity_fixture m04_fixture m05_community_fixture m06_fixture; do
             createdb --host 127.0.0.1 --username zuckerbot --template zuckerbot_migration_check "$fixture"
           done
-          for fixture in noctis_parity m02_recurring_fixture m02_runtime_fixture m05_recurring_fixture; do
+          for fixture in noctis_parity m02_wallet_fixture m02_recurring_fixture m02_runtime_fixture m05_recurring_fixture; do
             createdb --host 127.0.0.1 --username zuckerbot "$fixture"
           done
           psql --host 127.0.0.1 --port 5432 --username zuckerbot --dbname template1 --set ON_ERROR_STOP=1 -c "DROP DATABASE zuckerbot_migration_check;"
@@ -132,6 +132,17 @@ jobs:
             NOCTIS_COMMUNITY_ENABLED=true DISCORD_DEV_GUILD_ID="$guild" \
               cargo test --locked --all-features --test noctis_parity -- --ignored --exact message_xp_boosts_respect_development_guild_scope
           done
+
+      - name: Verify wallet aliases against disposable PostgreSQL
+        env:
+          M02_WALLET_TEST_DATABASE_URL: postgres://zuckerbot:zuckerbot@127.0.0.1:5432/m02_wallet_fixture
+          NOCTIS_COMMUNITY_ENABLED: 'true'
+        shell: bash
+        run: |
+          wallet_test=discord::prefix::bank_tests::postgres_wallet_aliases_book_once_under_the_same_policy_as_slash
+          args=(--locked --all-features --lib -- --ignored --exact "$wallet_test")
+          cargo test "${args[@]}" --list | grep -Fx "$wallet_test: test"
+          cargo test "${args[@]}"
 
       - name: Verify recurring workers and Discord delivery reconciliation
         env:
@@ -289,6 +300,16 @@ jobs:
           export NOCTIS_FIXTURE_MIGRATOR_BIN
           cargo test --locked --test noctis_import_round_trip \
             -- --ignored --exact synthetic_mariadb_to_postgres_round_trip
+
+      - name: Verify imported Steam and TempVoice consumers
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/noctis-m05-import-consumers.log"
+          bash tests/noctis-m05-import-consumers.sh 2>&1 | tee "$log"
+          if [[ $(grep -cE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log") != 2 ]]; then
+            echo 'Expected passing tests from both the import fixture and M-05 consumers.' >&2
+            exit 1
+          fi
 
       - name: Rehearse the frozen copy, media reconciliation and rollback
         run: |

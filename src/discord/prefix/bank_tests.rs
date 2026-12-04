@@ -101,29 +101,34 @@ async fn assert_last_replies(gateway: &Gateway, prefix_text: &str, slash_text: &
     assert_reply(slash.last().unwrap(), slash_text, true);
 }
 
-async fn wallet_and_bank(pool: &PgPool, guild: &str) -> (i64, i64) {
-    sqlx::query_as(
-        "SELECT profile.coins, bank.balance FROM member_progress AS profile
-         JOIN economy_bank_balances AS bank USING (guild_id, user_id)
-         WHERE guild_id = $1 AND user_id = $2",
-    )
-    .bind(guild)
-    .bind(APP_OWNER)
-    .fetch_one(pool)
-    .await
-    .unwrap()
+async fn wallet_and_bank(storage: &Storage, guild: &str) -> (i64, i64) {
+    let wallet = storage
+        .get_member_progress(guild, APP_OWNER)
+        .await
+        .unwrap()
+        .coins;
+    let export = storage
+        .export_noctis_user_data(guild, APP_OWNER)
+        .await
+        .unwrap();
+    let bank = export["economy_bank_balances"]
+        .first()
+        .map_or(0, |row| row["balance"].as_i64().unwrap());
+    assert_eq!(
+        storage.wallet_and_bank(guild, APP_OWNER).await.unwrap(),
+        (wallet, bank)
+    );
+    (wallet, bank)
 }
 
-async fn ledger(pool: &PgPool, guild: &str) -> Vec<(i64, i64, i64, String)> {
-    sqlx::query_as(
-        "SELECT legacy_id, wallet_delta, bank_delta, kind FROM economy_ledger
-         WHERE guild_id = $1 AND user_id = $2 ORDER BY legacy_id DESC",
-    )
-    .bind(guild)
-    .bind(APP_OWNER)
-    .fetch_all(pool)
-    .await
-    .unwrap()
+async fn ledger(storage: &Storage, guild: &str) -> Vec<Value> {
+    let mut export = storage
+        .export_noctis_user_data(guild, APP_OWNER)
+        .await
+        .unwrap();
+    let mut ledger = export.remove("economy_ledger").unwrap();
+    ledger.reverse();
+    ledger
 }
 
 async fn seed_projected_wallet(pool: &PgPool, guild: &str, wallet: i64, bank: i64) {
@@ -176,36 +181,106 @@ async fn postgres_wallet_aliases_book_once_under_the_same_policy_as_slash() {
     let pool = store.pool();
     seed_projected_wallet(pool, GUILD, 150, 20).await;
     seed_projected_wallet(pool, OTHER_GUILD, 90, 40).await;
+    assert_bank_entries(&state).await;
+}
+
+async fn assert_bank_entries(state: &AppState) {
+    let storage = &state.storage;
+    storage
+        .adjust_member_progress(GUILD, GUILD_OWNER, 0, 77, 0)
+        .await
+        .unwrap();
+    let history = [
+        ledger(storage, GUILD).await,
+        ledger(storage, OTHER_GUILD).await,
+    ];
+    assert!(history.iter().all(|rows| rows.len() == 1));
     let gateway = Gateway::start().await;
     let handler = Handler::new(state.clone());
 
     prefix(&gateway, &handler, "500", GUILD, "!deposit 10").await;
     assert!(gateway.discord.direct_messages.lock().await.is_empty());
-    assert_eq!(wallet_and_bank(pool, GUILD).await, (150, 20));
-    enable(&state, GUILD).await;
-    enable(&state, OTHER_GUILD).await;
+    assert_eq!(wallet_and_bank(storage, GUILD).await, (150, 20));
+    enable(state, GUILD).await;
+    enable(state, OTHER_GUILD).await;
 
     tokio::join!(
         prefix(&gateway, &handler, "501", GUILD, "!deposit 30"),
         prefix(&gateway, &handler, "501", GUILD, "!deposit 30"),
     );
-    assert_eq!(wallet_and_bank(pool, GUILD).await, (120, 50));
-    assert_eq!(wallet_and_bank(pool, OTHER_GUILD).await, (90, 40));
+    assert_eq!(wallet_and_bank(storage, GUILD).await, (120, 50));
+    assert_eq!(wallet_and_bank(storage, OTHER_GUILD).await, (90, 40));
     assert_eq!(gateway.discord.direct_messages.lock().await.len(), 1);
     tokio::join!(
         slash_bank(&gateway, &handler, "601", GUILD, "withdraw", Some(5)),
         slash_bank(&gateway, &handler, "601", GUILD, "withdraw", Some(5)),
     );
-    assert_eq!(wallet_and_bank(pool, GUILD).await, (125, 45));
-    assert_last_replies(&gateway, "Moved **30**", "Moved **5**").await;
+    assert_eq!(wallet_and_bank(storage, GUILD).await, (125, 45));
+    {
+        let dm = gateway.discord.direct_messages.lock().await;
+        assert_reply(dm.last().unwrap(), "Moved **30**", false);
+        let replies = gateway.discord.interaction_messages.lock().await;
+        let confirmations: Vec<_> = replies
+            .iter()
+            .filter(|reply| {
+                reply["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Moved **5**"))
+            })
+            .collect();
+        assert_eq!(confirmations.len(), 1);
+        assert_reply(confirmations[0], "Moved **5**", true);
+    }
+    handler
+        .interaction_create(
+            gateway.ctx.clone(),
+            test_gateway::interaction("609", GUILD, "balance", None, vec![]),
+        )
+        .await;
+    assert!(
+        gateway
+            .discord
+            .interaction_messages
+            .lock()
+            .await
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("Wallet **125** coins, bank **45**.")
+    );
 
     prefix(&gateway, &handler, "502", OTHER_GUILD, "!withdraw ALL").await;
-    assert_eq!(wallet_and_bank(pool, OTHER_GUILD).await, (130, 0));
+    assert_eq!(wallet_and_bank(storage, OTHER_GUILD).await, (130, 0));
     slash_bank(&gateway, &handler, "602", OTHER_GUILD, "deposit", None).await;
-    assert_eq!(wallet_and_bank(pool, OTHER_GUILD).await, (0, 130));
+    assert_eq!(wallet_and_bank(storage, OTHER_GUILD).await, (0, 130));
     assert_last_replies(&gateway, "Moved **40**", "Moved **130**").await;
     prefix(&gateway, &handler, "503", GUILD, "!deposit 30").await;
-    assert_eq!(wallet_and_bank(pool, GUILD).await, (95, 75));
+    assert_eq!(wallet_and_bank(storage, GUILD).await, (95, 75));
+
+    // A wallet-only account can use "all" even above the maximum explicit amount.
+    let large_wallet = 1_000_000_000_001;
+    storage
+        .adjust_member_progress(GUILD, GUILD_OWNER, 0, large_wallet - 77, 0)
+        .await
+        .unwrap();
+    test_gateway::dispatch(
+        &handler,
+        &gateway.ctx,
+        "516",
+        GUILD_OWNER,
+        GUILD,
+        "!deposit all",
+    )
+    .await;
+    assert_eq!(
+        storage.wallet_and_bank(GUILD, GUILD_OWNER).await.unwrap(),
+        (0, large_wallet)
+    );
+    let other_user_data = storage
+        .export_noctis_user_data(GUILD, GUILD_OWNER)
+        .await
+        .unwrap();
 
     for (id, command) in [
         ("504", "!deposit"),
@@ -232,9 +307,8 @@ async fn postgres_wallet_aliases_book_once_under_the_same_policy_as_slash() {
     slash_bank(&gateway, &handler, "606", GUILD, "deposit", Some(900)).await;
     assert_last_replies(&gateway, "Insufficient funds", "Insufficient funds").await;
 
-    deny_bank(&state, GUILD).await;
-    // The dashboard invalidates the process cache after saving the policy.
-    state.policy_engine.invalidate(GUILD);
+    deny_bank(state, GUILD).await;
+    // The handler must observe the new revision even when its cache is already warm.
     prefix(&gateway, &handler, "511", GUILD, "!withdraw all").await;
     slash_bank(&gateway, &handler, "607", GUILD, "withdraw", None).await;
     assert_last_replies(&gateway, "Denied by policy rule", "Denied by policy rule").await;
@@ -242,9 +316,9 @@ async fn postgres_wallet_aliases_book_once_under_the_same_policy_as_slash() {
     assert_last_replies(&gateway, "Denied by policy rule", "Denied by policy rule").await;
     prefix(&gateway, &handler, "512", OTHER_GUILD, "!withdraw 10").await;
 
-    assert_eq!(wallet_and_bank(pool, GUILD).await, (95, 75));
-    assert_eq!(wallet_and_bank(pool, OTHER_GUILD).await, (10, 120));
-    for (guild, expected) in [
+    assert_eq!(wallet_and_bank(storage, GUILD).await, (95, 75));
+    assert_eq!(wallet_and_bank(storage, OTHER_GUILD).await, (10, 120));
+    for ((guild, expected), previous) in [
         (
             GUILD,
             [
@@ -261,60 +335,176 @@ async fn postgres_wallet_aliases_book_once_under_the_same_policy_as_slash() {
                 (10, -10, "withdraw"),
             ],
         ),
-    ] {
-        let rows = ledger(pool, guild).await;
-        assert_eq!(rows[0], (420, -3, 3, "deposit".to_owned()));
-        assert!(rows[1..].iter().all(|(id, ..)| *id < 0));
-        let booked: Vec<_> = rows[1..]
+    ]
+    .into_iter()
+    .zip(&history)
+    {
+        let rows = ledger(storage, guild).await;
+        assert_eq!(&rows[..previous.len()], previous);
+        let booked: Vec<_> = rows[previous.len()..]
             .iter()
-            .map(|(_, wallet, bank, kind)| (*wallet, *bank, kind.as_str()))
+            .map(|row| {
+                assert!(row["legacy_id"].as_i64().unwrap() < 0);
+                assert!(row["counterparty_user_id"].is_null());
+                assert!(row["created_at"].is_string());
+                (
+                    row["wallet_delta"].as_i64().unwrap(),
+                    row["bank_delta"].as_i64().unwrap(),
+                    row["kind"].as_str().unwrap(),
+                )
+            })
             .collect();
         assert_eq!(booked, expected);
     }
+    assert_eq!(other_user_data["economy_ledger"].len(), 1);
+    assert_eq!(
+        other_user_data["economy_ledger"][0]["bank_delta"],
+        large_wallet
+    );
+
+    // Distinct concurrent withdrawals may only spend the available bank balance once.
+    tokio::join!(
+        prefix(&gateway, &handler, "514", OTHER_GUILD, "!withdraw 100"),
+        slash_bank(
+            &gateway,
+            &handler,
+            "608",
+            OTHER_GUILD,
+            "withdraw",
+            Some(100)
+        ),
+    );
+    assert_eq!(wallet_and_bank(storage, OTHER_GUILD).await, (110, 20));
+    assert_eq!(ledger(storage, OTHER_GUILD).await.len(), 5);
+    // Filling the wallet before withdrawing must roll back an overflow on either entry.
+    storage
+        .adjust_member_progress(OTHER_GUILD, APP_OWNER, 0, i64::MAX - 110, 0)
+        .await
+        .unwrap();
+    let booked = ledger(storage, OTHER_GUILD).await;
+    prefix(&gateway, &handler, "515", OTHER_GUILD, "!withdraw 1").await;
+    slash_bank(&gateway, &handler, "610", OTHER_GUILD, "withdraw", Some(1)).await;
+    assert_eq!(wallet_and_bank(storage, OTHER_GUILD).await, (i64::MAX, 20));
+    assert_eq!(ledger(storage, OTHER_GUILD).await, booked);
+
+    let erasure = storage
+        .erase_guild_user_data(GUILD, APP_OWNER)
+        .await
+        .unwrap();
+    assert!(erasure.progression_erased);
+    let export = storage
+        .export_noctis_user_data(GUILD, APP_OWNER)
+        .await
+        .unwrap();
+    for key in ["economy_bank_balances", "economy_ledger"] {
+        assert!(export[key].is_empty());
+    }
+    assert_eq!(
+        storage.wallet_and_bank(GUILD, APP_OWNER).await.unwrap(),
+        (0, 0)
+    );
+    assert_eq!(
+        storage
+            .export_noctis_user_data(GUILD, GUILD_OWNER)
+            .await
+            .unwrap(),
+        other_user_data
+    );
+    assert_eq!(wallet_and_bank(storage, OTHER_GUILD).await, (i64::MAX, 20));
+    assert_eq!(ledger(storage, OTHER_GUILD).await, booked);
     gateway.stop().await;
 }
 
 #[tokio::test]
-async fn memory_wallet_aliases_report_unavailable_without_changing_wallets() {
-    let state = state(None).await;
-    let gateway = Gateway::start().await;
-    let handler = Handler::new(state.clone());
-    for (index, (guild, coins)) in [(GUILD, 150), (OTHER_GUILD, 90)].into_iter().enumerate() {
-        enable(&state, guild).await;
-        state
-            .storage
-            .adjust_member_progress(guild, APP_OWNER, 0, coins, 0)
-            .await
-            .unwrap();
-        for (command, branch, offset) in [
-            ("!deposit 10", "deposit", 0),
-            ("!withdraw all", "withdraw", 1),
-        ] {
-            let id = (700 + index * 10 + offset).to_string();
-            let slash_id = (800 + index * 10 + offset).to_string();
-            prefix(&gateway, &handler, &id, guild, command).await;
-            slash_bank(&gateway, &handler, &slash_id, guild, branch, Some(10)).await;
-            assert_last_replies(
-                &gateway,
-                "Bank storage is unavailable",
-                "Bank storage is unavailable",
-            )
-            .await;
+async fn memory_wallet_aliases_match_slash_and_respect_community_scope() {
+    // Exercise the real environment gates without modifying process-wide variables
+    // while other tests are running.
+    let Ok(scenario) = std::env::var("M02_MEMORY_BANK_SCENARIO") else {
+        for scenario in ["enabled", "disabled", "development_scope"] {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                concat!(
+                    "discord::prefix::bank_tests::",
+                    "memory_wallet_aliases_match_slash_and_respect_community_scope"
+                ),
+            ]);
+            child
+                .env("M02_MEMORY_BANK_SCENARIO", scenario)
+                .env(
+                    "NOCTIS_COMMUNITY_ENABLED",
+                    if scenario == "disabled" {
+                        "false"
+                    } else {
+                        "true"
+                    },
+                )
+                .env_remove("DISCORD_DEV_GUILD_ID");
+            if scenario == "development_scope" {
+                child.env("DISCORD_DEV_GUILD_ID", GUILD);
+            }
+            let output = child.output().await.unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{scenario}: {stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
-        assert_eq!(
+        return;
+    };
+
+    let state = state(None).await;
+    if scenario == "enabled" {
+        for (guild, wallet, bank) in [(GUILD, 150, 20), (OTHER_GUILD, 90, 40)] {
             state
                 .storage
-                .get_member_progress(guild, APP_OWNER)
+                .adjust_member_progress(guild, APP_OWNER, 0, wallet + bank, 0)
                 .await
-                .unwrap()
-                .coins,
-            coins
-        );
+                .unwrap();
+            state
+                .storage
+                .move_bank(guild, APP_OWNER, true, Some(bank))
+                .await
+                .unwrap();
+        }
+        assert_bank_entries(&state).await;
+        return;
     }
-    deny_bank(&state, GUILD).await;
-    prefix(&gateway, &handler, "820", GUILD, "!deposit 10").await;
-    slash_bank(&gateway, &handler, "821", GUILD, "deposit", Some(10)).await;
-    assert_last_replies(&gateway, "Denied by policy rule", "Denied by policy rule").await;
+
+    let gateway = Gateway::start().await;
+    let handler = Handler::new(state.clone());
+    let guild = if scenario == "disabled" {
+        GUILD
+    } else {
+        OTHER_GUILD
+    };
+    enable(&state, guild).await;
+    state
+        .storage
+        .adjust_member_progress(guild, APP_OWNER, 0, 25, 0)
+        .await
+        .unwrap();
+    prefix(&gateway, &handler, "810", guild, "!deposit 10").await;
+    slash_bank(&gateway, &handler, "811", guild, "deposit", Some(10)).await;
+    assert_last_replies(
+        &gateway,
+        "Bank storage is unavailable",
+        "Bank storage is unavailable",
+    )
+    .await;
+    assert_eq!(wallet_and_bank(&state.storage, guild).await, (25, 0));
+    assert!(ledger(&state.storage, guild).await.is_empty());
+    if scenario == "development_scope" {
+        enable(&state, GUILD).await;
+        state
+            .storage
+            .adjust_member_progress(GUILD, APP_OWNER, 0, 25, 0)
+            .await
+            .unwrap();
+        prefix(&gateway, &handler, "812", GUILD, "!deposit all").await;
+        assert_eq!(wallet_and_bank(&state.storage, GUILD).await, (0, 25));
+    }
     gateway.stop().await;
 }
 

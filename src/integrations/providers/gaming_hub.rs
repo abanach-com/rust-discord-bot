@@ -1339,9 +1339,7 @@ impl ProviderAdapter for GamingHubAdapter {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn price_routes_use_separate_cached_markets_offline() {
-        let economy = Arc::new(PoeEconomy::new().unwrap());
+    pub(super) async fn seed_fixture_markets(economy: &PoeEconomy) {
         for (game, league, price, counter) in [
             (PoeGame::Poe1, "Fixture One", 100.0, "Chaos Orb"),
             (PoeGame::Poe2, "Fixture Two", 140.0, "Exalted Orb"),
@@ -1385,6 +1383,12 @@ mod tests {
                 etag: None,
             });
         }
+    }
+
+    #[tokio::test]
+    async fn price_routes_use_separate_cached_markets_offline() {
+        let economy = Arc::new(PoeEconomy::new().unwrap());
+        seed_fixture_markets(&economy).await;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!(

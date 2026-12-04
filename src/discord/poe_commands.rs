@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use anyhow::{Context as _, Result};
 use serenity::all::{GuildId, UserId};
 
@@ -90,13 +92,36 @@ pub(super) async fn execute(
                 .prices(game, league.as_deref(), EconomyCategory::Currency)
                 .await?;
             let quote = data.value.lookup(item).context("Currency not found")?;
-            format!(
+            let mut reply = format!(
                 "{} trend for {}{}\n{}",
                 game_name,
                 display_text(&data.value.league),
                 freshness(data.status),
                 trend(quote)
-            )
+            );
+            if let Storage::Postgres(store) = &state.storage {
+                match market::recent_trend_prices(
+                    store.pool(),
+                    game,
+                    &data.value.league,
+                    &quote.name,
+                )
+                .await
+                {
+                    Ok(points) => {
+                        for point in points {
+                            write!(
+                                reply,
+                                "\nRecorded <t:{}:f> · {:.2} Chaos Orbs",
+                                point.captured_at.as_second(),
+                                point.price
+                            )?;
+                        }
+                    }
+                    Err(_) => reply.push_str("\nRecorded prices are temporarily unavailable."),
+                }
+            }
+            reply
         }
         PoeOperation::WatchList
         | PoeOperation::WatchSet { .. }

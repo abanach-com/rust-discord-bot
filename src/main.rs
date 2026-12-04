@@ -19,22 +19,18 @@ async fn main() -> Result<()> {
         return rusty_discord_bot::scheduler::recurring::run_operator_command(&args[1..]).await;
     }
 
-    let config = Config::from_env()?;
+    let bot_only = args.first().is_some_and(|arg| arg == "--bot-only");
+    let config = if bot_only {
+        anyhow::ensure!(args.len() == 1, "usage: --bot-only");
+        Config::from_env_for_bot()?
+    } else {
+        Config::from_env()?
+    };
     let state = AppState::bootstrap(config).await?;
 
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
-    let shutdown_signal_tx = shutdown_tx.clone();
-    let state_for_signal = state.clone();
-
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        state_for_signal
-            .is_shutting_down
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = shutdown_signal_tx.send(());
-    });
-
-    let web_shutdown_rx = shutdown_tx.subscribe();
+    let mut supervisor_shutdown_rx = shutdown_tx.subscribe();
+    let web_shutdown_rx = (!bot_only).then(|| shutdown_tx.subscribe());
     let discord_shutdown_rx = shutdown_tx.subscribe();
     let janitor_shutdown_rx = shutdown_tx.subscribe();
     let economy_janitor_shutdown_rx = shutdown_tx.subscribe();
@@ -46,6 +42,25 @@ async fn main() -> Result<()> {
     let ai_metering_janitor_shutdown_rx = shutdown_tx.subscribe();
     let integrations_janitor_shutdown_rx = shutdown_tx.subscribe();
 
+    let shutdown_signal_tx = shutdown_tx.clone();
+    let state_for_signal = state.clone();
+    let signal = shutdown_signal()?;
+
+    tokio::spawn(async move {
+        signal.await;
+        state_for_signal
+            .is_shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = shutdown_signal_tx.send(());
+    });
+
+    if bot_only {
+        tracing::info!(
+            lua_modules = state.scripts.manifests().await.len(),
+            "bot-only mode loaded Lua modules"
+        );
+    }
+
     // The online Discord service supplies the live adapters to the one
     // supervisor. Offline execution retains the two database-only effects.
     let mut recurring_handle = (state.config.is_offline_mode()
@@ -56,10 +71,12 @@ async fn main() -> Result<()> {
             shutdown_tx.subscribe(),
         ))
     });
-    let web_handle = tokio::spawn(rusty_discord_bot::web::serve_with_shutdown(
-        state.clone(),
-        web_shutdown_rx,
-    ));
+    let mut web_handle = web_shutdown_rx.map(|rx| {
+        tokio::spawn(rusty_discord_bot::web::serve_with_shutdown(
+            state.clone(),
+            rx,
+        ))
+    });
     let discord_handle = tokio::spawn(rusty_discord_bot::discord::run_with_shutdown(
         state.clone(),
         discord_shutdown_rx,
@@ -130,7 +147,6 @@ async fn main() -> Result<()> {
         std::time::Duration::from_secs(300),
     ));
 
-    tokio::pin!(web_handle);
     tokio::pin!(discord_handle);
     tokio::pin!(janitor_handle);
     tokio::pin!(economy_janitor_handle);
@@ -143,7 +159,15 @@ async fn main() -> Result<()> {
     tokio::pin!(integrations_janitor_handle);
 
     let result = tokio::select! {
-        res = &mut web_handle => {
+        // The dashboard normally lets the supervisor observe shutdown first.
+        // Also bound the drain when the Discord client is still starting.
+        _ = supervisor_shutdown_rx.recv(), if bot_only => Ok(()),
+        res = async {
+            match &mut web_handle {
+                Some(handle) => handle.await,
+                None => std::future::pending().await,
+            }
+        } => {
             match res {
                 Ok(Ok(())) => {
                     tracing::info!("web service stopped cleanly");
@@ -186,8 +210,10 @@ async fn main() -> Result<()> {
     // Wait for the remaining service with bounded timeout
     let remaining_timeout = std::time::Duration::from_secs(10);
     let shutdown_drain = async {
-        if !web_handle.is_finished() {
-            let _ = (&mut web_handle).await;
+        if let Some(handle) = &mut web_handle
+            && !handle.is_finished()
+        {
+            let _ = handle.await;
         }
         if !discord_handle.is_finished() {
             let _ = (&mut discord_handle).await;
@@ -237,34 +263,29 @@ async fn main() -> Result<()> {
     result
 }
 
-async fn wait_for_shutdown_signal() {
-    let ctrl_c = async {
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {
+                tracing::info!("received SIGINT (Ctrl+C), initiating graceful shutdown");
+            }
+            _ = terminate.recv() => {
+                tracing::info!("received SIGTERM, initiating graceful shutdown");
+            }
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    Ok(async {
         tokio::signal::ctrl_c()
             .await
             .expect("failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => signal.recv().await,
-            Err(e) => {
-                tracing::error!(?e, "failed to install SIGTERM handler");
-                std::future::pending::<()>().await;
-                None
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {
-            tracing::info!("received SIGINT (Ctrl+C), initiating graceful shutdown");
-        }
-        _ = terminate => {
-            tracing::info!("received SIGTERM, initiating graceful shutdown");
-        }
-    }
+        tracing::info!("received SIGINT (Ctrl+C), initiating graceful shutdown");
+    })
 }

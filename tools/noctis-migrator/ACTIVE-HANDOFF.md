@@ -38,6 +38,17 @@ them. Reconcile ambiguous Discord deliveries against their original receipt.
 | PoE2 reference data | Source series, pattern sets, recipes, version observations and ordered reconstructed builds now replay. The craft and dashboard workers must read these identities. The asset refresher must independently verify a local file before treating a source freshness observation as a verified cache hit. |
 | `voice_state_cache` | The source contains ephemeral Discord session identifiers. Keep the cache in the private source backup under its existing retention rules. Rebuild live sessions from Discord after reconnect; do not accrue XP from the backup. |
 
+### TempVoice event history
+
+The source catalog has populated `temp_voice_events`, but does not describe
+the event types, the payload fields identifying the participants, the meaning
+of an absent channel, or the expiry rule. Replay needs the Noctis event writer
+and retention logic, or anonymized examples that establish those details.
+In the Rust [ownership transfer handler](../../src/discord/tempvoice_acl/transfer.rs),
+`target_user_id` identifies the former owner. Permission repair follows the
+room's explicit `owner_transfer_event` pointer to a runtime event. Imported
+history must stay separate from the live repair queue.
+
 ### MemberLinks replay
 
 `member_links` identifies accounts by `(guild_id, user_id, provider)`. The

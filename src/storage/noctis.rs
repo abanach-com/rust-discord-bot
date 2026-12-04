@@ -102,6 +102,9 @@ impl Storage {
                     .map(serde_json::to_value)
                     .collect::<Result<Vec<_>, _>>()?;
                 export.insert("member_xp_snapshots", snapshots);
+                let (balances, ledger) = store.export_bank(guild_id, user_id)?;
+                export.insert("economy_bank_balances", balances);
+                export.insert("economy_ledger", ledger);
                 let mut links: Vec<_> = store
                     .list_linked_accounts(guild_id, user_id)
                     .into_iter()

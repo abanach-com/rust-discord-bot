@@ -561,17 +561,144 @@ async fn discord_watchlist_transitions_deliver_once_to_current_members() {
         eprintln!("Skipping Discord watch delivery test because DATABASE_URL is unset");
         return;
     };
-    let mut url = url::Url::parse(&url).unwrap();
-    assert!(matches!(
-        url.host_str(),
-        Some("127.0.0.1" | "localhost" | "[::1]")
-    ));
-    url.set_path(&format!("/poe_discord_{}", uuid::Uuid::new_v4().simple()));
-    Postgres::create_database(url.as_str()).await.unwrap();
+    let url = create_discord_fixture(&url).await;
     let fixture_url = url.to_string();
     let result = tokio::spawn(async move { exercise_watchlist(fixture_url).await }).await;
     Postgres::drop_database(url.as_str()).await.unwrap();
     result.unwrap();
+}
+
+async fn create_discord_fixture(source: &str) -> url::Url {
+    let options = source.parse::<sqlx::postgres::PgConnectOptions>().unwrap();
+    assert!(
+        options.get_socket().is_none()
+            && matches!(
+                options.get_host(),
+                "127.0.0.1" | "localhost" | "[::1]" | "::1"
+            ),
+        "Discord market tests require a loopback PostgreSQL instance"
+    );
+    let mut url = url::Url::parse(source).unwrap();
+    let database = format!("poe_discord_{}", uuid::Uuid::new_v4().simple());
+    url.set_path(&format!("/{database}"));
+    url.query_pairs_mut().append_pair("dbname", &database);
+    Postgres::create_database(url.as_str()).await.unwrap();
+    url
+}
+
+#[tokio::test]
+async fn discord_trend_reads_recorded_prices_after_reconnect() {
+    let Ok(source) = std::env::var("DATABASE_URL") else {
+        eprintln!("Skipping Discord price history test because DATABASE_URL is unset");
+        return;
+    };
+    // Seed the real command's global provider cache in a separate test process.
+    if std::env::var_os("POE_TREND_FIXTURE_CHILD").is_none() {
+        let (_, test) = concat!(
+            module_path!(),
+            "::discord_trend_reads_recorded_prices_after_reconnect"
+        )
+        .split_once("::")
+        .unwrap();
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("POE_TREND_FIXTURE_CHILD", "1")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed"));
+        return;
+    }
+    let url = create_discord_fixture(&source).await;
+    let result = tokio::spawn(exercise_trend(url.to_string())).await;
+    Postgres::drop_database(url.as_str()).await.unwrap();
+    result.unwrap();
+}
+
+async fn exercise_trend(url: String) {
+    use crate::integrations::providers::gaming_hub::{
+        global_poe_economy, tests::seed_fixture_markets,
+    };
+    seed_fixture_markets(global_poe_economy().unwrap()).await;
+    let mut test = Scenario::start(Some(url.clone())).await;
+    test.configure("100", "host.command_router", json!({}))
+        .await;
+    test.configure("100", "poe_economy", json!({"league_poe2":"Fixture Two"}))
+        .await;
+    let empty = test.prefix("100", OWNER, "!trend poe2 div").await;
+    assert_reply(
+        &empty,
+        "Divine Orb: 140.00 Chaos Orbs · +5.0% in Exalted Orb",
+        false,
+    );
+    assert!(!empty["content"].as_str().unwrap().contains("Recorded"));
+
+    let Storage::Postgres(store) = &test.state.storage else {
+        panic!("requires isolated PostgreSQL")
+    };
+    let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+    for (game, league, item, age, price) in [
+        (2_i16, "fixture two", "divine orb", 10, 113.0),
+        (2, "fixture two", "divine orb", 20, 112.0),
+        (2, "fixture two", "divine orb", 30, 111.0),
+        (2, "fixture two", "divine orb", 40, 110.0),
+        (1, "fixture two", "divine orb", 1, 999.0),
+        (2, "other league", "divine orb", 2, 998.0),
+        (2, "fixture two", "chaos orb", 3, 997.0),
+        (2, "fixture two", "divine orb", -300, 996.0),
+        (2, "fixture two", "divine orb", 31 * 86400, 995.0),
+    ] {
+        sqlx::query(
+            "INSERT INTO poe_price_history (game, league, item_key, captured_at, price)
+                     VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(game)
+        .bind(league)
+        .bind(item)
+        .bind(now - jiff::SignedDuration::from_secs(age))
+        .bind(price)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    let prefix = test.prefix("100", OWNER, "!trend poe2 div").await;
+    assert_reply(&prefix, "+5.0% in Exalted Orb", false);
+    let mut expected = empty["content"].as_str().unwrap().to_owned();
+    for (age, price) in [(10, 113.0), (20, 112.0), (30, 111.0)] {
+        let second = (now - jiff::SignedDuration::from_secs(age)).as_second();
+        expected.push_str(&format!(
+            "\nRecorded <t:{second}:f> · {price:.2} Chaos Orbs"
+        ));
+    }
+    assert_eq!(prefix["content"], expected);
+    test.finish().await;
+
+    let mut reopened = Scenario::start(Some(url)).await;
+    let slash = reopened
+        .slash(
+            "100",
+            OWNER,
+            "trend",
+            json!([text_option("game", "poe2"), text_option("item", "divi")]),
+        )
+        .await;
+    assert_reply(&slash, &expected, true);
+    assert_eq!(slash["content"], expected);
+    let Storage::Postgres(store) = &reopened.state.storage else {
+        unreachable!()
+    };
+    sqlx::query("DELETE FROM poe_price_history WHERE captured_at >= NOW() - INTERVAL '30 days'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let expired = reopened.prefix("100", OWNER, "!trend poe2 div").await;
+    assert_eq!(expired["content"], empty["content"]);
+    reopened.finish().await;
 }
 
 async fn exercise_watchlist(url: String) {

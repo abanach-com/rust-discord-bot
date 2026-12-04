@@ -80,6 +80,26 @@ pub(crate) async fn history(
     .await?)
 }
 
+/// Latest retained Chaos prices for the exact currency selected from a market snapshot.
+pub(crate) async fn recent_trend_prices(
+    pool: &PgPool,
+    game: PoeGame,
+    league: &str,
+    currency_name: &str,
+) -> Result<Vec<Point>> {
+    Ok(sqlx::query_as(
+        "SELECT captured_at, price FROM poe_price_history
+         WHERE game = $1 AND league = $2 AND item_key = $3
+           AND captured_at BETWEEN NOW() - INTERVAL '30 days' AND NOW()
+         ORDER BY captured_at DESC LIMIT 3",
+    )
+    .bind(game.database_id())
+    .bind(league_key(game, league)?)
+    .bind(currency_name.to_ascii_lowercase())
+    .fetch_all(pool)
+    .await?)
+}
+
 pub(crate) async fn watches(
     pool: &PgPool,
     member: GuildMember<'_>,

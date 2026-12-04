@@ -1,9 +1,14 @@
-use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
     extract::{State, WebSocketUpgrade, ws::Message as SocketMessage},
-    http::{Method, StatusCode, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -12,14 +17,14 @@ use serenity::all::{
     Context, EventHandler, GatewayIntents, GuildCreateEvent, HttpBuilder, Interaction, Message,
     Permissions, Ready,
 };
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 
 use crate::{AppState, config::Config, discord::Handler};
 
 pub(super) const GUILD: &str = "110";
 pub(super) const OTHER_GUILD: &str = "120";
-const CHANNEL: &str = "210";
-const OTHER_CHANNEL: &str = "220";
+pub(super) const CHANNEL: &str = "210";
+pub(super) const OTHER_CHANNEL: &str = "220";
 const BOT: &str = "310";
 pub(super) const APP_OWNER: &str = "320";
 pub(super) const GUILD_OWNER: &str = "330";
@@ -48,12 +53,18 @@ fn guild(guild: &str, channel_id: &str) -> Value {
     })
 }
 
-fn message(channel_id: &str, sender: &str, content: &str) -> Value {
+pub(super) fn message(channel_id: &str, sender: &str, content: &str) -> Value {
     json!({
         "id": "510", "channel_id": channel_id, "author": user(sender), "content": content,
         "timestamp": "2026-01-01T00:00:00Z", "tts": false, "mention_everyone": false,
         "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "pinned": false, "type": 0
     })
+}
+
+pub(super) struct GuildUpload {
+    pub(super) channel_id: String,
+    pub(super) content_type: String,
+    pub(super) body: axum::body::Bytes,
 }
 
 #[derive(Clone)]
@@ -63,12 +74,42 @@ pub(super) struct Discord {
     pub(super) application: Arc<Mutex<Value>>,
     pub(super) interaction_messages: Arc<Mutex<Vec<Value>>>,
     acknowledgements: Arc<Mutex<HashSet<String>>>,
+    ping_after_registration: Option<Arc<Notify>>,
+    pub(super) guild_uploads: Arc<Mutex<Vec<GuildUpload>>>,
+    channel_overwrites: Arc<Mutex<HashMap<String, Value>>>,
+}
+
+impl Discord {
+    pub(super) async fn set_channel_permissions(
+        &self,
+        guild_id: &str,
+        actor: Permissions,
+        bot: Permissions,
+    ) {
+        let overwrites: Vec<_> = [(APP_OWNER, actor), (BOT, bot)]
+            .into_iter()
+            .map(|(id, allow)| json!({"id": id, "type": 1, "allow": allow.bits().to_string(), "deny": "0"}))
+            .collect();
+        self.channel_overwrites
+            .lock()
+            .await
+            .insert(channel_for(guild_id).to_owned(), json!(overwrites));
+    }
+
+    async fn channel_response(&self, guild_id: &str, channel_id: &str) -> Value {
+        let mut response = channel(guild_id, channel_id);
+        if let Some(overwrites) = self.channel_overwrites.lock().await.get(channel_id) {
+            response["permission_overwrites"] = overwrites.clone();
+        }
+        response
+    }
 }
 
 async fn rest(
     State(discord): State<Discord>,
     method: Method,
     uri: Uri,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let path = uri.path().trim_start_matches("/api/v10");
@@ -81,13 +122,42 @@ async fn rest(
         (Method::GET, "/users/@me") => user(BOT),
         (Method::GET, "/guilds/110") => guild(GUILD, CHANNEL),
         (Method::GET, "/guilds/120") => guild(OTHER_GUILD, OTHER_CHANNEL),
-        (Method::GET, "/channels/210") => channel(GUILD, CHANNEL),
-        (Method::GET, "/channels/220") => channel(OTHER_GUILD, OTHER_CHANNEL),
+        (Method::GET, "/channels/210") => discord.channel_response(GUILD, CHANNEL).await,
+        (Method::GET, "/channels/220") => {
+            discord.channel_response(OTHER_GUILD, OTHER_CHANNEL).await
+        }
+        (Method::PUT, "/applications/310/commands") => {
+            let definitions: Vec<Value> = serde_json::from_slice(&body).unwrap();
+            if let Some(registered) = &discord.ping_after_registration
+                && definitions
+                    .iter()
+                    .any(|definition| definition["name"] == "ping")
+            {
+                registered.notify_one();
+            }
+            json!([])
+        }
         (Method::GET, member) if member.starts_with("/guilds/") && member.contains("/members/") => {
             let id = member.rsplit('/').next().unwrap();
             assert!([BOT, APP_OWNER, GUILD_OWNER].contains(&id));
             json!({"user": user(id), "roles": [], "joined_at": "2026-01-01T00:00:00Z",
                 "deaf": false, "mute": false, "flags": 0, "pending": false})
+        }
+        (Method::POST, "/channels/210/messages" | "/channels/220/messages") => {
+            let Some(content_type) = headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| value.starts_with("multipart/form-data;"))
+            else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let channel_id = path.split('/').nth(2).unwrap();
+            discord.guild_uploads.lock().await.push(GuildUpload {
+                channel_id: channel_id.to_owned(),
+                content_type: content_type.to_owned(),
+                body,
+            });
+            message(channel_id, BOT, "")
         }
         (Method::POST, "/users/@me/channels") => {
             let request: Value = serde_json::from_slice(&body).unwrap();
@@ -141,7 +211,7 @@ async fn rest(
     Json(payload).into_response()
 }
 
-async fn gateway(ws: WebSocketUpgrade) -> Response {
+async fn gateway(State(discord): State<Discord>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(|mut socket| async move {
         socket
             .send(SocketMessage::Text(
@@ -171,6 +241,19 @@ async fn gateway(ws: WebSocketUpgrade) -> Response {
                     .await
                     .unwrap();
                 break;
+            }
+        }
+        if let Some(registered) = &discord.ping_after_registration {
+            registered.notified().await;
+            for event in [
+                json!({"op": 0, "s": 2, "t": "GUILD_CREATE", "d": guild(GUILD, CHANNEL)}),
+                json!({"op": 0, "s": 3, "t": "INTERACTION_CREATE",
+                    "d": interaction_payload("610", GUILD, "ping", None, vec![])}),
+            ] {
+                socket
+                    .send(SocketMessage::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
             }
         }
         while let Some(Ok(_)) = socket.recv().await {}
@@ -234,14 +317,19 @@ pub(super) struct Gateway {
     server: tokio::task::JoinHandle<()>,
 }
 
-impl Gateway {
-    pub(super) async fn start() -> Self {
+impl Discord {
+    pub(super) async fn start(
+        ping_after_registration: bool,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let discord = Discord {
             address: listener.local_addr().unwrap(),
             direct_messages: Default::default(),
             interaction_messages: Default::default(),
             acknowledgements: Default::default(),
+            guild_uploads: Default::default(),
+            channel_overwrites: Default::default(),
+            ping_after_registration: ping_after_registration.then(|| Arc::new(Notify::new())),
             application: Arc::new(Mutex::new(json!({
                 "id": BOT, "name": "Fixture", "description": "", "bot_public": false,
                 "bot_require_code_grant": false, "verify_key": "", "owner": user(APP_OWNER)
@@ -252,13 +340,23 @@ impl Gateway {
             .fallback(rest)
             .with_state(discord.clone());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let http = HttpBuilder::new("mock-token")
-            .proxy(format!("http://{}", discord.address))
+        (discord, server)
+    }
+
+    pub(super) fn http(&self) -> serenity::all::Http {
+        HttpBuilder::new("mock-token")
+            .proxy(format!("http://{}", self.address))
             .ratelimiter_disabled(true)
-            .build();
+            .build()
+    }
+}
+
+impl Gateway {
+    pub(super) async fn start() -> Self {
+        let (discord, server) = Discord::start(false).await;
         let (ready_tx, ready_rx) = oneshot::channel();
         let mut client =
-            serenity::client::ClientBuilder::new_with_http(http, GatewayIntents::all())
+            serenity::client::ClientBuilder::new_with_http(discord.http(), GatewayIntents::all())
                 .event_handler(CaptureContext(Mutex::new(Some(ready_tx))))
                 .await
                 .unwrap();
@@ -315,6 +413,16 @@ pub(super) fn interaction(
     leaf: Option<&str>,
     options: Vec<Value>,
 ) -> Interaction {
+    serde_json::from_value(interaction_payload(id, guild_id, root, leaf, options)).unwrap()
+}
+
+fn interaction_payload(
+    id: &str,
+    guild_id: &str,
+    root: &str,
+    leaf: Option<&str>,
+    options: Vec<Value>,
+) -> Value {
     let options = match leaf {
         Some(leaf) => vec![json!({"type": 1, "name": leaf, "options": options})],
         None => options,
@@ -322,15 +430,14 @@ pub(super) fn interaction(
     let permissions = (Permissions::VIEW_CHANNEL | Permissions::USE_APPLICATION_COMMANDS)
         .bits()
         .to_string();
-    serde_json::from_value(json!({
+    json!({
         "type": 2, "id": id, "application_id": BOT, "token": "fixture-interaction",
         "version": 1, "guild_id": guild_id, "channel_id": channel_for(guild_id), "locale": "en-US",
         "app_permissions": permissions, "entitlements": [], "attachment_size_limit": 10485760,
         "member": {"user": user(APP_OWNER), "roles": [], "permissions": permissions,
             "flags": 0, "deaf": false, "mute": false},
         "data": {"id": "411", "type": 1, "name": root, "options": options}
-    }))
-    .unwrap()
+    })
 }
 
 fn channel_for(guild_id: &str) -> &str {

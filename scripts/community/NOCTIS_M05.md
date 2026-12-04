@@ -42,7 +42,7 @@ runtime settings or data snapshots are embedded here.
 | `data/scripts/tempvoice/{init,state,ui,actions,permissions,cleanup}.lua` | Creator join, destination category, profile restoration, owner room management and cleanup are wired. Waiting-room admission, the full button and modal suite, per-creator profiles, staff scopes, overrides, and ACL reconciliation still need implementation or schema mapping. |
 | `data/scripts/logging/probot.lua` | Five destinations, bounded message and attachment metadata archival, and member/role/guild/channel snapshot fields are covered. Legacy audit-log attribution, all event types and field mapping, startup rehydration, binary media retention, and bulk backfill remain. |
 | `data/scripts/levels/levels.lua`, `data/scripts/economy/economy.lua`, `data/scripts/community/reputation.lua`, scheduler cases `voice_xp_tick` and `voice_affinity_tick` | Voice ticks and pair seconds, the existing RustyBot text XP flow and cumulative snapshots work with M-03. Live RustyBot ranks still use its existing curve while imported detail snapshots use the legacy cubic curve. M-03 currently models `xp_events` as award records and omits the legacy time-window multiplier configuration and `level_rewards.remove_previous`. Full tier replacement, voice reward grants, bank withdrawals/deposits, `rob`, `coinflip`, and reputation history require follow-up. |
-| `src/services/daily_blessing_selection.hpp`, scheduler case `daily_blessing`, `data/scripts/community/card.lua` | Scheduled posts use cache visibility and recent XP activity to approximate candidate activity. The original source uses last-seen timestamps and recipient counts. Historical message-cycle and recipient counters require ETL. The Rust SVG renderer is available. The `!card` command still needs a verified Noctis response contract and a registered entry. |
+| `src/services/daily_blessing_selection.hpp`, scheduler case `daily_blessing`, `data/scripts/community/card.lua` | Scheduled posts use cache visibility and recent XP activity to approximate candidate activity. The original source uses last-seen timestamps and recipient counts. Historical message-cycle and recipient counters require ETL. RustyBot exposes a self-card through `!card` and `/blessing card`. The legacy argument and visual contract remains open. |
 | `data/scripts/modmail/modmail.lua`, `data/scripts/custom_commands/custom_commands.lua`, `data/scripts/community/carry.lua`, `data/scripts/welcome/welcome.lua`, `data/scripts/noctis/community_hub.lua` | M-02 provides the Modmail relay. This change responds to imported exact and contains triggers. Import and administration of definitions, usage counters, Carry/LFG claims, game-specific welcome prompts and hub commands remain. |
 | `src/services/{arpg_timeline_core,steam_player_monitor_core,game_network_monitor_core}.hpp` | Count renaming, editing an existing panel, count samples and Steam-news deduplication are wired. Timeline views and calendar export, chart rendering, panel creation, rollups, Reddit and YouTube sources, relevance filters, and per-destination delivery retries remain. |
 
@@ -50,6 +50,45 @@ M-03's current ETL includes the `member_xp` and `member_xp_snapshots` paths.
 Creators, profiles, logging configuration/snapshots, Blessing data and monitor
 settings/watermarks still require private rehearsal imports. M-02 and M-03
 must be integrated before a Discord rehearsal.
+
+## Daily Blessing player card
+
+Enable the Community module on the current server. For `!card`, also enable
+that server's message prefix bridge with `/policy prefix enabled:true`.
+Both are opt-in. The command uses the `community/card` command policy
+and the `render_card` action policy. Type `!card` without arguments in an
+eligible server channel, or invoke `/blessing card` there. The caller and bot
+need to be able to view the channel, send messages and attach files there.
+Prefix invocation also checks the caller's Use Application Commands permission.
+Both routes post one `card.png` in the invoking channel.
+
+The card uses a neutral 640 × 224 layout and the caller's Discord display
+name, falling back to their username when Discord supplies no display name.
+The layout shows up to 22 characters. It renders supported characters in
+uppercase, maps Polish diacritics to their Latin base letters and displays
+a question mark for unsupported characters. Only the server command context
+supplies the name. The card reads no profile or Blessing records and creates
+only the usual host action audit. Lua generates bounded SVG paths and the
+existing Rust renderer creates the PNG in memory.
+
+The repository command inventory names the Noctis `card` registration.
+The W2 blueprint and the M‑02 and M‑05 tasks identify it as an SVG-to-PNG
+player card. The tracked references point to `data/scripts/community/card.lua`.
+They establish the command's purpose. The Noctis handler and artwork are
+needed to determine whether it accepts a target member or theme, the original
+language and design, and which profile, avatar or Blessing fields were shown.
+The no-argument self-card and its visual design are RustyBot compatibility
+choices.
+
+The loopback Discord test dispatches both message and slash events to the
+ordinary handler. It captures the actual multipart upload and verifies the
+PNG dimensions, artwork and name pixels. It also checks opt-in defaults,
+argument rejection, actor and bot attachment permissions, the command policy
+and channel isolation on two synthetic servers.
+
+```sh
+cargo test --locked --all-features --lib blessing_card_delivers_a_real_png_and_enforces_guild_scope
+```
 
 ## Verification
 
