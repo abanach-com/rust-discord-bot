@@ -277,14 +277,7 @@ async fn ensure_staff_owner(http: &Http, origin: &ActionOrigin, actor: UserId) -
     );
     let application = http.get_current_application_info().await?;
     ensure!(
-        application
-            .owner
-            .as_ref()
-            .is_some_and(|owner| owner.id == actor)
-            || application
-                .team
-                .as_ref()
-                .is_some_and(|team| team.owner_user_id == actor),
+        super::operator::is_application_owner(&application, actor),
         "only the Discord application owner can operate staff modmail"
     );
     Ok(())

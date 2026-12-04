@@ -56,12 +56,6 @@ async fn main() -> Result<()> {
             shutdown_tx.subscribe(),
         ))
     });
-    let mut poe_market_handle = tokio::spawn(
-        rusty_discord_bot::integrations::providers::gaming_hub::market::run_worker(
-            state.clone(),
-            shutdown_tx.subscribe(),
-        ),
-    );
     let web_handle = tokio::spawn(rusty_discord_bot::web::serve_with_shutdown(
         state.clone(),
         web_shutdown_rx,
@@ -226,9 +220,6 @@ async fn main() -> Result<()> {
             && !handle.is_finished()
         {
             let _ = handle.await;
-        }
-        if !poe_market_handle.is_finished() {
-            let _ = (&mut poe_market_handle).await;
         }
         if !integrations_janitor_handle.is_finished() {
             let _ = (&mut integrations_janitor_handle).await;

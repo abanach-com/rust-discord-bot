@@ -54,7 +54,11 @@ pub(super) async fn execute(
         ),
         LuaAction::Poe { .. } => ensure!(
             module_id == "poe_economy" && origin.enforce_actor_permissions,
-            "PoE reads require an interactive poe_economy command"
+            "PoE operations require an interactive poe_economy command"
+        ),
+        LuaAction::MemberLinks { .. } => ensure!(
+            module_id == "memberlinks" && origin.enforce_actor_permissions,
+            "PoE profiles require an interactive memberlinks command"
         ),
         LuaAction::NoctisCatalog { .. } => ensure!(
             module_id == "noctis_compat" && origin.enforce_actor_permissions,
@@ -113,6 +117,9 @@ pub(super) async fn execute(
                 operation,
             )
             .await
+        }
+        LuaAction::MemberLinks { operation } => {
+            poe_commands::member_links(state, guild_id, interactive_actor(origin)?, operation).await
         }
         LuaAction::NoctisCatalog { operation } => {
             noctis_catalog::execute(state, guild_id, origin.actor_permissions, operation).await

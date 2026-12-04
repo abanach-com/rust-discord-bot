@@ -26,8 +26,8 @@ pub use engine::{LuaEngine, LuaEngineError, LuaLimits};
 pub use events::EventVoiceQueueOperation;
 pub use giveaway::GiveawayOperation;
 pub use host_actions::{
-    LogCategory, LogEmbed, LogField, ModmailOperation, NoctisCatalogOperation, PoeOperation,
-    TempVoiceOperation, VoiceOverwriteTarget,
+    LogCategory, LogEmbed, LogField, MemberLinksOperation, ModmailOperation,
+    NoctisCatalogOperation, PoeOperation, TempVoiceOperation, VoiceOverwriteTarget,
 };
 pub use install_xml::{InstallManifest, InstallModuleEntry, InstallXmlError};
 pub use model::{

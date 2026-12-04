@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::model::validate_snowflake;
+use crate::integrations::providers::gaming_hub::{MemberLinkProvider, WatchDirection};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -39,18 +40,70 @@ pub enum PoeOperation {
         league: Option<String>,
     },
     PlannerList,
+    WatchList,
+    WatchSet {
+        league: String,
+        item: String,
+        direction: WatchDirection,
+        threshold: f64,
+    },
+    WatchRemove {
+        league: String,
+        item: String,
+    },
 }
 
 impl PoeOperation {
+    pub(crate) fn policy_key(&self) -> &'static str {
+        match self {
+            Self::WatchList | Self::WatchSet { .. } | Self::WatchRemove { .. } => "poe_watch",
+            _ => "poe_read",
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         let (item, league) = match self {
             Self::Price { item, league } => (item.as_deref(), league.as_deref()),
             Self::Trend { item, league } => (Some(item.as_str()), league.as_deref()),
             Self::League { league } => (None, league.as_deref()),
-            Self::PlannerList => (None, None),
+            Self::PlannerList | Self::WatchList => (None, None),
+            Self::WatchSet {
+                league,
+                item,
+                threshold,
+                ..
+            } => {
+                if !threshold.is_finite() || *threshold <= 0.0 {
+                    return Err("Invalid Chaos threshold".to_owned());
+                }
+                (Some(item.as_str()), Some(league.as_str()))
+            }
+            Self::WatchRemove { league, item } => (Some(item.as_str()), Some(league.as_str())),
         };
         for text in [item, league].into_iter().flatten() {
             valid_text(text, 120)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemberLinksOperation {
+    List,
+    Set {
+        provider: MemberLinkProvider,
+        value: String,
+    },
+    Remove {
+        provider: MemberLinkProvider,
+    },
+}
+
+impl MemberLinksOperation {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if let Self::Set { provider, value } = self {
+            provider.profile(value).map_err(str::to_owned)?;
         }
         Ok(())
     }

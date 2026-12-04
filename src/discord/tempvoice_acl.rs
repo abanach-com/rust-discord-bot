@@ -1,3 +1,7 @@
+mod transfer;
+
+pub(super) use transfer::{TRANSFER, transfer_picker};
+
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Result, ensure};
@@ -20,7 +24,10 @@ const BLOCK: &str = "noctis:tempvoice:block";
 const CLEAR: &str = "noctis:tempvoice:clear";
 
 pub(super) fn handles(id: &str) -> bool {
-    matches!(id, ACCESS | WAITING | ADMIT | TRUST | BLOCK | CLEAR)
+    matches!(
+        id,
+        ACCESS | WAITING | ADMIT | TRUST | BLOCK | CLEAR | TRANSFER
+    ) || transfer::handles(id)
 }
 
 pub(super) fn controls() -> Vec<CreateActionRow> {
@@ -43,6 +50,7 @@ pub(super) fn controls() -> Vec<CreateActionRow> {
             CreateButton::new(WAITING).label("Toggle waiting room"),
             CreateButton::new(super::tempvoice::SAVE).label("Save room name"),
             CreateButton::new(super::tempvoice::INFO).label("Room info"),
+            CreateButton::new(TRANSFER).label("Transfer ownership"),
         ]),
         select(ADMIT, "Admit a waiting member"),
         select(TRUST, "Trust a member"),
@@ -60,6 +68,7 @@ struct Room {
     waiting: bool,
     waiting_channel: Option<String>,
     native_admin: bool,
+    owner_can_transfer: Option<bool>,
 }
 
 const ROOM_QUERY: &str =
@@ -67,7 +76,8 @@ const ROOM_QUERY: &str =
        COALESCE(r.settings->>'privacy_mode', to_jsonb(r)->>'privacy_mode', 'public') AS mode,
        COALESCE((r.settings->>'waiting_room')::BOOLEAN, (to_jsonb(r)->>'waiting_room')::BOOLEAN, false) AS waiting,
        COALESCE(m.config->>'waiting_room_channel_id', c.config->>'waiting_room_channel_id') AS waiting_channel,
-       COALESCE((c.config->>'owner_native_admin')::BOOLEAN, false) AS native_admin
+       COALESCE((c.config->>'owner_native_admin')::BOOLEAN, false) AS native_admin,
+       COALESCE((m.config->>'owner_can_transfer')::BOOLEAN, (c.config->>'owner_can_transfer')::BOOLEAN) AS owner_can_transfer
      FROM temp_voice_channels r JOIN temp_voice_creators c
        ON r.guild_id = c.guild_id AND r.creator_channel_id = c.channel_id
      LEFT JOIN guild_module_settings m ON m.guild_id = r.guild_id AND m.module_id = 'tempvoice' AND m.enabled
@@ -127,7 +137,7 @@ async fn permitted(
     .bind(action)
     .fetch_optional(&mut **tx)
     .await?;
-    let rule = if let Some(rule) = rule {
+    let mut rule: Rule = if let Some(rule) = rule {
         serde_json::from_value(rule)?
     } else {
         Rule {
@@ -138,6 +148,11 @@ async fn permitted(
             moderator: matches!(action, "block" | "unblock"),
         }
     };
+    if action == "transfer"
+        && let Some(enabled) = room.owner_can_transfer
+    {
+        rule.owner &= enabled;
+    }
     let overrides: (Option<bool>, Option<bool>) = sqlx::query_as(
         "SELECT bool_and(COALESCE((policy->>'allow')::BOOLEAN, false)) FILTER (WHERE subject_kind = 'user'),
                 bool_and(COALESCE((policy->>'allow')::BOOLEAN, false)) FILTER (WHERE subject_kind = 'role')
@@ -229,14 +244,15 @@ async fn waiting_channel<'a>(
     Ok(channel.id)
 }
 
-fn is_in(ctx: &Context, guild: GuildId, user: UserId, channel: ChannelId) -> bool {
-    ctx.cache.guild(guild).is_some_and(|guild| {
-        guild
-            .voice_states
-            .get(&user)
-            .and_then(|state| state.channel_id)
-            == Some(channel)
-    })
+pub(super) fn is_in(ctx: &Context, guild: GuildId, user: UserId, channel: ChannelId) -> bool {
+    ctx.cache.unavailable_guilds().get(&guild).is_none()
+        && ctx.cache.guild(guild).is_some_and(|guild| {
+            guild
+                .voice_states
+                .get(&user)
+                .and_then(|state| state.channel_id)
+                == Some(channel)
+        })
 }
 
 pub(super) async fn redirect_uninvited(
@@ -301,6 +317,9 @@ pub(super) async fn change(
     guild_id: GuildId,
     interaction: &ComponentInteraction,
 ) -> Result<&'static str> {
+    if transfer::handles(&interaction.data.custom_id) {
+        return transfer::change(ctx, pool, guild_id, interaction).await;
+    }
     let guild = guild_id.to_string();
     let channel = interaction.channel_id.to_string();
     let id = interaction.data.custom_id.as_str();
@@ -471,6 +490,7 @@ fn desired_overwrites(
     acl: &Room,
     users: &[(UserId, String)],
     bot: UserId,
+    former_owner: Option<UserId>,
 ) -> Result<Vec<PermissionOverwrite>> {
     let connect = Permissions::CONNECT;
     let view = Permissions::VIEW_CHANNEL;
@@ -482,6 +502,11 @@ fn desired_overwrites(
         let mut clean = overwrite.clone();
         clean.allow.remove(mask);
         clean.deny.remove(mask);
+        if former_owner.is_some_and(|user| clean.kind == PermissionOverwriteType::Member(user)) {
+            clean
+                .allow
+                .remove(super::tempvoice::owner_permissions(true));
+        }
         entries.insert(overwrite_key(overwrite), clean);
     }
     for overwrite in &baseline.permission_overwrites {
@@ -567,6 +592,7 @@ async fn apply(ctx: &Context, pool: &PgPool, guild: &str, channel: &str) -> Resu
     if !queued {
         return Ok(());
     }
+    let transfer = transfer::pending(&mut tx, guild, channel).await?;
     let acl: Room = sqlx::query_as(ROOM_QUERY)
         .bind(guild)
         .bind(channel)
@@ -588,18 +614,38 @@ async fn apply(ctx: &Context, pool: &PgPool, guild: &str, channel: &str) -> Resu
         );
         let baseline =
             discord_channel(ctx, guild, acl.category.as_deref().unwrap_or(&acl.creator)).await?;
-        let expected =
-            desired_overwrites(&room, &baseline, &acl, &users, ctx.cache.current_user().id)?;
-        let mut current = room.permission_overwrites;
-        current.sort_unstable_by_key(overwrite_key);
-        if current != expected {
-            room.id
-                .edit(&ctx.http, EditChannel::new().permissions(expected))
-                .await?;
+        let expected = desired_overwrites(
+            &room,
+            &baseline,
+            &acl,
+            &users,
+            ctx.cache.current_user().id,
+            transfer.as_ref().map(|move_| move_.former_owner),
+        )?;
+        if let Some(move_) = &transfer {
+            move_.apply(ctx, &room, expected, &users).await?;
+        } else {
+            let mut current = room.permission_overwrites;
+            current.sort_unstable_by_key(overwrite_key);
+            if current != expected {
+                room.id
+                    .edit(&ctx.http, EditChannel::new().permissions(expected))
+                    .await?;
+            }
         }
         Ok::<(), anyhow::Error>(())
     })
     .await??;
+    if transfer.is_some() {
+        sqlx::query(
+            "UPDATE temp_voice_channels SET settings = settings - 'owner_transfer_event'
+                     WHERE guild_id = $1 AND channel_id = $2",
+        )
+        .bind(guild)
+        .bind(channel)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "DELETE FROM temp_voice_acl_reconciliation WHERE guild_id = $1 AND channel_id = $2",
     )
@@ -661,7 +707,7 @@ mod tests {
             (UserId::new(23), "blocked".to_owned()),
         ];
         let overwrites =
-            desired_overwrites(&room, &baseline, &acl, &users, UserId::new(24)).unwrap();
+            desired_overwrites(&room, &baseline, &acl, &users, UserId::new(24), None).unwrap();
         let mask = Permissions::CONNECT;
         assert!(overwrites.iter().any(|entry| entry.kind
             == PermissionOverwriteType::Role(RoleId::new(5116))

@@ -89,25 +89,13 @@ async fn links(
     headers: HeaderMap,
 ) -> Result<Json<Vec<LinkResponse>>, ApiError> {
     let session = member(&state, &headers, &guild, false).await?;
-    let mut profiles = Vec::new();
-    for link in state
-        .app
-        .storage
-        .list_linked_accounts(&guild, &session.user.id)
+    let actor = pob::GuildMember::new(&guild, &session.user.id).map_err(domain_error)?;
+    let profiles = super::member_profiles(&state.app.storage, actor)
         .await
         .map_err(domain_error)?
-    {
-        let Some(provider) = MemberLinkProvider::from_provider(&link.provider) else {
-            continue;
-        };
-        if let Ok(profile) = provider.profile(&link.provider_subject) {
-            profiles.push(LinkResponse {
-                profile,
-                verified: !link.is_self_reported(),
-            });
-        }
-    }
-    profiles.sort_unstable_by_key(|link| link.profile.provider.provider());
+        .into_iter()
+        .map(|(profile, verified)| LinkResponse { profile, verified })
+        .collect();
     Ok(Json(profiles))
 }
 
