@@ -1,11 +1,13 @@
 # Noctis migrator
 
-This ETL slice defines 70 direct projections from 69 MariaDB sources.
+The migrator defines 70 direct projections. Some projections combine inputs
+from multiple source tables or write different parts of a table to separate
+destinations.
 The [source coverage matrix](source-coverage.csv) lists 162 MariaDB tables.
 At the 2026-12-02 catalog review, 84 contained rows. Applying the current
 matrix to those 84 gives 66 marked for import, 15 deferred and 3 excluded.
-The importer rechecks table counts on each run. A populated deferred table
-blocks both `--apply` and `--verify`.
+The importer checks whether deferred tables contain rows on each run.
+A populated deferred table blocks both `--apply` and `--verify`.
 
 Tables marked for import can still contain unsupported rows. For example,
 the importer stages ten supported recurring job kinds for operator activation.
