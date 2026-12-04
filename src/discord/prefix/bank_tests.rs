@@ -157,7 +157,7 @@ async fn seed_projected_wallet(pool: &PgPool, guild: &str, wallet: i64, bank: i6
 
 #[tokio::test]
 #[ignore = "requires disposable loopback PostgreSQL and NOCTIS_COMMUNITY_ENABLED=true"]
-async fn database_wallet_aliases_book_once_under_the_same_policy_as_slash() {
+async fn postgres_wallet_aliases_book_once_under_the_same_policy_as_slash() {
     let url =
         std::env::var("M02_WALLET_TEST_DATABASE_URL").expect("set the M-02 wallet fixture URL");
     let options = PgConnectOptions::from_str(&url).unwrap();
