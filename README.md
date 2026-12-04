@@ -190,6 +190,15 @@ cargo run
 
 Without `DATABASE_URL`, configuration is kept only in memory and is lost when the process exits.
 
+Start the bot without its dashboard HTTP service with `cargo run --locked -- --bot-only`.
+This mode uses the bot token and application ID for an online connection and
+skips the HTTP listener and dashboard OAuth settings. Storage and encryption
+preflight checks still apply to the configured database.
+
+For a local startup check, run `OFFLINE_MODE=true cargo run --locked -- --bot-only`.
+This skips the Discord connection and does not need a Discord token, OAuth
+secret, or application ID. Run without `DATABASE_URL` for volatile storage.
+
 ## A minimal Lua module
 
 ```lua
