@@ -8,6 +8,7 @@ mod active;
 mod archive;
 mod cms;
 mod global;
+mod knowledge;
 mod logging;
 mod network;
 mod poe2;
@@ -75,6 +76,7 @@ pub(crate) fn mappings() -> impl Iterator<Item = Dataset> {
         .chain(reference::DATASETS)
         .chain(archive::DATASETS)
         .chain(cms::DATASETS)
+        .chain(knowledge::DATASETS)
         .copied()
 }
 
@@ -493,6 +495,7 @@ impl Dataset {
         }
         logging::project(self.source, &mut record)?;
         reference::validate(self.target, row, &record)?;
+        knowledge::validate(self.target, row, &record)?;
         Ok(record)
     }
 
@@ -531,7 +534,9 @@ impl Dataset {
                 ));
             }
         }
-        let conflict = if updates.is_empty() {
+        // Wiki replay must never replace a live draft, publication, revision or grant.
+        // The normal read-back and checksum check rejects a differing conflict.
+        let conflict = if updates.is_empty() || knowledge::initial_replay_only(table) {
             "DO NOTHING".to_owned()
         } else {
             format!("DO UPDATE SET {updates}")
