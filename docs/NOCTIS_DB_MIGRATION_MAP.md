@@ -65,7 +65,8 @@ For each source table, check the disposition enforced by the [importer's coverag
 | --- | --- | --- | --- |
 | `member_xp`, `leveling_settings`, `level_rewards`, `xp_events` | ~720 | `member_progress` + `member_xp_details` + `level_rewards` + `xp_events` | Preserve exact `text_xp`, `voice_xp`, `level`, `message_count`, `voice_seconds`, and 7 active role reward tiers |
 | `member_xp_snapshots` | ~112k (~14 MB) | `member_xp_snapshots` (partitioned or indexed by `(guild_id, snapshot_date, user_id)`) | Batch-import (`COPY` / multi-row `INSERT`) preserving historical XP charts |
-| `economy_wallets`, `economy_transactions` | Empty | `member_progress.coins` + `economy_bank_balances` + `economy_ledger` | Support both wallet & bank balances |
+| `economy_wallets` | Empty at catalog review | `member_progress`, `economy_bank_balances` | Import the wallet balance and last claim into member progression and the bank balance into the guild's bank record. |
+| `economy_transactions` | Empty at catalog review | `economy_ledger` (proposed) | Import remains deferred until the participants, signed deltas and transaction provenance can be reconciled. A populated source blocks apply and verification. |
 | `reputation`, `reputation_events` | Empty | `member_progress.reputation` + `reputation_events` | Full parity |
 | `daily_blessing_config`, `daily_blessing_messages`, `daily_blessing_recipients` | ~661 | New `daily_blessing_*` tables (`0073`) | **High priority:** migrates 571 curated messages, 89 recipient histories, and 21:37 schedule |
 | `lfg_requests`, `lfg_claims` | ~3 | New `carry_lfg_requests`, `carry_lfg_claims` (`0073`) | Migrate active carry/LFG posts |
@@ -78,7 +79,7 @@ For each source table, check the disposition enforced by the [importer's coverag
 ### E. Path of Exile, PoB, PoE2 Crafting & Member Links
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
 | --- | --- | --- | --- |
-| `member_links` | Empty | `linked_accounts` / `game_account_links` | Unified identity parity |
+| `member_links` | Empty at catalog review | `linked_accounts` | The importer restores unverified PoE profiles in their source guild. Unsupported providers, verification flags or conflicting identities abort the transaction. See the [accepted source formats](../tools/noctis-migrator/ACTIVE-HANDOFF.md#memberlinks-replay). |
 | `poe_economy` (`poe_price_history`, `poe_price_watchlist`), `poe_builds`, `poe_build_snapshots` | Schema active | New `poe_*` tables (`0074`) | Keep strict PoE 1 vs PoE 2 namespace separation |
 | `pob_builds`, `pob_build_versions`, `pob_proposals`, `pob_comments`, `pob_reactions`, `pob_storage_usage`, `pob_user_files`, `pob_poe_oauth_tokens` | ~20+ | New `pob_*` tables (`0074`) | **Re-encrypt `pob_poe_oauth_tokens` under `CredentialCrypto`**, never log/export raw tokens |
 | `poe2_affixes`, `poe2_affix_tiers`, `poe2_build`, `poe2_build_asset`, `poe2_currencies`, `poe2_economy_currency`, `poe2_economy_meta`, `poe2_meta_build`, `poe2_meta_history`, `poe2_meta_league`, `poe2_mods`, `poe2_mod_exclusions`, `poe2_omens`, `poe2_recipes`, `poe2_trade_stats` | ~23,000+ | New `poe2_*` tables (`0075`) | Batch-import all reference crafting/meta/economy tables; validate `DOUBLE PRECISION` finiteness |

@@ -163,3 +163,15 @@ CREATE TABLE knowledge_editors (
     created_at TIMESTAMP NOT NULL,
     PRIMARY KEY (guild_id, user_id)
 ) ENGINE=InnoDB;
+
+CREATE TABLE member_links (
+    guild_id BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    provider VARCHAR(32) NOT NULL,
+    external_id VARCHAR(191) NOT NULL,
+    external_name VARCHAR(191) NOT NULL,
+    url VARCHAR(512) NOT NULL,
+    verified TINYINT(1) NOT NULL,
+    updated_at TIMESTAMP NOT NULL,
+    PRIMARY KEY (guild_id, user_id, provider)
+) ENGINE=InnoDB;

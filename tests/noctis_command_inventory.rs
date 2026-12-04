@@ -99,11 +99,17 @@ async fn noctis_documented_inventory_counts_names_and_lists_current_manifest_mat
     let prefix_translations = BTreeMap::from([
         ("claim", "/ticket claim (tickets/ticket)"),
         ("close", "/ticket close (tickets/ticket)"),
+        ("deposit", "/bank deposit (progression/bank)"),
         ("help", "/legacy help (noctis_compat/legacy_help)"),
         ("links", "/poe links (memberlinks/poe_links)"),
         ("reloadlua", "host.command_router/reloadscripts"),
         ("reloadscripts", "host.command_router/reloadscripts"),
         ("remindme", "/remind (scheduler/remind)"),
+        (
+            "reptop",
+            "/leaderboard metric:reputation (progression/leaderboard)",
+        ),
+        ("withdraw", "/bank withdraw (progression/bank)"),
     ]);
     let mut matched_lua_names = 0;
     println!("origin\tname\tRustyBot manifest matches or host prefix translations");

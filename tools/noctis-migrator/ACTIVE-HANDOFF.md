@@ -33,9 +33,34 @@ them. Reconcile ambiguous Discord deliveries against their original receipt.
 | `autoroles`, `module_settings`, `module_state`, `social_feeds` | Confirm a fixed mapping to installed modules and currently authorized roles and channels. Applying stale role masks or assuming outbound destinations from text could activate privileged or external actions. |
 | CMS game pages, posts, revisions, post taxonomy links and Discord templates | Branding and taxonomy definitions replay. Post taxonomy links have only post and taxonomy IDs in the source. They need a supported parent post mapping and a same-guild match on both ends. CMS posts and revisions need a verified block and revision snapshot format, plus evidence linking the published version to its contents. Game pages need validated section, navigation and reference formats. Discord templates need validated embeds, components and destination ownership. |
 | Wiki pages, revisions and editor grants | Verified source keys and explicit revision links support the plain-summary subset described below. Nonempty sections require the source section format and a validated renderer. Live Wiki publication requires explicit review in the portal. |
+| MemberLinks | Unverified PoE profiles replay into the guild and user identities used by Discord and the dashboard. Verified flags, ambiguous ownership and other formats stop replay. |
 | Community game catalog | The global catalog imports with original visibility. Any future role or announcement channel requires verified guild attribution. |
 | PoE2 reference data | Source series, pattern sets, recipes, version observations and ordered reconstructed builds now replay. The craft and dashboard workers must read these identities. The asset refresher must independently verify a local file before treating a source freshness observation as a verified cache hit. |
 | `voice_state_cache` | The source contains ephemeral Discord session identifiers. Keep the cache in the private source backup under its existing retention rules. Rebuild live sessions from Discord after reconnect; do not accrue XP from the backup. |
+
+### MemberLinks replay
+
+`member_links` identifies accounts by `(guild_id, user_id, provider)`. The
+source guild must exist. A flag of `verified = 0` maps to the native
+self-reported representation in `linked_accounts`. The update timestamp is
+the recorded profile time. No role is assigned. A nonzero flag requires
+evidence of who verified the account, how ownership was established and
+whether any role or protected state should carry over.
+
+The accepted `poe_account` shape pairs a literal ASCII account name and its
+canonical HTTPS Path of Exile profile URL. `poe_ninja` requires a canonical
+HTTPS `poe.ninja/profile/` URL with one account segment. The external ID
+must match the segment or the entire URL. The reader reconstructs the
+canonical link. The separate display label stays in the source because
+MemberLinks has no corresponding display field.
+
+An inconsistent URL, unsupported provider, multiple claims within a guild,
+missing guild or conflicting target link aborts replay. PostgreSQL's native
+owner and subject keys protect local identities. The importer adds rows
+without replacing existing profiles and verifies the checksum and count of
+profiles it manages. Independently created profiles remain outside that
+count. Native guild privacy export and erasure cover the imported profiles.
+Finish replay before enabling writers. An accepted erasure seals the import.
 
 ### Wiki replay
 
