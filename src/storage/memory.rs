@@ -58,6 +58,8 @@ type MemberKey = (String, String);
 type ReputationKey = (String, String);
 type NoctisXpSnapshotKey = (String, String, Date);
 
+mod bank;
+
 #[derive(Clone, Default)]
 pub struct MemoryStore {
     pub(super) noctis_xp_snapshots: Arc<DashMap<NoctisXpSnapshotKey, super::MemberXpSnapshot>>,
@@ -76,6 +78,8 @@ pub struct MemoryStore {
     pub(crate) ping_failure_injected: Arc<std::sync::atomic::AtomicBool>,
 
     progression: Arc<DashMap<MemberKey, MemberProgress>>,
+
+    bank: Arc<Mutex<bank::MemoryBank>>,
 
     reputation_cooldowns: Arc<DashMap<ReputationKey, Timestamp>>,
 
@@ -795,7 +799,7 @@ impl MemoryStore {
         let key = (guild_id.to_owned(), user_id.to_owned());
         let progression_erased = self.progression.remove(&key).is_some();
 
-        let mut related_erased = 0;
+        let mut related_erased = self.bank_guard().erase_account(&key);
         self.noctis_xp_snapshots.retain(|(guild, user, _), _| {
             let keep = guild != guild_id || user != user_id;
             related_erased += usize::from(!keep);
