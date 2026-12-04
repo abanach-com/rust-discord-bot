@@ -6,6 +6,8 @@ use rusty_discord_bot::{datetime::Timestamp, integrations::CredentialCrypto, sto
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+#[path = "noctis_readers/editor_grants.rs"]
+mod editor_grants;
 #[path = "noctis_readers/editorial.rs"]
 mod editorial;
 
@@ -98,6 +100,14 @@ async fn web(pool: &PgPool, crypto: Arc<CredentialCrypto>, former_member: bool) 
     }
     let bob = actors.pop().unwrap();
     let alice = actors.pop().unwrap();
+    start_web(state, alice, bob).await
+}
+
+async fn start_web(
+    state: rusty_discord_bot::web::WebState,
+    alice: Actor,
+    bob: Actor,
+) -> WebFixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {

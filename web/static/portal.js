@@ -12,6 +12,8 @@ const editorGuild = byId("editor-guild");
 const editorKind = byId("editor-kind");
 const editorStatus = byId("admin-status");
 const editorForm = byId("editor-form");
+const wikiEditorGrantForm = byId("wiki-editor-grant-form");
+const wikiEditorUserId = byId("wiki-editor-user-id");
 const brandingForm = byId("branding-form");
 const brandingSave = byId("branding-save");
 const blessingForm = byId("blessing-form");
@@ -295,6 +297,7 @@ async function loadEditorList(success) {
   const generation = ++editorGeneration;
   const base = adminBase();
   const readOnly = editorKind.value.startsWith("operations/");
+  const editorGrants = editorKind.value === "knowledge-editors";
   const seasons = editorKind.value === "timeline/seasons";
   const blessings = editorKind.value === "daily-blessing/messages";
   editorNew.hidden = true;
@@ -313,11 +316,18 @@ async function loadEditorList(success) {
     }
     const entries = await requestJson(pagePath(base, editorOffset));
     if (generation !== editorGeneration || base !== adminBase()) return;
-    editorNew.hidden = readOnly;
+    editorNew.hidden = readOnly || editorGrants;
+    wikiEditorGrantForm.hidden = !editorGrants;
     for (const entry of entries) {
       const item = document.createElement("li");
       if (readOnly) {
         item.append(element("pre", JSON.stringify(entry, null, 2)));
+      } else if (editorGrants) {
+        const revoke = action("Cofnij dostęp", () => changeWikiEditorGrant(base, "DELETE", entry.user_id, revoke, entry.source_grant));
+        revoke.setAttribute("aria-label", `Cofnij dostęp użytkownika ${entry.user_id}`);
+        item.append(element("strong", entry.user_id), element("span", formatDate(entry.granted_at)));
+        if (entry.source_grant) item.append(element("span", "Z importu Noctisa"));
+        item.append(revoke);
       } else if (blessings) {
         const label = entry.body.length > 120 ? `${entry.body.slice(0, 120)}…` : entry.body;
         item.append(action(label, () => fillBlessing(entry)), element("span", entry.enabled ? "Aktywna" : "Wyłączona"));
@@ -340,6 +350,44 @@ async function loadEditorList(success) {
     if (generation === editorGeneration) editorStatus.textContent = error.message;
   }
 }
+
+async function changeWikiEditorGrant(base, method, userId, button, imported = false) {
+  if (base !== adminBase() || wikiEditorGrantForm.hidden || button.disabled) return;
+  if (imported && !window.confirm("Cofnięcie tego dostępu zamknie możliwość ponownego importu Noctisa. Cofnąć dostęp?")) return;
+  const selection = selectionGeneration;
+  const grant = method === "POST";
+  const headers = { "x-csrf-token": csrf };
+  const options = { method, headers };
+  let path = base;
+  if (grant) {
+    headers["content-type"] = "application/json";
+    options.body = JSON.stringify({ user_id: userId });
+  } else {
+    path += `/${encodeURIComponent(userId)}`;
+    if (imported) path += "?confirm_import_seal=true";
+  }
+
+  button.disabled = true;
+  try {
+    await request(path, options);
+    if (selection !== selectionGeneration) return;
+    if (grant) {
+      wikiEditorGrantForm.reset();
+      editorOffset = 0;
+    }
+    await loadEditorList(grant ? "Nadano dostęp do edycji wiki." : "Cofnięto dostęp do edycji wiki.");
+  } catch (error) {
+    if (selection === selectionGeneration) editorStatus.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+wikiEditorGrantForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const button = wikiEditorGrantForm.querySelector("button");
+  changeWikiEditorGrant(adminBase(), "POST", wikiEditorUserId.value, button);
+});
 
 function refreshEditorKinds() {
   const manager = editorGuild.selectedOptions[0]?.dataset.manager === "true";
@@ -746,6 +794,8 @@ for (const select of [editorGuild, editorKind]) {
   select.addEventListener("change", () => {
     selectionGeneration++;
     editorForm.hidden = true;
+    wikiEditorGrantForm.hidden = true;
+    wikiEditorGrantForm.reset();
     revisionSection.hidden = true;
     blessingForm.hidden = true;
     brandingForm.hidden = true;

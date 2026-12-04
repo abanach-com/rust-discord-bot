@@ -403,6 +403,23 @@ pub async fn ensure_guild_access(
     session: &Session,
     guild_id: &str,
 ) -> Result<(), ApiError> {
+    check_guild_access(state, session, guild_id, true).await
+}
+
+pub(super) async fn ensure_current_guild_access(
+    state: &WebState,
+    session: &Session,
+    guild_id: &str,
+) -> Result<(), ApiError> {
+    check_guild_access(state, session, guild_id, false).await
+}
+
+async fn check_guild_access(
+    state: &WebState,
+    session: &Session,
+    guild_id: &str,
+    allow_cached: bool,
+) -> Result<(), ApiError> {
     if !session.guilds.iter().any(|guild| guild.id == guild_id) {
         return Err(ApiError::forbidden(
             "You do not have permission to manage this server.",
@@ -412,7 +429,8 @@ pub async fn ensure_guild_access(
     let cache_key = (session.user.id.clone(), guild_id.to_owned());
     let now = Timestamp::now();
 
-    if let Some(entry) = state.permissions_cache.get(&cache_key)
+    if allow_cached
+        && let Some(entry) = state.permissions_cache.get(&cache_key)
         && now - entry.checked_at < SignedDuration::from_secs(GUILD_PERMISSIONS_CACHE_TTL_SECONDS)
     {
         if entry.can_manage {
@@ -467,14 +485,25 @@ pub async fn ensure_guild_member_access(
         return Ok(());
     }
 
-    // 4. In live mode with Discord API: verify membership via Bot token
+    if discord_guild_has_member(state, guild_id, &session.user.id).await? {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("You are not a member of this server."))
+    }
+}
+
+pub(super) async fn discord_guild_has_member(
+    state: &WebState,
+    guild_id: &str,
+    user_id: &str,
+) -> Result<bool, ApiError> {
     crate::storage::validate_snowflake("guild_id", guild_id)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    crate::storage::validate_snowflake("user_id", &session.user.id)
+    crate::storage::validate_snowflake("user_id", user_id)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let base_url = &state.app.config.discord_api_base_url;
-    let member_url = format!("{base_url}/guilds/{guild_id}/members/{}", session.user.id);
+    let member_url = format!("{base_url}/guilds/{guild_id}/members/{user_id}");
     let response = state
         .app
         .http_client
@@ -485,18 +514,15 @@ pub async fn ensure_guild_member_access(
         )
         .send()
         .await
-        .map_err(ApiError::upstream)?;
+        .map_err(|error| ApiError::upstream(error.without_url()))?;
 
     match response.status() {
-        StatusCode::OK => Ok(()),
-        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => {
-            Err(ApiError::forbidden("You are not a member of this server."))
-        }
+        StatusCode::OK => Ok(true),
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => Ok(false),
         status => {
             tracing::warn!(
                 %status,
                 guild_id,
-                user_id = %session.user.id,
                 "Discord API returned error when checking guild membership; failing closed"
             );
             Err(ApiError::forbidden(

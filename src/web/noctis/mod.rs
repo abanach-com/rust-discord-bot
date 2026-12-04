@@ -23,6 +23,7 @@ mod blessing;
 mod branding;
 mod catalogue;
 mod content;
+mod editor_grants;
 mod operations;
 mod timeline;
 
@@ -36,6 +37,7 @@ pub(super) fn router() -> Router<WebState> {
         .merge(branding::router())
         .merge(catalogue::router())
         .merge(content::router())
+        .merge(editor_grants::router())
         .merge(operations::router())
         .merge(timeline::router())
 }
