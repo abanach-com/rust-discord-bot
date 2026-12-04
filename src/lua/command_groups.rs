@@ -4,7 +4,7 @@ use super::{
     LuaCommandDefinition, LuaCommandOption, LuaInstallationContext, LuaInteractionContext,
     LuaOptionKind,
 };
-use crate::discord::commands::HOST_COMMAND_NAMES;
+use crate::discord::{commands::HOST_COMMAND_NAMES, operator::RELOAD_NAMES};
 
 #[derive(Default)]
 pub(super) struct CommandGroups {
@@ -26,6 +26,9 @@ impl CommandGroups {
             if HOST_COMMAND_NAMES.contains(&command.name.as_str()) {
                 return Err(format!("reserved host command /{}", command.name));
             }
+            if RELOAD_NAMES.contains(&command.name.as_str()) {
+                return Err(format!("reserved host prefix !{}", command.name));
+            }
             command_names.insert(command.name.as_str());
             for alias in &command.prefix_aliases {
                 if groups
@@ -39,6 +42,7 @@ impl CommandGroups {
             command.validate_options_order()?;
             if let Some(root) = &command.slash_group {
                 if HOST_COMMAND_NAMES.contains(&root.as_str())
+                    || RELOAD_NAMES.contains(&root.as_str())
                     || !can_consolidate(command)
                     || command.options.iter().any(|option| is_branch(option.kind))
                 {
@@ -120,6 +124,7 @@ impl CommandGroups {
             if command_names.contains(alias.as_str())
                 || roots.contains_key(alias)
                 || HOST_COMMAND_NAMES.contains(&alias.as_str())
+                || RELOAD_NAMES.contains(&alias.as_str())
             {
                 return Err(format!(
                     "prefix alias !{alias} collides with a command or slash group"

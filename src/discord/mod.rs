@@ -28,6 +28,7 @@ mod noctis_modmail;
 pub mod noctis_recurring;
 mod noctis_tiers;
 mod noctis_xp;
+pub(crate) mod operator;
 mod probot_log;
 pub mod progression;
 pub mod quotes;

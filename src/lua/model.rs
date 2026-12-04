@@ -43,7 +43,7 @@ pub struct LuaModuleManifest {
     pub folder: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LuaCommandDefinition {
     pub name: String,
     /// Optional slash root to register with this command as a subcommand.
@@ -169,7 +169,7 @@ pub enum LuaInteractionContext {
     PrivateChannel,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LuaCommandOption {
     #[serde(rename = "type")]
     pub kind: LuaOptionKind,
@@ -193,13 +193,13 @@ pub struct LuaCommandOption {
     pub max_length: Option<u16>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LuaCommandChoice {
     pub name: String,
     pub value: Value,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LuaOptionKind {
     String,
