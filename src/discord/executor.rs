@@ -20,7 +20,8 @@ use serenity::{
 
 use crate::{
     AppState,
-    lua::{LuaAction, TagOperation},
+    lua::{LuaAction, ProgressionOperation, TagOperation},
+    rate_limit::RateLimitQuota,
 };
 
 use super::{
@@ -1387,6 +1388,22 @@ pub(super) async fn execute_action(
         }
 
         LuaAction::Progression { operation } => {
+            // Both transports carry a Discord event ID. A repeat in this process
+            // must not apply a second move, even if an earlier reply was lost.
+            if module_id == "progression"
+                && matches!(operation, ProgressionOperation::BankMove { .. })
+                && origin.enforce_actor_permissions
+                && let (Some(guild), Some(id)) = (origin.guild_id, &origin.interaction_id)
+                && !state
+                    .rate_limiter
+                    .check_rate_limit(
+                        &format!("bank_event:{guild}:{id}"),
+                        RateLimitQuota::new(1, 600),
+                    )
+                    .allowed
+            {
+                return Ok(None);
+            }
             progression::execute(
                 ctx,
                 state,

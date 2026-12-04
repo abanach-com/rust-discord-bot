@@ -25,6 +25,7 @@ use super::{
 };
 
 pub(super) const SETTINGS_ID: &str = "host.command_router";
+const BANK_ALIASES: &[&str] = &["deposit", "withdraw"];
 
 pub(super) async fn set_enabled(
     storage: &Storage,
@@ -97,7 +98,8 @@ pub(super) async fn handle(
     } else if !reload
         && (custom_pool.is_none()
             || HOST_COMMAND_NAMES.contains(&root.as_str())
-            || matches!(root.as_str(), "remindme" | "claim" | "close")
+            || BANK_ALIASES.contains(&root.as_str())
+            || matches!(root.as_str(), "remindme" | "reptop" | "claim" | "close")
             || state.scripts.is_prefix_reserved(&root).await)
     {
         return Ok(());
@@ -237,6 +239,8 @@ fn valid_prefix_name(name: &str) -> bool {
 
 enum PrefixArguments<'a> {
     Manifest(&'a str),
+    Bank(&'static str, &'a str),
+    ReputationRanking(&'a str),
     NoctisReminder(&'a str),
     NoctisTrade(&'a str),
     NoctisMarket(&'a str),
@@ -251,6 +255,24 @@ impl PrefixArguments<'_> {
     fn parse(self, definitions: &[LuaCommandOption]) -> Result<Value> {
         match self {
             Self::Manifest(input) => parse_options(definitions, &tokenize(input)?),
+            Self::Bank(branch, input) => {
+                let definition = require_branch(definitions, branch)?;
+                let amount = input.trim();
+                let options = if amount.eq_ignore_ascii_case("all") {
+                    named_options(&definition.options, [])?
+                } else {
+                    ensure!(
+                        !amount.is_empty() && amount.bytes().all(|byte| byte.is_ascii_digit()),
+                        "expected an integer amount or all"
+                    );
+                    named_options(&definition.options, [("amount", amount)])?
+                };
+                Ok(json!({ (branch): options }))
+            }
+            Self::ReputationRanking(input) => {
+                ensure!(input.trim().is_empty(), "reptop takes no arguments");
+                named_options(definitions, [("metric", "reputation")])
+            }
             Self::NoctisTrade(input) => {
                 if let Some((item, price)) = input.split_once('|') {
                     return named_options(
@@ -420,7 +442,7 @@ fn require_branch<'a>(
     definitions
         .iter()
         .find(|option| option.name == name && matches!(option.kind, LuaOptionKind::Subcommand))
-        .context("legacy ticket operation has no matching subcommand")
+        .context("legacy operation has no matching subcommand")
 }
 
 fn prefix_arguments<'a>(
@@ -472,6 +494,22 @@ async fn resolve_route<'a>(
     if let Some(route) = scripts.command_route(root, None, true).await {
         let arguments = prefix_arguments(&route, root, &leaf, tail);
         return Some((route, arguments));
+    }
+    if let Some(&branch) = BANK_ALIASES.iter().find(|&&branch| branch == root) {
+        let route = scripts.command_route("bank", None, true).await?;
+        if route.module_id() == "progression"
+            && route.definition().name == "bank"
+            && require_branch(&route.definition().options, branch).is_ok()
+        {
+            return Some((route, PrefixArguments::Bank(branch, tail)));
+        }
+    }
+    if root == "reptop"
+        && let Some(route) = scripts.command_route("leaderboard", None, true).await
+        && route.module_id() == "progression"
+        && route.definition().name == "leaderboard"
+    {
+        return Some((route, PrefixArguments::ReputationRanking(tail)));
     }
     if let Some(branch) = match root {
         "claim" => Some("claim"),
@@ -761,6 +799,9 @@ async fn validate_ids(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod bank_tests;
 
 #[cfg(test)]
 mod tests {
