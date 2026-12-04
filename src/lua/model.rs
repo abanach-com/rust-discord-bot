@@ -9,8 +9,8 @@ use super::{
     economy::EconomyOperation,
     giveaway::GiveawayOperation,
     host_actions::{
-        self, LogCategory, LogEmbed, ModmailOperation, NoctisCatalogOperation, PoeOperation,
-        TempVoiceOperation,
+        self, LogCategory, LogEmbed, MemberLinksOperation, ModmailOperation,
+        NoctisCatalogOperation, PoeOperation, TempVoiceOperation,
     },
     moderation_cases::ModerationCaseOperation,
     progression::ProgressionOperation,
@@ -368,6 +368,9 @@ pub enum LuaAction {
         game: crate::integrations::providers::gaming_hub::PoeGame,
         operation: PoeOperation,
     },
+    MemberLinks {
+        operation: MemberLinksOperation,
+    },
     NoctisCatalog {
         operation: NoctisCatalogOperation,
     },
@@ -420,7 +423,8 @@ impl LuaAction {
             Self::TempVoice { .. } => "temp_voice",
             Self::LogEmbed { .. } => "log_embed",
             Self::Modmail { .. } => "modmail",
-            Self::Poe { .. } => "poe_read",
+            Self::Poe { operation, .. } => operation.policy_key(),
+            Self::MemberLinks { .. } => "member_links",
             Self::NoctisCatalog { .. } => "noctis_catalog",
             Self::RenderCard { .. } => "render_card",
             Self::PublishSubmission { .. } => "publish_submission",
@@ -434,6 +438,7 @@ impl LuaAction {
             Self::LogEmbed { categories, embed } => embed.validate(categories),
             Self::Modmail { operation } => operation.validate(),
             Self::Poe { operation, .. } => operation.validate(),
+            Self::MemberLinks { operation } => operation.validate(),
             Self::NoctisCatalog { operation } => operation.validate(),
             Self::RenderCard { svg } => host_actions::validate_svg(svg),
             Self::Reply { content, .. } => validate_content(content),

@@ -41,6 +41,43 @@ local function market(leaf, description)
     return command(leaf, description, { leaf }, options)
 end
 
+local function watchlist()
+    return command("watchlist", "Manage your currency price alerts", { "watchlist" }, {
+        { type = "string", name = "operation", description = "List, set or remove a price watch",
+            choices = {
+                { name = "List", value = "list" },
+                { name = "Set", value = "set" },
+                { name = "Remove", value = "remove" },
+            } },
+        game_option(),
+        { type = "string", name = "item", description = "Currency name", min_length = 1, max_length = 120 },
+        { type = "string", name = "direction", description = "When to alert (inclusive)",
+            choices = {
+                { name = "At or above", value = "above" },
+                { name = "At or below", value = "below" },
+            } },
+        { type = "number", name = "threshold", description = "Positive threshold in Chaos Orbs" },
+        { type = "string", name = "league", description = "Economy league (defaults to the configured league)",
+            min_length = 1, max_length = 120 },
+    })
+end
+
+local function watch_operation(options, league)
+    local operation = options.operation or "list"
+    if operation == "list" and not (options.item or options.direction or options.threshold or options.league) then
+        return { op = "watch_list" }
+    end
+    if options.item and league and league ~= "" then
+        if operation == "set" and options.direction and options.threshold and options.threshold > 0 then
+            return { op = "watch_set", league = league, item = options.item,
+                direction = options.direction, threshold = options.threshold }
+        end
+        if operation == "remove" and not (options.direction or options.threshold) then
+            return { op = "watch_remove", league = league, item = options.item }
+        end
+    end
+end
+
 local function clean(value, max_length)
     if type(value) ~= "string" then return nil end
     local cleaned = value:gsub("[%c]", " "):match("^%s*(.-)%s*$")
@@ -66,6 +103,7 @@ return {
             market("price", "Read a current currency price or the market snapshot"),
             market("trend", "Read the currency trend and its counter currency"),
             market("league", "Read the selected economy league"),
+            watchlist(),
             command("pob", "List builds visible to you", { "pob" }, { game_option() }),
             command("help", "List available economy and trade commands", { "poehelp", "poeinfo" }),
         },
@@ -75,6 +113,7 @@ return {
             properties = {
                 trade_channel_id = { type = "string", pattern = "^([1-9][0-9]{0,19})?$" },
                 default_game = { type = "string", enum = { "poe1", "poe2" } },
+                watch_dms_enabled = { type = "boolean" },
                 league_poe1 = { type = "string", maxLength = 120 },
                 league_poe2 = { type = "string", maxLength = 120 },
             },
@@ -90,7 +129,14 @@ return {
         end
         local action = name:sub(5)
         if action == "help" then
-            return { reply("Use /poe price, trend, league, wts, wtb or pob.", true) }
+            return { reply("Use /poe price, trend, league, watchlist, wts, wtb or pob.", true) }
+        end
+        if action == "watchlist" then
+            local operation = watch_operation(options, options.league or config["league_" .. game])
+            if not operation then
+                return { reply("List your watches, set a currency with a league, direction and positive Chaos threshold, or remove a currency with its league.", true) }
+            end
+            return { { type = "poe", game = game, operation = operation } }
         end
         if action == "pob" then
             return { { type = "poe", game = game, operation = { op = "planner_list" } } }
