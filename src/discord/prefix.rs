@@ -20,10 +20,11 @@ use super::{
     custom_commands,
     executor::{self, ActionOrigin, CommandDelivery},
     handler::{LuaCommandResult, LuaInvocation, command_denial, invoke_lua_command},
+    operator,
     scheduler::{DeliveryAccessContext, calculate_effective_channel_permissions},
 };
 
-const SETTINGS_ID: &str = "host.command_router";
+pub(super) const SETTINGS_ID: &str = "host.command_router";
 
 pub(super) async fn set_enabled(
     storage: &Storage,
@@ -76,7 +77,12 @@ pub(super) async fn handle(
     }
 
     let tail = input[root_end..].trim_start();
-    let resolved = resolve_route(&state.scripts, &root, tail).await;
+    let reload = operator::RELOAD_NAMES.contains(&root.as_str());
+    let resolved = if reload {
+        None
+    } else {
+        resolve_route(&state.scripts, &root, tail).await
+    };
     if let Some((route, _)) = &resolved {
         let definition = route.definition();
         if !definition
@@ -88,10 +94,11 @@ pub(super) async fn handle(
         {
             return Ok(());
         }
-    } else if custom_pool.is_none()
-        || HOST_COMMAND_NAMES.contains(&root.as_str())
-        || matches!(root.as_str(), "remindme" | "claim" | "close")
-        || state.scripts.is_prefix_reserved(&root).await
+    } else if !reload
+        && (custom_pool.is_none()
+            || HOST_COMMAND_NAMES.contains(&root.as_str())
+            || matches!(root.as_str(), "remindme" | "claim" | "close")
+            || state.scripts.is_prefix_reserved(&root).await)
     {
         return Ok(());
     }
@@ -107,7 +114,7 @@ pub(super) async fn handle(
     }
 
     let custom_response = match (&resolved, custom_pool) {
-        (None, Some(pool)) => {
+        (None, Some(pool)) if !reload => {
             let Some(response) = custom_commands::exact_response(pool, &guild_id, &root).await?
             else {
                 return Ok(());
@@ -143,6 +150,9 @@ pub(super) async fn handle(
     };
     let locale = &access.guild.preferred_locale;
     let delivery = CommandDelivery::Prefix(message);
+    if reload {
+        return operator::reload_scripts(ctx, state, &origin, &delivery, locale, tail).await;
+    }
     let Some((route, arguments)) = resolved else {
         let Some(content) = custom_response else {
             return Ok(());

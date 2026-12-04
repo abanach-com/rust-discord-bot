@@ -197,7 +197,7 @@ precedence when reading the outstanding dependencies below.
 
 | Packages | Integration still required |
 | --- | --- |
-| admin, interactions, policy, privacy, scheduler | `moduleconfig` and `slashsync` require an administrative registration and configuration workflow. Legacy command ACLs and cooldown keys need M-03 translation. Privacy actions require the existing authenticated export/deletion workflow and migrated datasets. `saylater` and `runtasks` were bot-owner operations. `tasks` also had a legacy staff-gated slash entry. Keep these owner or staff boundaries before exposing equivalents. |
+| admin, interactions, policy, privacy, scheduler | `moduleconfig` and `slashsync` require an administrative registration and configuration workflow. Legacy command ACLs and cooldown keys need M-03 translation. Privacy actions require the existing authenticated export/deletion workflow and migrated datasets. The source inventory identifies `saylater` and `runtasks` as bot-owner operations and the `tasks` slash entry as staff-gated. Their argument contracts and exact effects still need the legacy handlers. |
 | ai, roles, reaction_roles, welcome, social, webhooks, threads | Compare actual handlers and scope. Role assignment and configured channels require guild tenancy and role hierarchy. Privileged configuration, webhooks and cross-service integrations require migrated settings and authorized Rust adapters. The same-name `ai` and `role` commands have distinct input contracts. |
 | moderation, logging, tickets, verification | The Rust moderation and ticket actions provide tenant and role checks. Legacy staff role mappings, review of action-specific permission and case semantics, ticket panels, verification, transcript settings and ProBot log lanes need M-03/M-05. Name matches such as `case`, `kick` and `warn` still need a behavior comparison. |
 | community, custom_commands, economy, levels, noctis, modmail, tempvoice | M-05 owns LFG/Carry, member and application workflows, bank transactions, wagers, XP/tier data, reputation history, schedules and the unported voice and Modmail branches. The existing `apply`, `games`, `daily`, `pay`, `balance`, `rank`, `leaderboard` and launcher commands need their domain data and behavior checks. Legacy bank wagering remains separate from the free coin flip. |
@@ -211,8 +211,16 @@ precedence when reading the outstanding dependencies below.
 | `help` | `!help [page-or-module]` and `/legacy help` list installed guild commands by page or module under `noctis_compat/legacy_help`. The catalog uses the guild settings and manifest permissions. The Rust host still reserves `/help` for help-forum workflows. |
 | `scripts` | `!scripts` and `/legacy scripts` show installed modules and effective guild enablement under `noctis_compat/scripts`. |
 | `status`, `metrics` | The runtime and metrics endpoints expose service diagnostics under their own access policy. A Discord runtime-status view remains open. |
-| `reloadscripts`, `reloadlua` | The legacy bot-owner check needs an equivalent authenticated administration path. Reload in Rust keeps the previous registry when validation fails. |
+| `reloadscripts`, `reloadlua` | `!reloadscripts` and `!reloadlua` take no arguments and atomically reload the local Lua registry. Both use the `host.command_router/reloadscripts` command policy and shared quota. The prefix bridge must be enabled in the invoking guild, and the Discord application owner must pass the usual channel access checks. |
 | `loadscript`, `unloadscript`, `loadlua`, `unloadlua` | Use an authorized install and configuration workflow with confined paths. Legacy owner-only runtime load aliases remain unavailable. |
+
+Reload reads the configured scripts directory for the running process and
+requires live Discord ownership verification, including the owner of a
+team-owned application. The registry serves every guild in that process.
+Changes to command declarations require a restart so Discord registration
+matches the registry. Invalid candidates leave the active scripts in use.
+Replies go to the invoker by DM. The invoking guild's audit log records the
+request and result without script paths, contents or command arguments.
 
 ### Installation and interaction contexts
 

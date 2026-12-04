@@ -13,7 +13,7 @@ use mlua::{
     VmState,
 };
 use thiserror::Error;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 
 use super::{
     command_groups::CommandGroups,
@@ -45,6 +45,7 @@ pub struct LuaEngine {
     scripts_dir: Arc<PathBuf>,
     limits: LuaLimits,
     registry: Arc<RwLock<Registry>>,
+    reload_lock: Arc<Mutex<()>>,
     execution_slots: Arc<Semaphore>,
     guild_slots: Arc<dashmap::DashMap<String, Arc<Semaphore>>>,
     max_parallel: usize,
@@ -59,6 +60,15 @@ struct Registry {
     command_groups: CommandGroups,
     event_to_modules: HashMap<String, Vec<String>>,
     installer_manifest: Option<InstallManifest>,
+}
+
+impl Registry {
+    fn command_declarations(&self) -> impl Iterator<Item = (&str, &[LuaCommandDefinition])> {
+        self.modules.iter().filter_map(|(id, module)| {
+            let commands = &module.manifest.commands;
+            (!commands.is_empty()).then_some((id.as_str(), commands.as_slice()))
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -116,6 +126,8 @@ pub enum LuaEngineError {
     InvalidModule { script: String, message: String },
     #[error("Lua command was reloaded before execution")]
     CommandChanged,
+    #[error("Lua command declarations changed and require Discord registration")]
+    ReloadRequiresRegistration,
     #[error("duplicate Lua module id {0}")]
     DuplicateModule(String),
     #[error("duplicate slash command /{0}")]
@@ -158,6 +170,7 @@ impl LuaEngine {
             scripts_dir: Arc::new(scripts_dir),
             limits,
             registry: Arc::new(RwLock::new(registry)),
+            reload_lock: Arc::new(Mutex::new(())),
             execution_slots: Arc::new(Semaphore::new(max_parallel)),
             guild_slots: Arc::new(dashmap::DashMap::new()),
             max_parallel,
@@ -224,11 +237,31 @@ impl LuaEngine {
     }
 
     pub async fn reload(&self) -> Result<usize, LuaEngineError> {
+        self.reload_inner(false).await
+    }
+
+    pub(crate) async fn reload_preserving_commands(&self) -> Result<usize, LuaEngineError> {
+        self.reload_inner(true).await
+    }
+
+    async fn reload_inner(&self, preserve_commands: bool) -> Result<usize, LuaEngineError> {
+        let _reload = self
+            .reload_lock
+            .try_lock()
+            .map_err(|_| LuaEngineError::Busy)?;
         let path = Arc::clone(&self.scripts_dir);
         let limits = self.limits;
         let next = tokio::task::spawn_blocking(move || build_registry(&path, limits)).await??;
+        let mut current = self.registry.write().await;
+        if preserve_commands
+            && !current
+                .command_declarations()
+                .eq(next.command_declarations())
+        {
+            return Err(LuaEngineError::ReloadRequiresRegistration);
+        }
         let count = next.modules.len();
-        *self.registry.write().await = next;
+        *current = next;
         Ok(count)
     }
 

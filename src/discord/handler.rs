@@ -30,7 +30,7 @@ use crate::{
 use super::{
     commands,
     executor::{self, ActionOrigin},
-    prefix,
+    operator, prefix,
 };
 
 use crate::discord::{noctis_community, probot_log, tempvoice};
@@ -2199,18 +2199,20 @@ async fn handle_policy_builtin_command(
             return Ok(());
         }
 
-        let module_id = match state.scripts.module_for_command(target_command).await {
-            Some(m) => m,
-            None => {
-                if matches!(
-                    target_command,
-                    "duty" | "help" | "emoji" | "sticker" | "policy"
-                ) {
-                    target_command.to_string()
-                } else {
-                    "unknown".to_string()
-                }
-            }
+        let is_reload = operator::RELOAD_NAMES.contains(&target_command);
+        let target_command = if is_reload {
+            operator::RELOAD_COMMAND
+        } else {
+            target_command
+        };
+        let module_id = if is_reload {
+            prefix::SETTINGS_ID.to_owned()
+        } else if let Some(module) = state.scripts.module_for_command(target_command).await {
+            module
+        } else if commands::HOST_COMMAND_NAMES.contains(&target_command) {
+            target_command.to_owned()
+        } else {
+            "unknown".to_owned()
         };
 
         let target_user_id = opts
