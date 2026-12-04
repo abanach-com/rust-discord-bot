@@ -6,7 +6,7 @@ All rows and identifiers are synthetic. The largest IDs exercise the unsigned
 | Scenario | Wave 1 coverage |
 | --- | --- |
 | Current text XP award and cooldown | Executable against MemoryStore and PostgreSQL 18.6 using the same fixture and assertions. The PostgreSQL test checks that both IDs persist exactly as TEXT. |
-| Legacy commands and command-policy parity | Pending integration of the prefix bridge and inventory of the 143 legacy workflows. Compare command mapping, permission denial and response behavior. |
+| Legacy command parity | See [the command inventory and behavior checks](#command-inventory-at-integration-32abafb) for the current scope. |
 | TempVoice, ProBot diffs, Daily Blessing and card rendering | Pending implementation. Cover lifecycle and ownership, missing audit snapshots, schedule/deduplication and image output. |
 | Voice XP, rewards, affinity and wallet/bank | Pending implementation. Cover accumulation, tier changes and atomic transfer behavior in both stores. |
 | PoE1/2 economy/watchlists, PoE2 crafting and PoB | Pending implementation. Cover game and league isolation, deterministic crafting and PoB CRUD/import per store. |
@@ -49,3 +49,56 @@ scoped fixture row. Discard the test database after the run. The JSON file
 `mariadb_member_xp.json` gives the first expected source row for the future
 ETL suite. Its decimal strings model MariaDB's unsigned ID columns at
 the fixture boundary.
+
+## Command inventory at integration `32abafb`
+
+[The migration catalog](../../../docs/LUA_API.md#noctis-migration-coverage)
+is the available source record. Its package table, integrated in `4d4beea`,
+attributes 143 distinct names in 27 packages to `bot.command` and `rev:command`
+under Noctis `data/scripts`. The C++ table contributes 10 distinct, disjoint
+names from `src/bot/noctis_bot.cpp`. `slashsync` adds the slash surface for the
+already-listed `ping` (Lua), `tasks` (Lua), and `status` (C++). Guild-specific
+trigger names depend on database contents. The underlying Noctis checkout and
+its revision were unavailable for an independent recount or handler replay.
+
+Count each source name once, including separately registered aliases. The 21
+same-name roots in the original comparison describe the base registry. They do
+not measure compatibility on the integration revision. Reproduce the per-name
+comparison with the bundled manifests and the named host prefix translations:
+
+```sh
+cargo test --locked --test noctis_command_inventory -- --nocapture
+cargo test --locked --test discord_isolation_and_hierarchy noctis
+cargo test --locked --lib discord::prefix::tests
+```
+
+The first command prints all 153 source names with their package and target
+candidates. `name` means a manifest handler name, `slash-root` means an exposed
+root or namespace, and `alias` means a manifest prefix alias. An empty field
+means none of these matches and no explicit host translation was found. Other
+workflows can cover parts of a source command under a different spelling. For
+example, `deposit` and `withdraw` are branches of `/bank`. The target `/links`
+serves guild links, and `/coinflip` is a free game. Same-name matches still
+require a behavior comparison against the legacy contract.
+
+| Source names | Tested RustyBot inputs and canonical routes | Assertions |
+| --- | --- | --- |
+| Lua `core/ping`, `core/echo`, `admin/whoami` | `!ping` and `/ping` → `core/ping`; `!echo` and `/legacy echo` → `noctis_compat/echo`; `!whoami` and `/legacy whoami` → `noctis_compat/whoami` | Simulated Discord delivery with mentions disabled. Echo is public. Ping and Whoami reach the invoker by DM for prefix and privately on slash. |
+| Lua `poe_economy/poehelp`, `poe_economy/poeinfo` | `!poehelp`, `!poeinfo`, `/poe help` → `poe_economy/poe_help` | Two source names reach one target command and the same private reply. |
+| Lua `poe_economy/wts`, `poe_economy/wtb` | `!wts` and `/poe wts` → `poe_economy/poe_wts`; `!wtb` and `/poe wtb` → `poe_economy/poe_wtb` | Four offers at the configured Discord destination with mentions disabled. One canonical WTS rule blocks both transports. A foreign destination receives no offer. |
+| Lua `scheduler/remindme` | `!remindme <seconds> <message>` and `/remind` → `scheduler/remind` | Two pending reminders with the intended delay, recipient, channel and mention setting in MemoryStore. An invalid delay and the canonical denial create no reminders. Scheduled dispatch is outside this case. |
+| C++ `help`, `scripts` | `!help` and `/legacy help` → `noctis_compat/legacy_help`; `!scripts` and `/legacy scripts` → `noctis_compat/scripts` | Private catalog results, including the module filter and enabled status. Target `/help` belongs to the help-forum feature. |
+| Lua `poe_economy/{price,trend,league}`, `poe_planner/pob`, `tempvoice/voice`, `modmail/modmail` | `/poe price`, `/poe trend`, `/poe league`, `/poe pob`, `/voice name`, `/voice limit`, `/modmail setup`, `/modmail reply`, `/modmail close` and their tested prefix inputs | Existing prefix unit tests compare parsed values and emitted Lua actions. Live market data, imported build visibility, Discord room updates and Modmail access/delivery still require command-to-effect replay. |
+| Lua `tickets/{ticket,claim,close}` | `/ticket open`, `/ticket claim`, `/ticket close` and their tested prefix inputs → `tickets/ticket` | Existing prefix unit tests verify branch and options. Imported support roles, legacy routing and ticket state effects need a separate comparison. |
+
+For the remaining Lua names, the per-name report supplies lookup evidence
+and the catalog's package notes identify the required legacy inputs and
+workflows. Priority differences include wallet wagers and economy aliases,
+identity-link management, the `watchlist` Discord adapter and delivery, player
+card command registration, staffing and policy translation, the full TempVoice
+and Modmail branches, and case and ticket administration. For the other eight C++ names, Discord `status` and `metrics`
+and the six owner-only script load, reload and unload names still need a
+mapped Discord or operator workflow with matching authorization. The suite
+uses generated Discord requests and synthetic rows only. Live Discord,
+legacy command responses, guild configuration and archive import remain
+outside this verification.

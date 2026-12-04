@@ -478,9 +478,21 @@ async fn mock_discord_handler(
         return StatusCode::NO_CONTENT.into_response();
     }
 
+    if mock.allow_application_commands.load(Ordering::SeqCst)
+        && method == Method::POST
+        && path == "/api/v10/users/@me/channels"
+    {
+        return Json(json!({
+            "id": "301", "type": 1,
+            "recipients": [{"id": noctis_command_gateway::ACTOR, "username": "Synthetic", "bot": false}]
+        })).into_response();
+    }
+
     // Send Message: POST /api/v10/channels/{channel_id}/messages
 
-    if method == Method::POST && path.contains("/messages") {
+    if method == Method::POST
+        && (path.contains("/messages") || path == noctis_command_gateway::FOLLOWUP)
+    {
         let count = mock.modifying_requests_count.load(Ordering::SeqCst);
         let msg_id = format!("900000000000000{:03}", count);
         return (
@@ -1008,16 +1020,19 @@ async fn create_test_state_with_port(port: u16) -> AppState {
         .expect("bootstrap should succeed")
 }
 
-#[tokio::test]
-async fn noctis_trade_prefix_and_slash_dispatch_share_rules_and_tenancy() {
-    use rusty_discord_bot::policy::{CommandPolicyRule, PolicyEffect, PolicyResource};
-    use serenity::all::{GuildCreateEvent, Interaction, Permissions};
+#[path = "noctis/command_gateway.rs"]
+mod noctis_command_gateway;
 
+async fn noctis_gateway_fixture() -> (
+    Context,
+    MockServerState,
+    Arc<serenity::all::ShardManager>,
+    AppState,
+) {
     let (ctx, mock, shard_manager) = start_mock_discord_environment().await;
     mock.allow_application_commands
         .store(true, Ordering::SeqCst);
     let state = create_test_state_with_port(mock.port).await;
-    let handler = Handler::new(state.clone());
     let guild_id = GuildId::new(100);
     let partial = ctx.http.get_guild(guild_id).await.unwrap();
     let mut guild = serde_json::to_value(partial).unwrap();
@@ -1037,60 +1052,62 @@ async fn noctis_trade_prefix_and_slash_dispatch_share_rules_and_tenancy() {
     ] {
         guild[field] = json!([]);
     }
-    let mut event = serde_json::from_value::<GuildCreateEvent>(guild).unwrap();
+    let mut event = serde_json::from_value::<serenity::all::GuildCreateEvent>(guild).unwrap();
     ctx.cache.update(&mut event);
 
-    let actor = "2".repeat(18);
-    let user = json!({"id": actor, "username": "Synthetic", "discriminator": "0000", "bot": false});
-    let message = |id, content| {
-        serde_json::from_value::<Message>(json!({
-            "id": id, "guild_id": "100", "channel_id": "101", "author": user, "content": content,
-            "timestamp": "2026-01-01T00:00:00Z", "tts": false, "mention_everyone": false,
-            "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "pinned": false, "type": 0,
-        })).unwrap()
+    (ctx, mock, shard_manager, state)
+}
+
+#[tokio::test]
+async fn noctis_trade_prefix_and_slash_dispatch_share_rules_and_tenancy() {
+    use noctis_command_gateway::{
+        ACTOR, configure_module, discord_message, discord_slash, string_option,
     };
-    let slash = |id, item| {
-        let permissions = Permissions::all().bits().to_string();
-        serde_json::from_value::<Interaction>(json!({
-            "type": 2, "id": id, "application_id": "91", "token": "synthetic-interaction",
-            "version": 1, "guild_id": "100", "channel_id": "101", "locale": "en-US",
-            "app_permissions": permissions,
-            "entitlements": [], "attachment_size_limit": 10485760,
-            "member": {"user": user, "roles": [], "permissions": permissions,
-                "flags": 0, "deaf": false, "mute": false},
-            "data": {"id": "92", "type": 1, "name": "poe", "options": [
-                {"type": 1, "name": "wts", "options": [
-                    {"type": 3, "name": "item", "value": item},
-                    {"type": 3, "name": "price", "value": "2 chaos"}
-                ]}
-            ]}
-        }))
-        .unwrap()
+    use rusty_discord_bot::policy::{CommandPolicyRule, PolicyEffect, PolicyResource};
+
+    let (ctx, mock, shard_manager, state) = noctis_gateway_fixture().await;
+    let handler = Handler::new(state.clone());
+    let actor = ACTOR.to_owned();
+    let message = discord_message;
+    let slash = |id: &str, leaf: &str, item: &str| {
+        discord_slash(
+            id,
+            "poe",
+            Some(leaf),
+            vec![
+                string_option("item", item),
+                string_option("price", "2 chaos"),
+            ],
+        )
     };
-    for (module, config) in [
-        ("host.command_router", json!({})),
-        ("poe_economy", json!({"trade_channel_id": "101"})),
+    configure_module(&state, "host.command_router", true, json!({})).await;
+    configure_module(
+        &state,
+        "poe_economy",
+        true,
+        json!({"trade_channel_id": "101"}),
+    )
+    .await;
+    for (prefix_id, slash_id, leaf, item) in [
+        ("400", "401", "wts", "Selling"),
+        ("405", "406", "wtb", "Buying"),
     ] {
-        state
-            .storage
-            .update_module_settings_with_audit(UpdateModuleSettingsParams {
-                guild_id: "100",
-                module_id: module,
-                enabled: true,
-                config,
-                actor_id: Some(&actor),
-                audit_event: "synthetic_setup",
-                audit_data: json!({}),
-            })
-            .await
-            .unwrap();
+        handler
+            .message(
+                ctx.clone(),
+                message(
+                    prefix_id,
+                    &format!("!{leaf} {item} prefix sample | 2 chaos"),
+                ),
+            )
+            .await;
+        handler
+            .interaction_create(
+                ctx.clone(),
+                slash(slash_id, leaf, &format!("{item} slash sample")),
+            )
+            .await;
     }
-    handler
-        .message(ctx.clone(), message("400", "!wts Prefix sample | 2 chaos"))
-        .await;
-    handler
-        .interaction_create(ctx.clone(), slash("401", "Slash sample"))
-        .await;
 
     let rule = CommandPolicyRule::new_user_rule(
         "100".to_owned(),
@@ -1109,7 +1126,7 @@ async fn noctis_trade_prefix_and_slash_dispatch_share_rules_and_tenancy() {
         .message(ctx.clone(), message("402", "!wts Denied prefix | 2 chaos"))
         .await;
     handler
-        .interaction_create(ctx.clone(), slash("403", "Denied slash"))
+        .interaction_create(ctx.clone(), slash("403", "wts", "Denied slash"))
         .await;
 
     state
@@ -1136,17 +1153,21 @@ async fn noctis_trade_prefix_and_slash_dispatch_share_rules_and_tenancy() {
 
     let calls = mock.recorded_calls.lock().await.clone();
     shard_manager.shutdown_all().await;
-    let offers = calls
-        .iter()
-        .filter(|(method, path)| {
-            *method == Method::POST && path.starts_with("/api/v10/channels/101/messages|")
-        })
-        .map(|(_, path)| path)
-        .collect::<Vec<_>>();
-    assert_eq!(offers.len(), 2, "{calls:?}");
-    assert!(offers.iter().any(|offer| offer.contains("Prefix sample")));
-    assert!(offers.iter().any(|offer| offer.contains("Slash sample")));
-    assert!(offers.iter().all(|offer| offer.contains("\"parse\":[]")));
+    let offers = noctis_command_gateway::posts(&calls, "/api/v10/channels/101/messages");
+    assert_eq!(offers.len(), 4, "{calls:?}");
+    for (offer, (intent, sample)) in offers.iter().zip([
+        ("WTS", "Selling prefix sample"),
+        ("WTS", "Selling slash sample"),
+        ("WTB", "Buying prefix sample"),
+        ("WTB", "Buying slash sample"),
+    ]) {
+        let content = offer["content"].as_str().unwrap();
+        assert!(
+            content.contains(intent) && content.contains(sample) && content.contains("2 chaos"),
+            "{offer}"
+        );
+        assert_eq!(offer["allowed_mentions"]["parse"], json!([]));
+    }
     assert!(!calls.iter().any(|(method, path)| *method == Method::POST
         && path.starts_with("/api/v10/channels/201/messages|")));
 }
