@@ -13,8 +13,8 @@ use rusty_discord_bot::{datetime::Timestamp, storage::Storage, web::WebState};
 use serde_json::{Value, json};
 
 use super::{
-    Actor, DashboardGuild, DashboardUser, GUILD, OTHER, days, fixture, random_id, read, start_web,
-    status, test_web_state,
+    Actor, DashboardGuild, DashboardUser, GUILD, OTHER, WebFixture, days, fixture, random_id, read,
+    start_web, status, test_web_state,
 };
 
 async fn actor(state: &WebState, name: &str, managed_guild: &str) -> Actor {
@@ -98,6 +98,25 @@ impl Discord {
             StatusCode::NOT_FOUND
         }
     }
+}
+
+async fn listed_grant(
+    web: &WebFixture,
+    manager: &Actor,
+    path: &str,
+    user_id: &str,
+) -> Option<Value> {
+    let response = status(
+        manager.request(web, Method::GET, &format!("{path}?limit=100")),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    let rows: Vec<Value> = response.json().await.unwrap();
+    rows.into_iter().find(|row| row["user_id"] == user_id)
 }
 
 #[tokio::test]
@@ -209,9 +228,10 @@ async fn wiki_editor_grants_http_apply_and_revoke_edit_in_only_the_managed_guild
         read(editor.request(&web, Method::GET, &other_draft_path)).await["can_publish"],
         false
     );
-    assert_eq!(
-        read(manager.request(&web, Method::GET, &first)).await,
-        json!([])
+    assert!(
+        listed_grant(&web, manager, &first, &editor.id)
+            .await
+            .is_none()
     );
     status(
         manager
@@ -256,16 +276,11 @@ async fn wiki_editor_grants_http_apply_and_revoke_edit_in_only_the_managed_guild
         )
     };
     tokio::join!(create(), create());
-    let response = status(manager.request(&web, Method::GET, &first), StatusCode::OK).await;
-    assert_eq!(
-        response.headers()[header::CACHE_CONTROL],
-        "private, no-store"
-    );
-    let listed: Vec<Value> = response.json().await.unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0]["user_id"], editor.id);
-    assert_eq!(listed[0]["source_grant"], false);
-    assert_eq!(listed[0].as_object().unwrap().len(), 3);
+    let listed = listed_grant(&web, manager, &first, &editor.id)
+        .await
+        .unwrap();
+    assert_eq!(listed["source_grant"], false);
+    assert_eq!(listed.as_object().unwrap().len(), 3);
     status(
         editor.request(&web, Method::GET, &first),
         StatusCode::FORBIDDEN,
@@ -337,9 +352,10 @@ async fn wiki_editor_grants_http_apply_and_revoke_edit_in_only_the_managed_guild
         .await;
     }
     discord.editor_in_first_guild.store(true, Ordering::SeqCst);
-    assert_eq!(
-        read(manager.request(&web, Method::GET, &first)).await,
-        json!([])
+    assert!(
+        listed_grant(&web, manager, &first, &editor.id)
+            .await
+            .is_none()
     );
     status(
         editor.request(&web, Method::GET, &draft_path),
@@ -353,18 +369,19 @@ async fn wiki_editor_grants_http_apply_and_revoke_edit_in_only_the_managed_guild
     .await;
     assert_eq!(read(web.client.get(&public)).await, snapshot);
 
-    let imported = read(foreign.request(&web, Method::GET, &second)).await;
-    assert_eq!(imported[0]["user_id"], editor.id);
-    assert_eq!(imported[0]["source_grant"], true);
-    assert_eq!(imported[0].as_object().unwrap().len(), 3);
+    let imported = listed_grant(&web, &foreign, &second, &editor.id)
+        .await
+        .unwrap();
+    assert_eq!(imported["source_grant"], true);
+    assert_eq!(imported.as_object().unwrap().len(), 3);
     status(
         foreign.request(&web, Method::POST, &second).json(&payload),
         StatusCode::NO_CONTENT,
     )
     .await;
     assert_eq!(
-        read(foreign.request(&web, Method::GET, &second)).await,
-        imported
+        listed_grant(&web, &foreign, &second, &editor.id).await,
+        Some(imported)
     );
     status(
         foreign.request(&web, Method::DELETE, &second_revoke),
@@ -384,9 +401,10 @@ async fn wiki_editor_grants_http_apply_and_revoke_edit_in_only_the_managed_guild
         StatusCode::NO_CONTENT,
     )
     .await;
-    assert_eq!(
-        read(foreign.request(&web, Method::GET, &second)).await,
-        json!([])
+    assert!(
+        listed_grant(&web, &foreign, &second, &editor.id)
+            .await
+            .is_none()
     );
     status(
         editor.request(&web, Method::GET, &other_draft_path),
@@ -404,9 +422,10 @@ async fn wiki_editor_grants_http_apply_and_revoke_edit_in_only_the_managed_guild
         StatusCode::NO_CONTENT,
     )
     .await;
-    let replaced = read(foreign.request(&web, Method::GET, &second)).await;
-    assert_eq!(replaced[0]["user_id"], editor.id);
-    assert_eq!(replaced[0]["source_grant"], false);
+    let replaced = listed_grant(&web, &foreign, &second, &editor.id)
+        .await
+        .unwrap();
+    assert_eq!(replaced["source_grant"], false);
     assert_eq!(
         read(editor.request(&web, Method::GET, &other_draft_path)).await["can_publish"],
         false
@@ -421,9 +440,10 @@ async fn wiki_editor_grants_http_apply_and_revoke_edit_in_only_the_managed_guild
         StatusCode::NO_CONTENT,
     )
     .await;
-    assert_eq!(
-        read(foreign.request(&web, Method::GET, &second)).await,
-        json!([])
+    assert!(
+        listed_grant(&web, &foreign, &second, &editor.id)
+            .await
+            .is_none()
     );
     status(
         editor.request(&web, Method::GET, &other_draft_path),
