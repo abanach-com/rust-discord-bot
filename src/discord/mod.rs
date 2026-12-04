@@ -110,6 +110,14 @@ pub async fn run_with_shutdown(
         .register_songbird()
         .await?;
 
+    let market_worker = tokio::spawn(
+        crate::integrations::providers::gaming_hub::market::run_worker(
+            state.clone(),
+            Arc::clone(&client.http),
+            shutdown_rx.resubscribe(),
+        ),
+    );
+
     let scheduler_worker = tokio::spawn(crate::scheduler::run_worker(
         Arc::clone(&client.http),
         state.clone(),
@@ -146,6 +154,8 @@ pub async fn run_with_shutdown(
         worker.abort();
         let _ = worker.await;
     }
+    market_worker.abort();
+    let _ = market_worker.await;
     scheduler_worker.abort();
     giveaway_worker.abort();
     client_result?;

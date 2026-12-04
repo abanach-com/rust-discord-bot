@@ -612,7 +612,10 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
             "direction",
             "enabled",
             "matched",
-            "triggered_at"
+            "triggered_at",
+            "notification_price",
+            "notification_claimed_for",
+            "notification_outcome"
         ]
     ),
     noctis_dataset!(
