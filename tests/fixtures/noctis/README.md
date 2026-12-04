@@ -143,3 +143,25 @@ TempVoice checks the imported room's guild-scoped ownership change and repair
 queue. A separate local Discord fixture exercises the transfer selector,
 permission repair and panel retry, including refusal on the other guild. The
 import steps finish before runtime changes ownership and delivery state.
+
+## Imported XP schedule operator handoff
+
+The existing round trip exercises the operator CLI on the imported
+`member_xp_snapshot` schedule. Cargo builds `rusty-discord-bot` for the test.
+The CLI subprocesses run with an isolated environment and the same loopback
+PostgreSQL database as the importer. Execution uses the same storage worker
+with a fixed test clock. It verifies the imported deadline, required operator
+attestation, paused state across a reconnect, renewed retry budget, and one
+snapshot and deadline advancement even with two workers and a fresh connection.
+
+Use disposable MariaDB 11.8.10 and PostgreSQL 18.6 instances on numeric
+loopback ports. Set `NOCTIS_FIXTURE_MYSQL_URL` and `NOCTIS_FIXTURE_POSTGRES_URL`
+to their `m03_fixture` databases. Build `noctis-migrator` from
+`tools/noctis-migrator/Cargo.toml` and set `NOCTIS_FIXTURE_MIGRATOR_BIN` to the
+resulting executable. The test creates a fresh database on each server and
+loads its own synthetic source rows. Run and then discard both instances:
+
+```sh
+cargo test --locked --test noctis_import_round_trip -- \
+  --ignored --exact synthetic_mariadb_to_postgres_round_trip
+```

@@ -111,6 +111,13 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert_eq!(count(&target, "pob_poe_oauth_tokens").await, 0);
 
     complete_supported_source(&mut source).await;
+    let xp_schedule = sqlx::query(
+        "UPDATE scheduled_tasks SET attempt_count = 2 WHERE task_type = 'member_xp_snapshot'",
+    )
+    .execute(&mut source)
+    .await
+    .unwrap();
+    assert_eq!(xp_schedule.rows_affected(), 1);
 
     sqlx::query(
         "INSERT INTO archived_messages
@@ -699,9 +706,17 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 }
 
 async fn assert_xp_snapshot_handoff(store: &Storage, target: &PgPool, target_url: &str) {
-    let due: Timestamp = "2032-01-02T03:04:05Z".parse().unwrap();
-    let before = due - jiff::SignedDuration::from_secs(1);
-    assert!(!store.run_due_noctis_xp_snapshot(due).await.unwrap());
+    const KIND: &str = "member_xp_snapshot";
+    const ATTESTATION: &str = "--legacy-scheduler-stopped";
+    let (due, attempts, max_attempts): (Timestamp, i64, i64) = sqlx::query_as(
+        "SELECT initial_run_at, attempt_count, max_attempts FROM noctis_recurring_schedules
+         WHERE job_kind = 'member_xp_snapshot'",
+    )
+    .fetch_one(target)
+    .await
+    .unwrap();
+    assert_eq!(due, "2032-01-02T03:04:05Z".parse::<Timestamp>().unwrap());
+    assert_eq!((attempts, max_attempts), (2, 5));
     assert_eq!(count(target, "noctis_recurring_schedules").await, 10);
     let params: (i32, i32, Option<String>) = sqlx::query_as(
         "SELECT age_seconds, batch_size, guild_id FROM noctis_recurring_schedules
@@ -711,29 +726,92 @@ async fn assert_xp_snapshot_handoff(store: &Storage, target: &PgPool, target_url
     .await
     .unwrap();
     assert_eq!(params, (601, 29, None));
-    sqlx::query(
-        "INSERT INTO noctis_recurring_runtime (job_kind, next_run_at)
-         SELECT job_kind, initial_run_at FROM noctis_recurring_schedules
-         WHERE job_kind = 'member_xp_snapshot'",
-    )
-    .execute(target)
-    .await
-    .unwrap();
+
+    let operator_dir = tempfile::tempdir().unwrap();
+    // The binary loads dotenv before dispatching CLI commands. Keep it in the fixture.
+    std::fs::write(operator_dir.path().join(".env"), "").unwrap();
+    let operator = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rusty-discord-bot"))
+            .arg("--noctis-recurring")
+            .args(args)
+            .current_dir(operator_dir.path())
+            .env_clear()
+            .env("DATABASE_URL", target_url)
+            .output()
+            .expect("run the Noctis recurring operator CLI")
+    };
+    let assert_status = |state: &str, next: Option<Timestamp>, failures: i64, completed: i64| {
+        let output = success(operator(&["status"]));
+        let rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("member_xp_snapshot "))
+            .collect();
+        let next = next.map_or_else(|| "-".to_owned(), |timestamp| timestamp.to_string());
+        let expected = format!(
+            "{KIND} {state} guild=- initial={due} next={next} retry=- attempts={failures}/{max_attempts} completed={completed} readiness=ready"
+        );
+        assert_eq!(rows, [expected.as_str()]);
+    };
+    let assert_requires_attestation = |verb| {
+        let denied = operator(&[verb, KIND]);
+        assert_eq!(denied.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&denied.stderr);
+        assert!(error.contains(ATTESTATION), "{error}");
+    };
+
+    assert_status("staged", None, attempts, 0);
+    assert_requires_attestation("activate");
+    assert_status("staged", None, attempts, 0);
+    assert_eq!(count(target, "noctis_recurring_runtime").await, 0);
+    assert!(!store.run_due_noctis_xp_snapshot(due).await.unwrap());
+
+    success(operator(&["activate", KIND, ATTESTATION]));
+    assert_status("active", Some(due), attempts, 0);
+    let before = due - jiff::SignedDuration::from_secs(1);
     assert!(!store.run_due_noctis_xp_snapshot(before).await.unwrap());
+    success(operator(&["pause", KIND]));
+    assert_status("paused", Some(due), attempts, 0);
+    assert_requires_attestation("resume");
+    assert_status("paused", Some(due), attempts, 0);
+
+    // Reconnect as a second worker while paused to check that the pause survives restart.
+    let worker_pool = PgPool::connect(target_url).await.unwrap();
+    let worker = Storage::Postgres(PostgresStore::new(worker_pool.clone()));
+    assert!(!worker.run_due_noctis_xp_snapshot(due).await.unwrap());
+    assert_eq!(count(target, "member_xp_snapshots").await, 1001);
+    success(operator(&["resume", KIND, ATTESTATION]));
+    assert_status("active", Some(due), 0, 0);
     let (a, b) = tokio::join!(
         store.run_due_noctis_xp_snapshot(due),
-        store.run_due_noctis_xp_snapshot(due)
+        worker.run_due_noctis_xp_snapshot(due)
     );
     assert_ne!(a.unwrap(), b.unwrap());
+    worker_pool.close().await;
+
     let restarted = Storage::Postgres(PostgresStore::new(
         PgPool::connect(target_url).await.unwrap(),
     ));
     assert!(!restarted.run_due_noctis_xp_snapshot(due).await.unwrap());
-    let next: (i64, Timestamp) = sqlx::query_as(
-        "SELECT completed_runs, next_run_at FROM noctis_recurring_runtime WHERE job_kind = 'member_xp_snapshot'"
-    ).fetch_one(target).await.unwrap();
-    assert_eq!(next, (1, due + jiff::SignedDuration::from_secs(86400)));
+    let next = due + jiff::SignedDuration::from_secs(86400);
+    assert_status("active", Some(next), 0, 1);
+    let runtime: (i64, Timestamp) = sqlx::query_as(
+        "SELECT completed_runs, next_run_at FROM noctis_recurring_runtime WHERE job_kind = 'member_xp_snapshot'",
+    )
+    .fetch_one(target)
+    .await
+    .unwrap();
+    assert_eq!(runtime, (1, next));
     assert_eq!(count(target, "member_xp_snapshots").await, 1002);
+    let captured: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM member_xp_snapshots s JOIN member_xp_details d USING (guild_id, user_id)
+         WHERE s.snapshot_date = DATE '2032-01-02'
+           AND (s.text_xp, s.voice_xp, s.level, s.message_count, s.voice_seconds)
+               IS NOT DISTINCT FROM (d.text_xp, d.voice_xp, d.level, d.message_count, d.voice_seconds)",
+    )
+    .fetch_one(target)
+    .await
+    .unwrap();
+    assert_eq!(captured, 1);
     // Keep the remaining guild privacy scenarios on their original fixture baseline.
     sqlx::query("DELETE FROM member_xp_snapshots WHERE snapshot_date = '2032-01-02'")
         .execute(target)
