@@ -79,7 +79,7 @@ logging_member_state,import,logging_member_state,Typed snapshot of fields read b
 logging_role_state,import,logging_role_state,Typed snapshot of fields read by the M-05 change logger.
 logging_settings,deferred,logging_settings,Normalize legacy payload JSON against the runtime diff contract.
 managed_roles,deferred,,"Review source fields, destination behavior, retention and subject attribution before mapping."
-member_links,deferred,game_account_links,Reconcile verification and account ownership for provider identities.
+member_links,import,linked_accounts,Import only unverified guild and user profiles with matching supported provider IDs and canonical URLs. Refuse all other rows.
 member_xp,import,member_xp_details / member_progress,Preserve text and voice counters separately and project combined XP for Rust progression.
 member_xp_snapshots,import,member_xp_snapshots,Preserve daily counters and dates. Historical level is absent at source.
 message_backfill_status,import,noctis_archive_backfill_runs,Preserve completed guild runs separately from active per-channel cursors.

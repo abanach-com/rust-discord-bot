@@ -502,7 +502,7 @@ async fn process_dataset(
     }
 
     if mode != Mode::DryRun {
-        let count = format!("SELECT count(*) FROM public.{}", dataset.target);
+        let count = dataset.count_sql();
         let target_count: i64 = sqlx::query_scalar(AssertSqlSafe(count))
             .fetch_one(&mut *target)
             .await

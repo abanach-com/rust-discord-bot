@@ -40,6 +40,8 @@ pub use sticky::{StickyCoordinator, StickyRefresh};
 pub mod tags;
 mod tempvoice;
 mod tempvoice_acl;
+#[cfg(test)]
+mod test_gateway;
 pub mod tickets;
 
 /// Validates whether a Discord channel type can accept direct text message creation.

@@ -114,3 +114,32 @@ The integration of #451 and #452 adds the following tests beyond the `32abafb` b
 | Lua `watchlist` | `discord_watchlist_transitions_deliver_once_to_current_members` | The worker checks membership and sends a private alert on a price threshold crossing. Retrying an uncertain delivery does not repeat the message. Set `DATABASE_URL` to an isolated loopback PostgreSQL instance to execute the database path. |
 
 These tests exercise RustyBot using synthetic Discord requests. Comparison of the original Noctis handlers still requires the source behavior, including the legacy arguments and responses.
+
+## Import and exercise the M-05 consumers
+
+From the repository, run:
+
+```sh
+bash tests/noctis-m05-import-consumers.sh
+```
+
+The runner needs Cargo, Python 3, OpenSSL and a local Docker daemon at
+`/var/run/docker.sock`. It builds the standalone importer from this checkout
+and provisions disposable MariaDB 11.8.10 and PostgreSQL 18.6 containers on
+dynamic `127.0.0.1` ports. It generates fixture credentials and archive files
+and cleans up the containers on exit. Each run starts with empty databases.
+
+The Rust fixture seeds the existing synthetic source and completes only the
+known deferred fixture rows. It runs the importer with `--dry-run`, `--apply`,
+`--apply` and `--verify`, expects 1,104 initial writes and zero on repeat outside
+the audit, and verifies the imported monitor, history and room counts. It
+leaves imported monitors staged until the M-05 tests opt in.
+
+The four existing M-05 tests then share that target. The Steam news test
+checks a silent first read, distinct filters and destinations for two guilds,
+and no duplicate delivery after restart and expiry of the posting limit.
+The counter test races two panel replacements and checks the stored receipt.
+TempVoice checks the imported room's guild-scoped ownership change and repair
+queue. A separate local Discord fixture exercises the transfer selector,
+permission repair and panel retry, including refusal on the other guild. The
+import steps finish before runtime changes ownership and delivery state.

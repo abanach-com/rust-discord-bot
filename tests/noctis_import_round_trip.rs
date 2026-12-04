@@ -1,5 +1,6 @@
 use std::{
     env,
+    ffi::OsStr,
     net::IpAddr,
     process::{Command, Output},
 };
@@ -19,6 +20,10 @@ use uuid::Uuid;
 
 #[path = "../tools/noctis-migrator/tests/fixtures/archive_media.rs"]
 mod archive_media;
+#[path = "noctis/import_consumers.rs"]
+mod import_consumers;
+#[path = "../tools/noctis-migrator/tests/fixtures/member_links.rs"]
+mod member_links;
 #[path = "../tools/noctis-migrator/tests/fixtures/wiki.rs"]
 mod wiki;
 
@@ -30,8 +35,8 @@ const TARGET_VARIABLE: &str = "NOCTIS_FIXTURE_POSTGRES_URL";
 async fn synthetic_mariadb_to_postgres_round_trip() {
     let migrator = env::var_os("NOCTIS_FIXTURE_MIGRATOR_BIN")
         .expect("set NOCTIS_FIXTURE_MIGRATOR_BIN to the standalone migrator executable");
-    let source_base = local_fixture_url(SOURCE_VARIABLE, "mysql://");
-    let target_base = local_fixture_url(TARGET_VARIABLE, "postgres://");
+    let source_base = local_fixture_url(SOURCE_VARIABLE, "mysql://", "m03_fixture");
+    let target_base = local_fixture_url(TARGET_VARIABLE, "postgres://", "m03_fixture");
     let db = format!("m03_{}", Uuid::new_v4().simple());
     let source_admin = format!("{source_base}/m03_fixture")
         .parse::<MySqlConnectOptions>()
@@ -72,53 +77,12 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     run_safe_migrations(&target)
         .await
         .expect("migrate synthetic PostgreSQL database");
-    for statement in [
-        include_str!("../tools/noctis-migrator/tests/source_fixture.sql"),
-        include_str!("../tools/noctis-migrator/tests/active_source_fixture.sql"),
-        include_str!("../tools/noctis-migrator/tests/global_source_fixture.sql"),
-        include_str!("../tools/noctis-migrator/tests/poe2_source_fixture.sql"),
-        include_str!("../tools/noctis-migrator/tests/network_source_fixture.sql"),
-        include_str!("../tools/noctis-migrator/tests/logging_source_fixture.sql"),
-        include_str!("../tools/noctis-migrator/tests/reference_source_fixture.sql"),
-        include_str!("../tools/noctis-migrator/tests/archive_source_fixture.sql"),
-    ]
-    .into_iter()
-    .flat_map(|fixture| fixture.split(';'))
-    .filter(|sql| !sql.trim().is_empty())
-    {
-        sqlx::query(AssertSqlSafe(statement))
-            .execute(&mut source)
-            .await
-            .unwrap();
-    }
-    // Unmapped tables must still be visible to the reader. Only the test cases
-    // exercise their data, so empty stand-ins suffice for the coverage guard.
-    for line in include_str!("../tools/noctis-migrator/source-coverage.csv")
-        .lines()
-        .skip(1)
-    {
-        let (table, _) = line.split_once(',').unwrap();
-        let statement = format!(
-            "CREATE TABLE IF NOT EXISTS `{table}` ( fixture_id INT PRIMARY KEY ) ENGINE=InnoDB"
-        );
-        sqlx::query(AssertSqlSafe(statement))
-            .execute(&mut source)
-            .await
-            .unwrap();
-    }
+    seed_source(&mut source).await;
 
     let key = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
     let archive_fixture = archive_media::ArchiveFixture::new();
     let run_with_urls = |arg: &str, source: &str, target: &str| {
-        Command::new(&migrator)
-            .arg(arg)
-            .env("SOURCE_MYSQL_URL", source)
-            .env("TARGET_DATABASE_URL", target)
-            .env("INTEGRATION_CREDENTIAL_KEY", &key)
-            .env("INTEGRATION_CREDENTIAL_ACTIVE_KEY_ID", "v1")
-            .env("NOCTIS_ARCHIVE_MEDIA_ROOT", &archive_fixture.root)
-            .env("NOCTIS_ARCHIVE_MEDIA_MANIFEST", &archive_fixture.manifest)
-            .output()
+        run_import(&migrator, &key, &archive_fixture, arg, source, target)
     };
     let run = |arg: &str| {
         run_with_urls(arg, &source_url, &target_url)
@@ -146,14 +110,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert_eq!(count(&target, "ticket_transcripts").await, 0);
     assert_eq!(count(&target, "pob_poe_oauth_tokens").await, 0);
 
-    // Resolve only the synthetic pending rows before testing a complete supported import.
-    for statement in [
-        "UPDATE scheduled_tasks SET completed_at = '2025-01-02 13:00:00' WHERE id = 1",
-        "DELETE FROM pob_poe_oauth_tokens",
-        "DELETE FROM tickets",
-    ] {
-        sqlx::query(statement).execute(&mut source).await.unwrap();
-    }
+    complete_supported_source(&mut source).await;
 
     sqlx::query(
         "INSERT INTO archived_messages
@@ -309,16 +266,18 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert!(!run("--verify").status.success());
     archive_fixture.assert_failed_replays(&target, &run).await;
     wiki::check_rejection(&mut source, &target, &run).await;
+    member_links::check_rejection(&mut source, &target, &run).await;
     let apply = success(run("--apply"));
     assert!(apply.contains("member_xp_snapshots: 1001 rows imported and verified"));
-    assert!(apply.contains("1114 destination rows written"));
+    assert!(apply.contains("1117 destination rows written"));
     assert!(apply.contains(
         "archive payloads: 2 verified, 1 differ from Discord's declared length, 2 updated"
     ));
     assert!(apply.contains("3 messages with replies or embeds, 1 fully represented, 1 unresolved replies, 1 unverified embeds"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 69);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 70);
     archive_fixture.assert_checksums(&target).await;
     wiki::check_replay(&target, &run).await;
+    let imported_link_ids = member_links::imported_ids(&target).await;
     assert_log_excludes_values(&apply, &key);
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     assert_eq!(count(&target, "member_xp_details").await, 1);
@@ -542,7 +501,8 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     let repeat = success(run("--apply"));
     assert!(repeat.contains("0 destination rows written"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 138);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 140);
+    assert_eq!(member_links::imported_ids(&target).await, imported_link_ids);
     assert!(repeat.contains("2 verified, 1 differ from Discord's declared length, 0 updated"));
     archive_fixture.assert_checksums(&target).await;
     success(run("--verify"));
@@ -725,6 +685,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     assert_reference_reads(&store, &target, &guild_id).await;
     wiki::check_erasure(&store, &target, &guild_id).await;
+    member_links::check_reader_and_erasure(&store, &target, &guild_id).await;
     assert_global_account_access(&store, &crypto, &target).await;
     // The test operator deactivates the committed schedule so this probe also
     // exercises the independent GDPR seal.
@@ -1075,14 +1036,84 @@ async fn assert_global_account_access(store: &Storage, crypto: &CredentialCrypto
     );
 }
 
-fn local_fixture_url(variable: &str, scheme: &str) -> String {
+async fn seed_source(source: &mut MySqlConnection) {
+    for statement in [
+        include_str!("../tools/noctis-migrator/tests/source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/active_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/global_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/poe2_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/network_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/logging_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/reference_source_fixture.sql"),
+        include_str!("../tools/noctis-migrator/tests/archive_source_fixture.sql"),
+    ]
+    .into_iter()
+    .flat_map(|fixture| fixture.split(';'))
+    .filter(|sql| !sql.trim().is_empty())
+    {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *source)
+            .await
+            .unwrap();
+    }
+    // Unmapped tables must still be visible to the reader. Only the test cases
+    // exercise their data, so empty stand-ins suffice for the coverage guard.
+    for line in include_str!("../tools/noctis-migrator/source-coverage.csv")
+        .lines()
+        .skip(1)
+    {
+        let (table, _) = line.split_once(',').unwrap();
+        let statement = format!(
+            "CREATE TABLE IF NOT EXISTS `{table}` ( fixture_id INT PRIMARY KEY ) ENGINE=InnoDB"
+        );
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *source)
+            .await
+            .unwrap();
+    }
+}
+
+async fn complete_supported_source(source: &mut MySqlConnection) {
+    // Resolve only the synthetic pending rows before testing a complete supported import.
+    for statement in [
+        "UPDATE scheduled_tasks SET completed_at = '2025-01-02 13:00:00' WHERE id = 1",
+        "DELETE FROM pob_poe_oauth_tokens",
+        "DELETE FROM tickets",
+    ] {
+        sqlx::query(statement).execute(&mut *source).await.unwrap();
+    }
+}
+
+fn run_import(
+    migrator: &OsStr,
+    key: &str,
+    archive_fixture: &archive_media::ArchiveFixture,
+    arg: &str,
+    source: &str,
+    target: &str,
+) -> std::io::Result<Output> {
+    Command::new(migrator)
+        .arg(arg)
+        .env("SOURCE_MYSQL_URL", source)
+        .env("TARGET_DATABASE_URL", target)
+        .env("INTEGRATION_CREDENTIAL_KEY", key)
+        .env("INTEGRATION_CREDENTIAL_ACTIVE_KEY_ID", "v1")
+        .env("NOCTIS_ARCHIVE_MEDIA_ROOT", &archive_fixture.root)
+        .env("NOCTIS_ARCHIVE_MEDIA_MANIFEST", &archive_fixture.manifest)
+        .output()
+}
+
+fn local_fixture_url(variable: &str, scheme: &str, expected_database: &str) -> String {
     let url = env::var(variable).unwrap_or_else(|_| panic!("missing {variable}"));
     let authority = url.strip_prefix(scheme).expect("fixture URL scheme");
     let (authority, database) = authority.split_once('/').expect("fixture URL path");
     let (_, host_and_port) = authority.rsplit_once('@').expect("fixture URL authority");
+    let port = host_and_port
+        .strip_prefix("127.0.0.1:")
+        .and_then(|port| port.parse::<u16>().ok());
     assert!(
-        host_and_port.starts_with("127.0.0.1:") && database == "m03_fixture",
-        "fixture requires numeric loopback and the m03_fixture database"
+        port.is_some_and(|port| port != 0) && database == expected_database,
+        "fixture requires numeric loopback and the {expected_database} database"
     );
     format!("{scheme}{authority}")
 }
