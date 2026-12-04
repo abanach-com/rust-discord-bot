@@ -139,7 +139,7 @@ database records outside the static inventory.
 | `ping` | `!ping`, `/ping` · `core/ping` | The bundled core callback replies on both surfaces. |
 | `echo`, `whoami` | `!echo`, `!whoami`, `/legacy echo`, `/legacy whoami` · `noctis_compat/echo`, `noctis_compat/whoami` | The reply disables mentions. The identity reply is private and uses host-supplied Discord IDs. |
 | `remindme` | `!remindme <seconds> <message>`, `/remind` · `scheduler/remind` | Both return the scheduler create action. RustyBot enforces its reminder bounds and mention preferences. |
-| `deposit`, `withdraw` | `!deposit <amount or all>`, `!withdraw <amount or all>`, `/bank deposit` or `/bank withdraw` · `progression/bank` | Move coins between the caller's wallet and bank in the invoking guild. The existing PostgreSQL transaction saves both balances and appends the ledger. |
+| `deposit`, `withdraw` | `!deposit <amount or all>`, `!withdraw <amount or all>`, `/bank deposit` or `/bank withdraw` · `progression/bank` | Move coins between the caller's wallet and bank in the invoking guild. Both storage backends save the two balances and ledger entry together. |
 | `reptop` | `!reptop`, `/leaderboard metric:reputation` · `progression/leaderboard` | Read the current guild's reputation ranking with the default limit of ten. Both use the same ordering and send a private reply. |
 | `ticket`, `claim`, `close` | Legacy spelling and `/ticket open`, `/ticket claim`, `/ticket close` · `tickets/ticket` | Use the native ticket configuration, private channel and support guards. Free-form legacy subjects also supply the required description. Close follows the RustyBot archive policy. Merge legacy policy rows deliberately because the existing ticket policy resource covers all its subcommands. |
 | `wts`, `wtb` | `!wts <item> \| <price>`, `!wtb <item> \| <price>`, `/poe wts or wtb` · `poe_economy/poe_wts`, `poe_economy/poe_wtb` | Both validate text and dispatch the same mention-disabled action. The configured destination must be usable by the actor and the application in the current guild. Empty destination uses the current channel. Existing explicit-game prefix syntax remains supported. |
@@ -170,11 +170,13 @@ handlers. The compatibility prefix accepts decimal integers from 1 to
 amount is rejected. The existing slash command moves the full available
 balance when the amount option is omitted.
 
-Bank moves require the enabled Progression module, PostgreSQL and
+Bank moves require the enabled Progression module and
 `NOCTIS_COMMUNITY_ENABLED=true` within the configured development guild scope
 when one is set. The prefix also requires the guild's opted-in prefix bridge
-and normal channel access. MemoryStore reports that bank storage is
-unavailable through both entry points and leaves the wallet intact. The
+and normal channel access. PostgreSQL persists both balances and the ledger
+across restarts. MemoryStore keeps them for the lifetime of the store.
+The authenticated privacy export and erasure include the caller's guild-scoped
+bank balance and ledger in either backend. The
 [importer mapping](../tools/noctis-migrator/src/datasets.rs) projects legacy
 wallet and reputation totals into `member_progress`. Its
 [`economy_wallets` mapping](../tools/noctis-migrator/src/datasets/active.rs)
