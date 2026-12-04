@@ -1,16 +1,20 @@
 pub mod afk;
 pub mod birthdays;
-mod commands;
+pub(crate) mod commands;
 pub mod companion;
 pub mod components;
 pub mod delete_queue;
+mod prefix;
 pub use delete_queue::{DeleteCoordinator, DeleteOutcome, DeleteRequest, run_delete_queue_janitor};
+mod card;
 pub mod economy;
 pub mod event_voice;
 pub mod events;
 pub mod executor;
 pub mod giveaway;
 pub mod handler;
+mod host_actions;
+mod modmail;
 pub use handler::Handler;
 pub mod moderation_cases;
 pub mod music;
@@ -76,6 +80,7 @@ pub async fn run_with_shutdown(
 
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
+        | GatewayIntents::DIRECT_MESSAGES
         | GatewayIntents::GUILD_MESSAGE_REACTIONS
         | GatewayIntents::GUILD_MEMBERS
         | GatewayIntents::GUILD_MODERATION
