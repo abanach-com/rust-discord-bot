@@ -65,9 +65,9 @@ guild_settings,deferred,guild_module_settings,Map host settings and policy actio
 guilds,import,guilds,Preserve nullable name and prefix. Imported metadata does not enable command routing.
 interaction_logs,deferred,audit_events,Map event identity and privacy-safe retention to the destination runtime.
 knowledge_audit,deferred,knowledge_audit,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
-knowledge_editors,deferred,knowledge_editors,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
-knowledge_page_revisions,deferred,knowledge_page_revisions,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
-knowledge_pages,deferred,knowledge_pages,"Reconcile site scope, parent/revision keys and author ACLs. Verify media bindings where present."
+knowledge_editors,import,knowledge_editors,"Scope legacy grants to their guild and map them to edit only; preserve grantor attribution."
+knowledge_page_revisions,import,knowledge_page_revisions,"Project title and plain summary only when sections are an empty array; refuse other content."
+knowledge_pages,import,knowledge_pages,"Preserve source identity and both historical heads; import for editorial review without authorizing live publication."
 kv_store,deferred,,"Review source fields, destination behavior, retention and subject attribution before mapping."
 level_rewards,import,level_rewards,Retain the role tiers and previous-role removal flag. Runtime enforcement requires reviewed role configuration.
 leveling_settings,deferred,guild_module_settings,"Review source fields, destination behavior, retention and subject attribution before mapping."

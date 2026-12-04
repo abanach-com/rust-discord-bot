@@ -1,6 +1,6 @@
 # Noctis migrator
 
-This ETL slice defines 66 direct projections from 65 MariaDB sources.
+This ETL slice defines 69 direct projections from 68 MariaDB sources.
 The [source coverage matrix](source-coverage.csv) lists every base table
 from the deployed MariaDB catalog observed on 2026-12-02 and identifies
 the destination or outstanding mapping. Read-only catalog and aggregate
@@ -38,6 +38,7 @@ the import gate.
 | Unscoped archive messages | `noctis_unscoped_archive` | Author-only export and deletion with original retention and account-bound encryption. Guild archive rows remain deferred. |
 | PoE2 historical data | `noctis_poe2_*` | Preserve league-level ascendancy percentages, anchored exclusion sets, system recipes, ordered public builds and asset observations. Assets still require file verification. |
 | Portal branding, taxonomies and game catalog | Typed CMS and catalog tables | Preserve scoped parent relationships, editor attribution and original public visibility. The global catalog contains no active role or channel binding. |
+| Wiki pages, revisions and editor grants | `knowledge_pages`, `knowledge_page_revisions`, `knowledge_editors` | Stage the plain-summary subset for editorial review. Preserve both source heads and guild-scoped edit grants. See the [Wiki replay contract](ACTIVE-HANDOFF.md#wiki-replay). |
 | Guild message preview and completed backfill | `noctis_guild_message_cache`, `noctis_archive_backfill_runs` | Retain attributed previews within their original deadline. Guild-wide completion history never enters the live per-channel queue. |
 
 PostgreSQL migrations 0078–0083 and 0085–0086 preserve source metadata and nullability
@@ -162,7 +163,7 @@ read-only and independent of the target throughout the run.
 ## Run locally
 
 Apply the application's SQLx migrations through 0083 plus 0085–0086 to an isolated
-PostgreSQL database, plus migration 0097. Set these environment variables for the CLI
+PostgreSQL database, plus migrations 0096, 0097 and 0111. Set these environment variables for the CLI
 process.
 
 - `SOURCE_MYSQL_URL` for the MariaDB read-only account on the source

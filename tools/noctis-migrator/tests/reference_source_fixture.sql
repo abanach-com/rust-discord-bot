@@ -126,3 +126,40 @@ CREATE TABLE cms_taxonomies (
 INSERT INTO cms_taxonomies
 SELECT 1, guild_id, 'fixture-child', 'Fixture child', 'category', 2, NULL, NULL, 5 FROM guilds
 UNION ALL SELECT 2, guild_id, 'fixture-parent', 'Fixture parent', 'category', NULL, 'Fixture taxonomy', NULL, 0 FROM guilds;
+
+CREATE TABLE knowledge_pages (
+    id BIGINT UNSIGNED PRIMARY KEY,
+    guild_id BIGINT UNSIGNED NOT NULL,
+    game_slug VARCHAR(8) NOT NULL,
+    source_key VARCHAR(64) NOT NULL,
+    source_slug VARCHAR(255) NULL,
+    draft_revision_id BIGINT UNSIGNED NULL,
+    published_revision_id BIGINT UNSIGNED NULL,
+    created_by BIGINT UNSIGNED NOT NULL,
+    updated_by BIGINT UNSIGNED NOT NULL,
+    published_by BIGINT UNSIGNED NULL,
+    published_at TIMESTAMP NULL,
+    created_at TIMESTAMP NOT NULL,
+    updated_at TIMESTAMP NOT NULL,
+    UNIQUE (guild_id, game_slug, source_key)
+) ENGINE=InnoDB;
+
+CREATE TABLE knowledge_page_revisions (
+    id BIGINT UNSIGNED PRIMARY KEY,
+    page_id BIGINT UNSIGNED NOT NULL,
+    title VARCHAR(200) NOT NULL,
+    summary VARCHAR(2000) NULL,
+    sections_json MEDIUMTEXT NOT NULL,
+    changed_by BIGINT UNSIGNED NOT NULL,
+    revision_note VARCHAR(255) NULL,
+    created_at TIMESTAMP NOT NULL,
+    KEY (page_id, id)
+) ENGINE=InnoDB;
+
+CREATE TABLE knowledge_editors (
+    guild_id BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    granted_by BIGINT UNSIGNED NULL,
+    created_at TIMESTAMP NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+) ENGINE=InnoDB;

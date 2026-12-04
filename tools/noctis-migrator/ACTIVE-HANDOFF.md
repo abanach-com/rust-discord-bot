@@ -31,10 +31,41 @@ them. Reconcile ambiguous Discord deliveries against their original receipt.
 | `audit_logs`, `interaction_logs`, `module_setting_audit`, `cms_audit`, `knowledge_audit`, `temp_voice_events` | Establish which subjects can appear in the deferred payloads and which retention policy governs them. The four logging snapshot mappings preserve only the typed fields consumed by M-05. Bind authorization and erasure before migrating remaining diagnostic content. |
 | `arpg_network_monitors`, `arpg_network_sources`, `arpg_network_items` | The importer preserves the original per-monitor hash and seeds #439 history and eligible Steam cursors. Keep migrated monitors disabled until the worker enforces per-monitor source membership, terms, limits and destination authorization. RSS identities that differ from Steam JSON use the no-publication first-poll baseline. Reddit and YouTube are preserved as inactive history and need native consumers. Existing Steam panel IDs still require Discord application ownership verification. |
 | `autoroles`, `module_settings`, `module_state`, `social_feeds` | Confirm a fixed mapping to installed modules and currently authorized roles and channels. Applying stale role masks or assuming outbound destinations from text could activate privileged or external actions. |
-| `cms_game_pages`, `cms_posts`, `cms_posts_taxonomies`, `discord_cms_templates`, `knowledge_pages`, `knowledge_page_revisions` | Branding and taxonomy rows already replay. For remaining content, require the structured block renderer and separate draft and published pointers. Preserve revision ACL and links to the correct content before exposing public routes. |
+| CMS game pages, posts, revisions, post taxonomy links and Discord templates | Branding and taxonomy definitions replay. Post taxonomy links have only post and taxonomy IDs in the source. They need a supported parent post mapping and a same-guild match on both ends. CMS posts and revisions need a verified block and revision snapshot format, plus evidence linking the published version to its contents. Game pages need validated section, navigation and reference formats. Discord templates need validated embeds, components and destination ownership. |
+| Wiki pages, revisions and editor grants | Verified source keys and explicit revision links support the plain-summary subset described below. Nonempty sections require the source section format and a validated renderer. Live Wiki publication requires explicit review in the portal. |
 | Community game catalog | The global catalog imports with original visibility. Any future role or announcement channel requires verified guild attribution. |
 | PoE2 reference data | Source series, pattern sets, recipes, version observations and ordered reconstructed builds now replay. The craft and dashboard workers must read these identities. The asset refresher must independently verify a local file before treating a source freshness observation as a verified cache hit. |
 | `voice_state_cache` | The source contains ephemeral Discord session identifiers. Keep the cache in the private source backup under its existing retention rules. Rebuild live sessions from Discord after reconnect; do not accrue XP from the backup. |
+
+### Wiki replay
+
+The MariaDB catalog identifies a page by its unsigned row ID and its scoped
+`(guild_id, game_slug, source_key)` key. The importer keeps both identities
+and the optional source slug. The existing editor addresses a staged page as
+`legacy-wiki-<page-id>` within its guild. Native route aliases for game and
+source keys belong to the portal layer.
+
+Revisions retain their source ID, nullable summary, note, author and timestamp.
+Local revision numbers start at one and follow ascending source revision ID
+within a page. An empty JSON section array allows the title and plain summary
+to serve as the editor's title and body. Malformed JSON, other JSON shapes,
+nonempty sections, unlinked heads and orphan revisions abort the transaction.
+A page must have at least one linked head. Publication timestamps require a
+matching historical publication pointer. Rows with IDs outside PostgreSQL's
+signed page ID range also block replay.
+
+The editable row reflects the source draft if present, or the linked historical
+publication otherwise. Both historical references are constrained to the same
+page and guild. The live publication pointer and date start unset. The legacy
+editor grant supplies only `edit` in its original guild. The source author,
+updater, publisher, revision editor and grantor use the guild privacy registry.
+Erasure clears their attribution, removes a subject's own grant and seals replay
+under the existing import lock.
+
+Use an empty target for the frozen Wiki snapshot. An identical retry checks the
+same values and writes zero rows to these datasets. A different target row or
+changed snapshot fails comparison so a replay cannot replace local content or
+permissions.
 
 ### Archive coverage against the reviewed source snapshot
 

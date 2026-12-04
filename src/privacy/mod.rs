@@ -762,7 +762,11 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         "Wiki page authorship",
         "knowledge",
         [],
-        ["author_user_id"],
+        [
+            "author_user_id",
+            "source_updated_by_user_id",
+            "source_published_by_user_id"
+        ],
         [
             "legacy_id",
             "slug",
@@ -786,7 +790,7 @@ pub const PRIVACY_DATASETS: &[PrivacyDataset] = &[
         "Wiki editorial permissions",
         "knowledge",
         ["user_id"],
-        [],
+        ["source_granted_by_user_id"],
         ["permission", "granted_at"]
     ),
     noctis_dataset!(
