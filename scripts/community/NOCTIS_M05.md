@@ -42,7 +42,7 @@ runtime settings or data snapshots are embedded here.
 | `data/scripts/tempvoice/{init,state,ui,actions,permissions,cleanup}.lua` | Creator join, destination category, profile restoration, owner room management and cleanup are wired. Waiting-room admission, the full button and modal suite, per-creator profiles, staff scopes, overrides, and ACL reconciliation still need implementation or schema mapping. |
 | `data/scripts/logging/probot.lua` | Five destinations, bounded message and attachment metadata archival, and member/role/guild/channel snapshot fields are covered. Legacy audit-log attribution, all event types and field mapping, startup rehydration, binary media retention, and bulk backfill remain. |
 | `data/scripts/levels/levels.lua`, `data/scripts/economy/economy.lua`, `data/scripts/community/reputation.lua`, scheduler cases `voice_xp_tick` and `voice_affinity_tick` | Voice ticks and pair seconds, the existing RustyBot text XP flow and cumulative snapshots work with M-03. Live RustyBot ranks still use its existing curve while imported detail snapshots use the legacy cubic curve. M-03 currently models `xp_events` as award records and omits the legacy time-window multiplier configuration and `level_rewards.remove_previous`. Full tier replacement, voice reward grants, bank withdrawals/deposits, `rob`, `coinflip`, and reputation history require follow-up. |
-| `src/services/daily_blessing_selection.hpp`, scheduler case `daily_blessing`, `data/scripts/community/card.lua` | Scheduled posts use cache visibility and recent XP activity to approximate candidate activity. The original source uses last-seen timestamps and recipient counts. Historical message-cycle and recipient counters require ETL. The interactive player-card renderer and prefix alias are provided by M-02. |
+| `src/services/daily_blessing_selection.hpp`, scheduler case `daily_blessing`, `data/scripts/community/card.lua` | Scheduled posts use cache visibility and recent XP activity to approximate candidate activity. The original source uses last-seen timestamps and recipient counts. Historical message-cycle and recipient counters require ETL. The Rust SVG renderer is available. The `!card` command still needs a verified Noctis response contract and a registered entry. |
 | `data/scripts/modmail/modmail.lua`, `data/scripts/custom_commands/custom_commands.lua`, `data/scripts/community/carry.lua`, `data/scripts/welcome/welcome.lua`, `data/scripts/noctis/community_hub.lua` | M-02 provides the Modmail relay. This change responds to imported exact and contains triggers. Import and administration of definitions, usage counters, Carry/LFG claims, game-specific welcome prompts and hub commands remain. |
 | `src/services/{arpg_timeline_core,steam_player_monitor_core,game_network_monitor_core}.hpp` | Count renaming, editing an existing panel, count samples and Steam-news deduplication are wired. Timeline views and calendar export, chart rendering, panel creation, rollups, Reddit and YouTube sources, relevance filters, and per-destination delivery retries remain. |
 
@@ -171,3 +171,97 @@ saving transitions. The fixture uses synthetic Discord responses. Before
 activation, verify the integrated supervisor wiring, OAuth application channel
 permissions, gateway reconnect and operator receipt reconciliation on an
 isolated Discord environment.
+
+## Imported monitor consumers and TempVoice ownership
+
+The regular community timers consume M-03's typed monitor and source rows.
+An administrator enables each network monitor and its sources after verifying
+the destination channel. Imported monitors start disabled. The native game-wide
+Steam news route excludes imported monitors. Each imported Steam source uses its
+own AppID. Identical public requests can share a response while each monitor
+applies its own ASCII case-insensitive title and author terms, exclude rules and
+`strict` or `source_scoped` mode. The monitor's limit is clamped to 1 to 8 sends
+across sources in a five-minute window. Channel ownership and the bot's View
+Channel, Send Messages and Embed Links permissions are checked before claiming
+work.
+
+The first successful response on this runtime records a silent baseline even
+when the imported source was already initialized. Later polls queue fresh
+items through the monitor's SHA-256 deduplication key and accepted URL and
+retain overflow for later polls within their 48-hour lifespan. Imported
+`posted`, `delivering` and `pending` rows remain historical. Dispatch selects
+new runtime rows only. A publication request is claimed before sending. If
+Discord does not confirm the response, its durable `delivering` state prevents
+replay. A local `module_kv` cursor records the baseline and latest read per
+server, monitor and source. The change needs no new schema migration or importer
+registration.
+
+Steam uses the [public Steamworks news API](https://partner.steamgames.com/doc/webapi/ISteamNews).
+Reddit and YouTube source rows remain stored and inactive on this consumer.
+Reddit needs an approved OAuth data-access and retention contract. YouTube
+needs an authorized Data API project and a quota and retention plan for its
+imported search queries.
+
+An imported player-count monitor needs `settings.activate_imported = true`.
+The counter requires Manage Channels on the verified voice destination. The
+panel uses the configured `panel_channel_id`, or the count channel's chat.
+Panel access needs View Channel, Read Message History, Send Messages and
+Embed Links. Discord permits content updates by the original author.
+`settings.replace_imported_panel = true` lets the current bot publish a new
+panel and switch the stored pointer after a confirmed response. The prior
+message stays in place. A durable reservation prevents a repeat if the new
+post has an uncertain outcome. Resolve its delivery and update the pointer
+before clearing `panel_replacement_pending`. [Discord message API](https://docs.discord.com/developers/resources/message#edit-message)
+
+TempVoice's own panel exposes **Transfer ownership**. The creator setting
+`restore_imported_controls = true` lets the current bot create its own panel
+when the current owner joins an imported room. The same room records one
+reservation and one confirmed panel message. The operation checks the current
+owner again when the selector is submitted. The configured transfer policy
+and per-user/per-role overrides apply. The creator or guild setting
+`owner_can_transfer = false` disables the owner grant in that policy. An
+explicit transfer policy can also deny that grant. The actor and the target must be
+present in the same live voice room. Transfers use the recipient's saved
+profile for that guild and creator, with the creator's name template as a
+fallback. The ownership row, activity entry and ACL retry job commit together.
+The worker removes the former owner's native grants, reapplies their ordinary
+trusted or blocked access, and updates the voice name, status and any verified
+companion text channel. It asks for Manage Channels, Manage Roles and Set Voice
+Channel Status before committing the transfer. Disappearing members are rejected
+before the write. A Discord failure after commit keeps the repair queued.
+A pre-existing foreign TempVoice panel stays in place. If Discord loses the
+response to posting the new controls, the room keeps `controls_pending`.
+Check that channel before clearing the reservation or recording the message
+ID. The panel supports deliberate transfer to another present member. The
+ownerless claim command and full modal suite remain open.
+
+### Two-server monitor fixture
+
+Use disposable loopback MariaDB and PostgreSQL instances. Set
+`M05_MONITOR_DATABASE_URL` to the PostgreSQL database `m05_monitor_fixture`.
+The fixture startup test runs the normal SQLx migrations.
+
+```sh
+cargo test --locked --all-features --lib -- --ignored --exact arpg::tests::prepare_m05_monitor_fixture
+```
+
+Populate MariaDB with the stock fixtures used by
+`tests/noctis_import_round_trip.rs` in their listed order, including empty
+catalog stand-ins and the synthetic archive manifest. Resolve the intentional
+blocking rows as that test does. Run the standalone importer twice with
+`--apply` and once with `--verify` before turning on any fixture monitor.
+Then run the isolated consumer checks. Use a fresh target before rerunning.
+
+```sh
+cargo test --locked --all-features --lib m05_monitor_ -- --ignored --test-threads=1 --skip prepare_m05_monitor_fixture
+```
+
+The fixture feeds synthetic Steam responses through the worker's parser,
+watermark, delivery claims and a fake Discord sink. It uses two imported
+monitors with distinct filters and channels and verifies that the first read
+is silent. The Steam panel test checks replacement races and stored receipts. The
+TempVoice test uses a loopback Discord Gateway and REST server. It exercises
+a creator join, a member picker and transfer in one guild, refusal for the
+same actor in another guild, and a lost panel response followed by a fresh
+database connection. A test Discord guild is still required to confirm live
+role hierarchy and compatibility with the archived Noctis behavior.

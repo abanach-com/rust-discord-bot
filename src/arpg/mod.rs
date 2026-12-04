@@ -1,7 +1,23 @@
+mod imported_news;
 pub(crate) mod news;
 pub(crate) mod steam;
 
 use sha2::{Digest, Sha256};
+
+pub(super) async fn monitor_permissions(
+    ctx: &serenity::all::Context,
+    channel: &serenity::all::GuildChannel,
+    required: serenity::all::Permissions,
+) -> anyhow::Result<()> {
+    let bot_id = ctx.cache.current_user().id;
+    let bot = channel.guild_id.member(&ctx.http, bot_id).await?;
+    let guild = channel.guild_id.to_partial_guild(&ctx.http).await?;
+    anyhow::ensure!(
+        guild.user_permissions_in(channel, &bot).contains(required),
+        "missing Discord permissions for the monitor channel"
+    );
+    Ok(())
+}
 
 /// Preserve the Noctis item identity for imported SHA-256 deduplication keys.
 pub fn network_item_key(source_type: &str, external_id: &str, canonical_url: &str) -> [u8; 32] {
@@ -31,8 +47,25 @@ pub fn should_publish_news(
 }
 
 #[cfg(test)]
+pub(crate) async fn monitor_fixture() -> sqlx::PgPool {
+    use sqlx::postgres::PgConnectOptions;
+    let url = std::env::var("M05_MONITOR_DATABASE_URL").expect("set the input fixture URL");
+    let options: PgConnectOptions = url.parse().unwrap();
+    assert_eq!(options.get_host(), "127.0.0.1");
+    assert_eq!(options.get_database(), Some("m05_monitor_fixture"));
+    sqlx::PgPool::connect_with(options).await.unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "prepares the disposable loopback fixture before the synthetic MariaDB import"]
+    async fn prepare_m05_monitor_fixture() {
+        let db = monitor_fixture().await;
+        crate::storage::run_safe_migrations(&db).await.unwrap();
+    }
 
     #[test]
     fn reuses_legacy_keys_with_url_fallback() {

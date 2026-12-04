@@ -2,8 +2,8 @@ use anyhow::{Result, ensure};
 use serenity::all::{
     ChannelType, ComponentInteraction, Context, CreateAllowedMentions, CreateChannel,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, EditChannel,
-    EditInteractionResponse, EditMember, GuildId, PermissionOverwrite, PermissionOverwriteType,
-    Permissions, UserId, VoiceState,
+    EditInteractionResponse, EditMember, GuildId, MessageFlags, Nonce, PermissionOverwrite,
+    PermissionOverwriteType, Permissions, UserId, VoiceState,
 };
 use sqlx::PgPool;
 
@@ -13,15 +13,15 @@ pub(super) const SAVE: &str = "noctis:tempvoice:save";
 pub(super) const INFO: &str = "noctis:tempvoice:info";
 
 #[derive(sqlx::FromRow)]
-struct Creator {
+pub(super) struct Creator {
     category_id: Option<String>,
-    config: serde_json::Value,
-    default_name: Option<String>,
-    default_status: Option<String>,
+    pub(super) config: serde_json::Value,
+    pub(super) default_name: Option<String>,
+    pub(super) default_status: Option<String>,
 }
 
-async fn load_creator(
-    pool: &PgPool,
+pub(super) async fn load_creator<'a>(
+    executor: impl sqlx::PgExecutor<'a>,
     guild_id: &str,
     channel_id: &str,
     user_id: &str,
@@ -40,11 +40,11 @@ async fn load_creator(
     .bind(guild_id)
     .bind(channel_id)
     .bind(user_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?)
 }
 
-fn room_name(profile: Option<&str>, template: Option<&str>, username: &str) -> String {
+pub(super) fn room_name(profile: Option<&str>, template: Option<&str>, username: &str) -> String {
     profile
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned)
@@ -82,6 +82,7 @@ pub(super) async fn voice_changed(
     if super::tempvoice_acl::redirect_uninvited(ctx, pool, guild_id, creator_id, event.user_id)
         .await?
     {
+        restore_imported_controls(ctx, pool, guild_id, creator_id, event.user_id).await?;
         return Ok(());
     }
     let guild = guild_id.to_string();
@@ -250,22 +251,106 @@ pub(super) async fn voice_changed(
     if creator.config["interface_enabled"]
         .as_bool()
         .unwrap_or(true)
+        && let Err(error) = publish_controls(ctx, pool, &room, event.user_id, false).await
     {
-        let controls = super::tempvoice_acl::controls();
-        if let Err(error) = room
-            .id
-            .send_message(
-                &ctx.http,
-                CreateMessage::new()
-                    .content("Temporary voice room")
-                    .components(controls)
-                    .allowed_mentions(CreateAllowedMentions::new()),
-            )
-            .await
-        {
-            tracing::warn!(%error, "could not deliver TempVoice controls");
-        }
+        tracing::warn!(%error, "could not deliver TempVoice controls");
     }
+
+    Ok(())
+}
+
+async fn restore_imported_controls(
+    ctx: &Context,
+    pool: &PgPool,
+    guild: GuildId,
+    channel: serenity::all::ChannelId,
+    user: UserId,
+) -> Result<()> {
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM temp_voice_channels r JOIN temp_voice_creators c
+              ON (c.guild_id, c.channel_id) = (r.guild_id, r.creator_channel_id)
+         WHERE r.guild_id = $1 AND r.channel_id = $2 AND r.owner_user_id = $3
+           AND c.enabled AND c.legacy_id IS NOT NULL
+           AND c.config->'restore_imported_controls' = 'true'::JSONB
+           AND c.config->'interface_enabled' IS DISTINCT FROM 'false'::JSONB
+           AND NOT (r.settings ?| ARRAY['controls_message_id', 'controls_pending']))",
+    )
+    .bind(guild.to_string())
+    .bind(channel.to_string())
+    .bind(user.to_string())
+    .fetch_one(pool)
+    .await?;
+    if enabled && super::tempvoice_acl::is_in(ctx, guild, user, channel) {
+        let room = discord_channel(ctx, &guild.to_string(), &channel.to_string()).await?;
+        publish_controls(ctx, pool, &room, user, true).await?;
+    }
+    Ok(())
+}
+
+async fn publish_controls(
+    ctx: &Context,
+    pool: &PgPool,
+    room: &serenity::all::GuildChannel,
+    owner: UserId,
+    imported: bool,
+) -> Result<()> {
+    ensure!(
+        room.kind == ChannelType::Voice,
+        "TempVoice controls require a voice channel"
+    );
+    let guild = room.guild_id.to_string();
+    let channel = room.id.to_string();
+    let bot_id = ctx.cache.current_user().id;
+    let bot = room.guild_id.member(&ctx.http, bot_id).await?;
+    let server = room.guild_id.to_partial_guild(&ctx.http).await?;
+    ensure!(
+        server
+            .user_permissions_in(room, &bot)
+            .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
+        "missing Discord permissions to publish TempVoice controls"
+    );
+    let reserved = sqlx::query(
+        "UPDATE temp_voice_channels r SET settings = settings || jsonb_build_object('controls_pending', true)
+         WHERE guild_id = $1 AND channel_id = $2 AND owner_user_id = $3
+           AND NOT (settings ?| ARRAY['controls_message_id', 'controls_pending'])
+           AND (NOT $4 OR EXISTS (SELECT 1 FROM temp_voice_creators c
+              WHERE (c.guild_id, c.channel_id) = (r.guild_id, r.creator_channel_id)
+                AND c.enabled AND c.legacy_id IS NOT NULL
+                AND c.config->'restore_imported_controls' = 'true'::JSONB
+                AND c.config->'interface_enabled' IS DISTINCT FROM 'false'::JSONB))",
+    ).bind(&guild).bind(&channel).bind(owner.to_string()).bind(imported).execute(pool).await?.rows_affected();
+    if reserved == 0 {
+        return Ok(());
+    }
+    let receipt = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        room.id.send_message(
+            &ctx.http,
+            CreateMessage::new()
+                .content("Temporary voice room")
+                .components(super::tempvoice_acl::controls())
+                .nonce(Nonce::String(format!("tv-{channel}")))
+                .enforce_nonce(true)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        ),
+    )
+    .await??;
+    ensure!(
+        receipt.author.id == bot_id
+            && receipt.channel_id == room.id
+            && receipt.webhook_id.is_none(),
+        "TempVoice controls receipt does not match the room"
+    );
+    sqlx::query(
+        "UPDATE temp_voice_channels SET settings = (settings - 'controls_pending') ||
+            jsonb_build_object('controls_message_id', $3::TEXT)
+         WHERE guild_id = $1 AND channel_id = $2 AND settings->'controls_pending' = 'true'::JSONB",
+    )
+    .bind(&guild)
+    .bind(&channel)
+    .bind(receipt.id.to_string())
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -297,9 +382,24 @@ pub(super) async fn component(
     let Some(guild) = interaction.guild_id else {
         return Ok(());
     };
-    // Only controls from our own messages can dispatch a room operation.
-    if interaction.message.author.id != ctx.cache.current_user().id {
+    // The transfer picker itself can arrive as an ephemeral interaction response.
+    let message = &interaction.message;
+    let foreign_webhook = message.webhook_id.is_some_and(|webhook| {
+        let own_application = message.application_id == Some(interaction.application_id)
+            || webhook.get() == interaction.application_id.get();
+        !own_application
+            || !message
+                .flags
+                .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL))
+    });
+    if message.author.id != ctx.cache.current_user().id
+        || message.channel_id != interaction.channel_id
+        || foreign_webhook
+    {
         return Ok(());
+    }
+    if interaction.data.custom_id == super::tempvoice_acl::TRANSFER {
+        return super::tempvoice_acl::transfer_picker(ctx, pool, guild, interaction).await;
     }
     if super::tempvoice_acl::handles(&interaction.data.custom_id) {
         interaction
