@@ -175,3 +175,6 @@ mod tests {
         assert!(rasterize(&dtd).is_err());
     }
 }
+
+#[cfg(test)]
+mod command_tests;

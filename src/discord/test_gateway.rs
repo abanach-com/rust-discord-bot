@@ -1,9 +1,14 @@
-use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
     extract::{State, WebSocketUpgrade, ws::Message as SocketMessage},
-    http::{Method, StatusCode, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -18,8 +23,8 @@ use crate::{AppState, config::Config, discord::Handler};
 
 pub(super) const GUILD: &str = "110";
 pub(super) const OTHER_GUILD: &str = "120";
-const CHANNEL: &str = "210";
-const OTHER_CHANNEL: &str = "220";
+pub(super) const CHANNEL: &str = "210";
+pub(super) const OTHER_CHANNEL: &str = "220";
 const BOT: &str = "310";
 pub(super) const APP_OWNER: &str = "320";
 pub(super) const GUILD_OWNER: &str = "330";
@@ -48,12 +53,18 @@ fn guild(guild: &str, channel_id: &str) -> Value {
     })
 }
 
-fn message(channel_id: &str, sender: &str, content: &str) -> Value {
+pub(super) fn message(channel_id: &str, sender: &str, content: &str) -> Value {
     json!({
         "id": "510", "channel_id": channel_id, "author": user(sender), "content": content,
         "timestamp": "2026-01-01T00:00:00Z", "tts": false, "mention_everyone": false,
         "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "pinned": false, "type": 0
     })
+}
+
+pub(super) struct GuildUpload {
+    pub(super) channel_id: String,
+    pub(super) content_type: String,
+    pub(super) body: axum::body::Bytes,
 }
 
 #[derive(Clone)]
@@ -63,12 +74,41 @@ pub(super) struct Discord {
     pub(super) application: Arc<Mutex<Value>>,
     pub(super) interaction_messages: Arc<Mutex<Vec<Value>>>,
     acknowledgements: Arc<Mutex<HashSet<String>>>,
+    pub(super) guild_uploads: Arc<Mutex<Vec<GuildUpload>>>,
+    channel_overwrites: Arc<Mutex<HashMap<String, Value>>>,
+}
+
+impl Discord {
+    pub(super) async fn set_channel_permissions(
+        &self,
+        guild_id: &str,
+        actor: Permissions,
+        bot: Permissions,
+    ) {
+        let overwrites: Vec<_> = [(APP_OWNER, actor), (BOT, bot)]
+            .into_iter()
+            .map(|(id, allow)| json!({"id": id, "type": 1, "allow": allow.bits().to_string(), "deny": "0"}))
+            .collect();
+        self.channel_overwrites
+            .lock()
+            .await
+            .insert(channel_for(guild_id).to_owned(), json!(overwrites));
+    }
+
+    async fn channel_response(&self, guild_id: &str, channel_id: &str) -> Value {
+        let mut response = channel(guild_id, channel_id);
+        if let Some(overwrites) = self.channel_overwrites.lock().await.get(channel_id) {
+            response["permission_overwrites"] = overwrites.clone();
+        }
+        response
+    }
 }
 
 async fn rest(
     State(discord): State<Discord>,
     method: Method,
     uri: Uri,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let path = uri.path().trim_start_matches("/api/v10");
@@ -81,13 +121,31 @@ async fn rest(
         (Method::GET, "/users/@me") => user(BOT),
         (Method::GET, "/guilds/110") => guild(GUILD, CHANNEL),
         (Method::GET, "/guilds/120") => guild(OTHER_GUILD, OTHER_CHANNEL),
-        (Method::GET, "/channels/210") => channel(GUILD, CHANNEL),
-        (Method::GET, "/channels/220") => channel(OTHER_GUILD, OTHER_CHANNEL),
+        (Method::GET, "/channels/210") => discord.channel_response(GUILD, CHANNEL).await,
+        (Method::GET, "/channels/220") => {
+            discord.channel_response(OTHER_GUILD, OTHER_CHANNEL).await
+        }
         (Method::GET, member) if member.starts_with("/guilds/") && member.contains("/members/") => {
             let id = member.rsplit('/').next().unwrap();
             assert!([BOT, APP_OWNER, GUILD_OWNER].contains(&id));
             json!({"user": user(id), "roles": [], "joined_at": "2026-01-01T00:00:00Z",
                 "deaf": false, "mute": false, "flags": 0, "pending": false})
+        }
+        (Method::POST, "/channels/210/messages" | "/channels/220/messages") => {
+            let Some(content_type) = headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| value.starts_with("multipart/form-data;"))
+            else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let channel_id = path.split('/').nth(2).unwrap();
+            discord.guild_uploads.lock().await.push(GuildUpload {
+                channel_id: channel_id.to_owned(),
+                content_type: content_type.to_owned(),
+                body,
+            });
+            message(channel_id, BOT, "")
         }
         (Method::POST, "/users/@me/channels") => {
             let request: Value = serde_json::from_slice(&body).unwrap();
@@ -242,6 +300,8 @@ impl Gateway {
             direct_messages: Default::default(),
             interaction_messages: Default::default(),
             acknowledgements: Default::default(),
+            guild_uploads: Default::default(),
+            channel_overwrites: Default::default(),
             application: Arc::new(Mutex::new(json!({
                 "id": BOT, "name": "Fixture", "description": "", "bot_public": false,
                 "bot_require_code_grant": false, "verify_key": "", "owner": user(APP_OWNER)
