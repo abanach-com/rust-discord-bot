@@ -21,11 +21,13 @@
 
 A read-only check of the source MariaDB catalog on 2026-12-02 found 162 base tables. The groups below describe intended destinations. An implemented import needs matching source columns, a destination consumer, and verification of counts and values on a consistent snapshot. Recheck the catalog and any empty-table decisions after the final write freeze.
 
+For each source table, check the disposition enforced by the [importer's coverage matrix](../tools/noctis-migrator/source-coverage.csv). The [replay handoff](../tools/noctis-migrator/ACTIVE-HANDOFF.md) records the remaining decisions on retention, ownership and activation.
+
 ### A. Core Discord Guilds, Users, Settings & Policy
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
 | --- | --- | --- | --- |
 | `guilds` | Low | `guilds` (new `0070`) or `guild_module_settings` | Migrate active guild metadata (`guild_id` as `TEXT`, `command_prefix`, `locale`) |
-| `users` | ~750 | `discord_users` (new) / `member_snapshots` | Migrate as `TEXT` IDs; register in `PRIVACY_DATASETS` |
+| `users` | ~750 | `noctis_global_users` | Preserve each global Discord account under its original ID. Export and erasure use the verified account identity, including after the user leaves a guild. |
 | `guild_members`, `guild_member_roles`, `guild_roles` | ~2.5k | `guild_roster_members`, `guild_roster_roles` (new) | Keep roster cache for dashboard/CMS & level role reconciliation |
 | `guild_roster_sync`, `guild_settings` | Low | `guild_roster_sync`, `guild_module_settings` | Normalize settings into `guild_module_settings.config` JSONB |
 | `autoroles` | Active | `guild_module_settings` (`welcome.auto_roles` / `autorole_rules`) | Preserve `delay_seconds` and validate `!managed` + `!is_privileged_role_permissions` |
@@ -41,7 +43,8 @@ A read-only check of the source MariaDB catalog on 2026-12-02 found 162 base tab
 | `logging_settings`, `logging_channel_state`, `logging_guild_state`, `logging_member_state`, `logging_role_state` | ~350 | New `logging_settings`, `logging_*_state` (`0071`) | Essential for ProBot-compatible diff embeds without re-baselining from zero |
 | `audit_logs`, `audit_log_cursor` | ~32k | `audit_events` + `audit_log_cursor` | Migrate recent 45 days to respect `rusty-discord-bot` retention janitor (`prune_audit_events`), or keep configurable retention |
 | `discord_gateway_events` | ~38k (~82 MB) | **DO NOT migrate bulk raw log** (or optional 7-day window) | Raw gateway log bloat; retain only cursor/recent 7 days if diagnostics require |
-| `archived_messages`, `archived_attachments`, `message_cache`, `message_backfill_status` | ~24k + 1.2 GB media | New `archived_messages`, `archived_attachments` (`0071`) | Migrate with explicit GDPR erasure hooks (`PRIVACY_DATASETS`); do NOT migrate expired CDN URLs blindly, map local media paths |
+| `archived_messages`, `archived_attachments` | Part of the ~24k archive and cache rows, with 1.2 GB of media at inventory | `archived_messages`, `noctis_unscoped_archive`, `archived_attachments` | Preserve retention deadlines. Keep messages without a reliable guild in the author-only archive. For retained stored files, match the parent author and verify the bytes and SHA-256 against the frozen manifest. Preserve Discord's declared size separately. |
+| `message_cache`, `message_backfill_status` | Included in the archive and cache estimate above | `noctis_guild_message_cache`, `noctis_archive_backfill_runs` | Preserve attributed previews until their original expiry. Keep completed guild backfills separate from active channel cursors. |
 | `automod_rules`, `automod_events` | Empty | `guild_module_settings` (`automod`) + `audit_events` | Config parity |
 | `moderation_cases` | Empty | `moderation_cases`, `moderation_case_counters` | Direct schema mapping if populated before cutover |
 | `modmail_settings`, `modmail_threads`, `modmail_messages` | Empty | New `modmail_*` (`0072`) | Migrate schema + active threads |
@@ -54,7 +57,8 @@ A read-only check of the source MariaDB catalog on 2026-12-02 found 162 base tab
 | --- | --- | --- | --- |
 | `temp_voice_creators`, `temp_voice_channels`, `temp_voice_user_profiles` | ~47 | New `temp_voice_*` tables (`0072`) | **High priority:** preserves live creator channel & 35 user channel name/status presets |
 | `temp_voice_interface_messages`, `temp_voice_permissions`, `temp_voice_staff_roles`, `temp_voice_action_policies`, `temp_voice_action_overrides`, `temp_voice_text_chats`, `temp_voice_events`, `temp_voice_acl_reconciliation` | ~13 | New `temp_voice_*` tables (`0072`) | Full TempVoice state & ACL parity |
-| `voice_state_cache`, `voice_affinity` | ~1.8k | `voice_state_cache`, `voice_affinity` (`0072`) | Preserves 1,770 pair voice-together affinity scores used by Daily Blessing & analytics |
+| `voice_affinity` | 1,770 pairs at inventory | `voice_affinity` | Preserve elapsed time and the last meeting for each pair in its guild. |
+| `voice_state_cache` | Transient sessions | Deferred | Keep the private source copy within its existing retention period. Rebuild live sessions from Discord on reconnect. Time in the backup contributes no voice XP. |
 
 ### D. Leveling, Economy, Community & Scheduler
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
@@ -69,7 +73,7 @@ A read-only check of the source MariaDB catalog on 2026-12-02 found 162 base tab
 | `custom_commands`, `polls`, `poll_options`, `poll_votes`, `giveaways`, `giveaway_entries`, `reminders`, `social_feeds`, `thread_registry`, `welcome_settings`, `welcome_recruitment_messages`, `kv_store`, `managed_roles`, `webhook_registry` | ~75+ | Existing `rusty-discord-bot` tables + `custom_commands` + `welcome_recruitment_messages` | **Encrypt `webhook_registry.token` with `CredentialCrypto`**; preserve the 75 PoE/HS recruitment prompt records |
 | `starboard_settings`, `starboard_entries`, `starboard_messages`, `starboard_reactions` | Empty at inventory | Guild module settings and `starboard_entries` for representable state | Recheck all four counts. If populated, reconcile guild settings, source and destination message IDs, reaction identities and scores. The target entry requires a destination message ID. Preserve unpublished entries separately until they have a mapping. |
 | `music_queues`, `music_tracks` | Empty at inventory | Songbird manages the runtime queue in memory | Recheck both counts. If either is populated, reconcile queue order, playback settings and track disposition before switching. Validate track sources against the existing music policy before any replay. |
-| `scheduled_tasks` | ~101k (~19 MB) | `scheduled_jobs` | **Prune completed/failed history:** migrate ONLY `completed_at IS NULL AND failed_at IS NULL` pending tasks! |
+| `scheduled_tasks` | ~101k rows including history | `noctis_recurring_schedules` | Stage supported pending jobs with their original deadlines and retry limits. A pending job of an unknown kind blocks replay. Execution requires an explicit transfer after the Noctis scheduler stops. See the [activation procedure](noctis-recurring.md#cutover-and-operator-commands). |
 
 ### E. Path of Exile, PoB, PoE2 Crafting & Member Links
 | Noctis Table | Active Rows (Est.) | Target PG Table (`rusty-discord-bot`) | Strategy |
@@ -99,7 +103,7 @@ A read-only check of the source MariaDB catalog on 2026-12-02 found 162 base tab
 
 ## 3. ETL Safety & Verification Contract
 
-1. **Idempotent Upserts (`ON CONFLICT ... DO UPDATE / DO NOTHING`):** Re-running the migrator against PostgreSQL must never duplicate rows or break foreign keys.
-2. **Batch Transactions & Checksums:** Migrate in bounded batches (e.g. 1,000 rows for `member_xp_snapshots` and `arpg_steam_player_samples`), comparing per-table source vs. target row counts and aggregate sums (e.g. `SUM(text_xp + voice_xp)`).
-3. **Secret Hygiene:** Migrator reads MariaDB and PostgreSQL credentials exclusively from environment variables (`SOURCE_MYSQL_URL`, `TARGET_DATABASE_URL`, `INTEGRATION_CREDENTIAL_KEY`, `TRANSCRIPT_ENCRYPTION_KEY`) and never prints credentials or PII in logs.
-4. **Dry-Run Mode (`--dry-run`):** Validates source connection, schema compatibility, snowflake string conversion, JSONB parsing, and target table readiness before mutating PostgreSQL.
+1. Prepare an isolated PostgreSQL target with the application migrations from the same revision as the importer. The [round-trip test](../tests/noctis_import_round_trip.rs) initializes the target with the application's migration runner.
+2. Supply `SOURCE_MYSQL_URL`, `TARGET_DATABASE_URL` and `INTEGRATION_CREDENTIAL_KEY` privately. For retained stored attachments, also supply the frozen media root and manifest described in the [importer instructions](../tools/noctis-migrator/README.md#frozen-media-input).
+3. Use `--dry-run` to inspect source coverage and validate supported rows against the target schema. It can report deferred data and finish successfully. If it stops before the archive stage, file verification by the importer is still outstanding.
+4. Both `--apply` and `--verify` reject populated deferred datasets or an unverified source catalog. On a covered fixture, `--apply` reads batches of up to 1,000 rows and commits one PostgreSQL transaction after comparing row counts and SHA-256 checksums. Repeating the import against the same snapshot should report zero changed dataset rows. Then run the read-only `--verify` comparison.
