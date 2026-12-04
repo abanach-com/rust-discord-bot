@@ -216,8 +216,21 @@ async fn assert_bank_entries(state: &AppState) {
         slash_bank(&gateway, &handler, "601", GUILD, "withdraw", Some(5)),
     );
     assert_eq!(wallet_and_bank(storage, GUILD).await, (125, 45));
-    assert_last_replies(&gateway, "Moved **30**", "Moved **5**").await;
-    assert_eq!(gateway.discord.interaction_messages.lock().await.len(), 1);
+    {
+        let dm = gateway.discord.direct_messages.lock().await;
+        assert_reply(dm.last().unwrap(), "Moved **30**", false);
+        let replies = gateway.discord.interaction_messages.lock().await;
+        let confirmations: Vec<_> = replies
+            .iter()
+            .filter(|reply| {
+                reply["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Moved **5**"))
+            })
+            .collect();
+        assert_eq!(confirmations.len(), 1);
+        assert_reply(confirmations[0], "Moved **5**", true);
+    }
     handler
         .interaction_create(
             gateway.ctx.clone(),
