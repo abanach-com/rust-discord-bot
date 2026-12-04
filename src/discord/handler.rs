@@ -26,12 +26,15 @@ use crate::{
 
 use super::{commands, executor};
 
+use crate::discord::{noctis_community, probot_log, tempvoice};
+
 pub struct Handler {
     state: AppState,
 
     commands_registered: AtomicBool,
 
     recent_joins: DashMap<GuildId, Vec<Instant>>,
+    noctis: Option<noctis_community::Runtime>,
 }
 
 impl Handler {
@@ -42,7 +45,30 @@ impl Handler {
             commands_registered: AtomicBool::new(false),
 
             recent_joins: DashMap::new(),
+            noctis: None,
         }
+    }
+
+    pub(super) fn with_noctis(
+        mut self,
+        pool: Option<sqlx::PgPool>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        self.noctis = pool.map(|pool| {
+            noctis_community::Runtime::new(
+                pool,
+                shutdown,
+                self.state.config.discord_dev_guild_id.map(GuildId::new),
+            )
+        });
+        self
+    }
+
+    fn noctis_pool(&self, guild: GuildId) -> Option<&sqlx::PgPool> {
+        self.noctis
+            .as_ref()
+            .filter(|runtime| runtime.allows(guild))
+            .map(|runtime| &runtime.pool)
     }
 }
 
@@ -51,6 +77,9 @@ impl Handler {
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         self.state.is_gateway_ready.store(true, Ordering::SeqCst);
+        if let Some(runtime) = &self.noctis {
+            runtime.start(&ctx);
+        }
 
         self.state
             .metrics
@@ -332,6 +361,19 @@ impl EventHandler for Handler {
             .discord_events_total
             .fetch_add(1, Ordering::Relaxed);
 
+        if let Interaction::Component(component) = &interaction
+            && tempvoice::handles_component(component)
+            && let Some(guild) = component.guild_id
+            && let Some(pool) = self.noctis_pool(guild)
+        {
+            noctis_community::warn_if_failed(
+                tempvoice::component(&ctx, pool, component),
+                "tempvoice_component",
+            )
+            .await;
+            return;
+        }
+
         let Interaction::Command(command) = interaction else {
             return;
         };
@@ -383,6 +425,14 @@ impl EventHandler for Handler {
             message.channel_id,
             message.id,
         );
+
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::archive_message(pool, guild_id, &message),
+                "probot_archive_message",
+            )
+            .await;
+        }
 
         let stickers: Vec<crate::asset_analytics::ParsedSticker> = message
             .sticker_items
@@ -476,6 +526,14 @@ impl EventHandler for Handler {
             Some(message.author.id),
         )
         .await;
+
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                super::custom_commands::respond(&ctx, &self.state, pool, guild_id, &message),
+                "custom_command",
+            )
+            .await;
+        }
 
         let is_definitely_non_thread = ctx
             .cache
@@ -610,6 +668,27 @@ impl EventHandler for Handler {
             None => false,
         };
 
+        if (content_changed || attachments_changed)
+            && let Some(pool) = self.noctis_pool(guild_id)
+        {
+            noctis_community::warn_if_failed(
+                probot_log::archive_edit(pool, guild_id, &event),
+                "probot_archive_edit",
+            )
+            .await;
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild_id,
+                    probot_log::Lane::Message,
+                    "Message edited",
+                    format!("Message `{}` in channel `{}`.", event.id, event.channel_id),
+                ),
+                "probot_message",
+            )
+            .await;
+        }
         let author_id = author.id;
         let author_name = author.name.clone();
         let author_global_name = author.global_name.clone();
@@ -733,6 +812,20 @@ impl EventHandler for Handler {
             .fetch_add(1, Ordering::Relaxed);
 
         let guild_id = new_member.guild_id;
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild_id,
+                    probot_log::Lane::Member,
+                    "Member joined",
+                    format!("Member `{}` joined.", new_member.user.id),
+                ),
+                "probot_member",
+            )
+            .await;
+        }
 
         let now = Instant::now();
 
@@ -863,7 +956,7 @@ impl EventHandler for Handler {
 
     async fn guild_member_update(
         &self,
-        _ctx: Context,
+        ctx: Context,
         old_if_available: Option<Member>,
         _new: Option<Member>,
         event: serenity::all::GuildMemberUpdateEvent,
@@ -878,6 +971,22 @@ impl EventHandler for Handler {
         let roles: Vec<String> = event.roles.iter().map(|r| r.get().to_string()).collect();
         let joined_at = Timestamp::from_second(event.joined_at.unix_timestamp()).ok();
 
+        if let Some(pool) = self.noctis_pool(event.guild_id) {
+            let mut role_ids = roles.clone();
+            role_ids.sort_unstable();
+            noctis_community::warn_if_failed(
+                probot_log::record_change(
+                    &ctx,
+                    pool,
+                    event.guild_id,
+                    probot_log::Snapshot::Member,
+                    u_id_str.clone(),
+                    json!({"nick": event.nick, "roles": role_ids}),
+                ),
+                "probot_member_snapshot",
+            )
+            .await;
+        }
         let old_nick = old_if_available.as_ref().and_then(|m| m.nick.as_deref());
         let new_nick = event.nick.as_deref();
         if old_nick != new_nick {
@@ -962,6 +1071,20 @@ impl EventHandler for Handler {
 
         let guild_str = guild_id.get().to_string();
         let user_str = user.id.get().to_string();
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild_id,
+                    probot_log::Lane::Member,
+                    "Member left",
+                    format!("Member `{}` left.", user.id),
+                ),
+                "probot_member",
+            )
+            .await;
+        }
 
         if let Err(error) = self
             .state
@@ -1051,6 +1174,26 @@ impl EventHandler for Handler {
             return;
         };
 
+        if let Some(pool) = self.noctis_pool(guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::mark_deleted(pool, guild_id, channel_id, deleted_message_id),
+                "probot_archive_delete",
+            )
+            .await;
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild_id,
+                    probot_log::Lane::Message,
+                    "Message deleted",
+                    format!("Message `{deleted_message_id}` in channel `{channel_id}`."),
+                ),
+                "probot_message",
+            )
+            .await;
+        }
+
         let event = LuaEventContext {
             name: "message_delete".to_owned(),
 
@@ -1136,6 +1279,35 @@ impl EventHandler for Handler {
             if new.user_id != bot_id {
                 let old_voice = old.and_then(|o| o.channel_id);
                 let new_voice = new.channel_id;
+                if old_voice != new_voice
+                    && let Some(pool) = self.noctis_pool(guild_id)
+                {
+                    let display = |channel: Option<ChannelId>| {
+                        channel.map_or_else(|| "disconnected".to_owned(), |id| format!("`{id}`"))
+                    };
+                    noctis_community::warn_if_failed(
+                        probot_log::emit(
+                            &ctx,
+                            pool,
+                            guild_id,
+                            probot_log::Lane::Voice,
+                            "Voice channel changed",
+                            format!(
+                                "Member `{}` moved from {} to {}.",
+                                new.user_id,
+                                display(old_voice),
+                                display(new_voice)
+                            ),
+                        ),
+                        "probot_voice_change",
+                    )
+                    .await;
+                    noctis_community::warn_if_failed(
+                        tempvoice::voice_changed(&ctx, pool, guild_id, &new),
+                        "tempvoice_join",
+                    )
+                    .await;
+                }
                 if let Err(err) = crate::discord::companion::reconcile_companion_channel_access(
                     &ctx,
                     &self.state,
@@ -1154,6 +1326,74 @@ impl EventHandler for Handler {
                     );
                 }
             }
+        }
+    }
+
+    async fn guild_role_update(
+        &self,
+        ctx: Context,
+        _old: Option<serenity::all::Role>,
+        new: serenity::all::Role,
+    ) {
+        if let Some(pool) = self.noctis_pool(new.guild_id) {
+            noctis_community::warn_if_failed(probot_log::record_change(&ctx, pool, new.guild_id, probot_log::Snapshot::Role, new.id.to_string(), json!({"name": new.name, "position": new.position, "permissions": new.permissions.bits().to_string(), "mentionable": new.mentionable})), "probot_role_snapshot").await;
+        }
+    }
+
+    async fn guild_role_create(&self, ctx: Context, role: serenity::all::Role) {
+        if let Some(pool) = self.noctis_pool(role.guild_id) {
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    role.guild_id,
+                    probot_log::Lane::Role,
+                    "Role created",
+                    format!("Role `{}` was created.", role.id),
+                ),
+                "probot_role",
+            )
+            .await;
+        }
+    }
+
+    async fn guild_role_delete(
+        &self,
+        ctx: Context,
+        guild: GuildId,
+        id: serenity::all::RoleId,
+        _role: Option<serenity::all::Role>,
+    ) {
+        if let Some(pool) = self.noctis_pool(guild) {
+            noctis_community::warn_if_failed(
+                probot_log::emit(
+                    &ctx,
+                    pool,
+                    guild,
+                    probot_log::Lane::Role,
+                    "Role deleted",
+                    format!("Role `{id}` was deleted."),
+                ),
+                "probot_role",
+            )
+            .await;
+        }
+    }
+
+    async fn guild_update(
+        &self,
+        ctx: Context,
+        _old: Option<serenity::all::Guild>,
+        new: serenity::all::PartialGuild,
+    ) {
+        if let Some(pool) = self.noctis_pool(new.id) {
+            noctis_community::warn_if_failed(probot_log::record_change(&ctx, pool, new.id, probot_log::Snapshot::Guild, new.id.to_string(), json!({"name": new.name, "owner_id": new.owner_id.to_string(), "verification_level": new.verification_level})), "probot_guild_snapshot").await;
+        }
+    }
+
+    async fn channel_update(&self, ctx: Context, _old: Option<GuildChannel>, new: GuildChannel) {
+        if let Some(pool) = self.noctis_pool(new.guild_id) {
+            noctis_community::warn_if_failed(probot_log::record_change(&ctx, pool, new.guild_id, probot_log::Snapshot::Channel, new.id.to_string(), json!({"name": new.name, "parent_id": new.parent_id, "nsfw": new.nsfw, "position": new.position})), "probot_channel_snapshot").await;
         }
     }
 

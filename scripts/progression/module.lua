@@ -151,6 +151,7 @@ return {
                 xp_min = { type = "integer", minimum = 1, maximum = 1000, default = 15 },
                 xp_max = { type = "integer", minimum = 1, maximum = 1000, default = 25 },
                 xp_cooldown_seconds = { type = "integer", minimum = 1, maximum = 86400, default = 60 },
+                voice_xp_per_minute = { type = "integer", minimum = 0, maximum = 10000, default = 0 },
                 minimum_message_length = { type = "integer", minimum = 0, maximum = 2000, default = 3 },
                 excluded_channel_ids = {
                     type = "array",
