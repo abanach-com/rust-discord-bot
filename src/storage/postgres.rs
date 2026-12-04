@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use sqlx::{
-    Connection, PgConnection, PgPool, Postgres, Transaction,
+    Connection, PgConnection, PgExecutor, PgPool, Postgres, Transaction,
     migrate::{Migrate, MigrateError, Migrator},
     postgres::PgPoolOptions,
 };
@@ -673,6 +673,7 @@ impl PostgresStore {
         .rows_affected();
         related_erased += deleted_leases as usize;
 
+        Self::lock_policy_revision(&mut tx, guild_id).await?;
         let deleted_policy = sqlx::query(
             "DELETE FROM command_policy_rules WHERE guild_id = $1 AND subject_kind = 'user' AND subject_id = $2",
         )
@@ -681,6 +682,9 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if deleted_policy > 0 {
+            Self::advance_policy_revision(&mut *tx, guild_id).await?;
+        }
         related_erased += deleted_policy as usize;
 
         Self::lock_duty_write(&mut tx, guild_id).await?;
@@ -11170,6 +11174,7 @@ impl PostgresStore {
         }
 
         let mut tx = self.pool.begin().await?;
+        Self::advance_policy_revision(&mut *tx, &rule.guild_id).await?;
         let now = Timestamp::now();
         let saved = sqlx::query_as::<_, CommandPolicyRule>(
             r#"
@@ -11217,18 +11222,6 @@ impl PostgresStore {
         .await?
         .ok_or_else(|| anyhow::anyhow!("policy rule ID belongs to another guild"))?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO command_policy_revisions (guild_id, revision, updated_at)
-            VALUES ($1, 1, NOW())
-            ON CONFLICT (guild_id)
-            DO UPDATE SET revision = command_policy_revisions.revision + 1, updated_at = NOW()
-            "#,
-        )
-        .bind(&rule.guild_id)
-        .execute(&mut *tx)
-        .await?;
-
         let actor = actor_id.unwrap_or("system");
         sqlx::query(
             r#"
@@ -11263,43 +11256,36 @@ impl PostgresStore {
     ) -> anyhow::Result<bool> {
         validate_snowflake("guild_id", guild_id)?;
         let mut tx = self.pool.begin().await?;
+        Self::lock_policy_revision(&mut tx, guild_id).await?;
         let res = sqlx::query("DELETE FROM command_policy_rules WHERE guild_id = $1 AND id = $2")
             .bind(guild_id)
             .bind(rule_id)
             .execute(&mut *tx)
             .await?;
 
-        let deleted = res.rows_affected() > 0;
-        if deleted {
-            sqlx::query(
-                r#"
-                INSERT INTO command_policy_revisions (guild_id, revision, updated_at)
-                VALUES ($1, 1, NOW())
-                ON CONFLICT (guild_id)
-                DO UPDATE SET revision = command_policy_revisions.revision + 1, updated_at = NOW()
-                "#,
-            )
-            .bind(guild_id)
-            .execute(&mut *tx)
-            .await?;
-
-            let actor = actor_id.unwrap_or("system");
-            sqlx::query(
-                r#"
-                INSERT INTO audit_events (guild_id, actor_id, module_id, event, data)
-                VALUES ($1, $2, $3, $4, $5)
-                "#,
-            )
-            .bind(guild_id)
-            .bind(actor)
-            .bind("command_policies")
-            .bind("rule_deleted")
-            .bind(serde_json::json!({ "rule_id": rule_id }))
-            .execute(&mut *tx)
-            .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
         }
+
+        Self::advance_policy_revision(&mut *tx, guild_id).await?;
+        let actor = actor_id.unwrap_or("system");
+        sqlx::query(
+            r#"
+            INSERT INTO audit_events (guild_id, actor_id, module_id, event, data)
+            VALUES ($1, $2, $3, $4, $5)
+            "#,
+        )
+        .bind(guild_id)
+        .bind(actor)
+        .bind("command_policies")
+        .bind("rule_deleted")
+        .bind(serde_json::json!({ "rule_id": rule_id }))
+        .execute(&mut *tx)
+        .await?;
+
         tx.commit().await?;
-        Ok(deleted)
+        Ok(true)
     }
 
     pub async fn reset_policy_rules(
@@ -11309,24 +11295,13 @@ impl PostgresStore {
     ) -> anyhow::Result<usize> {
         validate_snowflake("guild_id", guild_id)?;
         let mut tx = self.pool.begin().await?;
+        Self::advance_policy_revision(&mut *tx, guild_id).await?;
         let res = sqlx::query("DELETE FROM command_policy_rules WHERE guild_id = $1")
             .bind(guild_id)
             .execute(&mut *tx)
             .await?;
 
         let count = res.rows_affected() as usize;
-        sqlx::query(
-            r#"
-            INSERT INTO command_policy_revisions (guild_id, revision, updated_at)
-            VALUES ($1, 1, NOW())
-            ON CONFLICT (guild_id)
-            DO UPDATE SET revision = command_policy_revisions.revision + 1, updated_at = NOW()
-            "#,
-        )
-        .bind(guild_id)
-        .execute(&mut *tx)
-        .await?;
-
         let actor = actor_id.unwrap_or("system");
         sqlx::query(
             r#"
@@ -11364,27 +11339,7 @@ impl PostgresStore {
 
         let mut tx = self.pool.begin().await?;
 
-        // 1. Ensure revision row exists
-        sqlx::query(
-            r#"
-            INSERT INTO command_policy_revisions (guild_id, revision, updated_at)
-            VALUES ($1, 1, NOW())
-            ON CONFLICT (guild_id) DO NOTHING
-            "#,
-        )
-        .bind(guild_id)
-        .execute(&mut *tx)
-        .await?;
-
-        // 2. Lock and fetch current revision
-        let current_rev: i64 = sqlx::query_scalar(
-            "SELECT revision FROM command_policy_revisions WHERE guild_id = $1 FOR UPDATE",
-        )
-        .bind(guild_id)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        // 3. Verify expected revision if supplied
+        let current_rev = Self::lock_policy_revision(&mut tx, guild_id).await?;
         if let Some(expected) = expected_revision
             && expected != current_rev
         {
@@ -11395,13 +11350,11 @@ impl PostgresStore {
             );
         }
 
-        // 4. Delete existing rules for this guild
         sqlx::query("DELETE FROM command_policy_rules WHERE guild_id = $1")
             .bind(guild_id)
             .execute(&mut *tx)
             .await?;
 
-        // 5. Insert new rules
         let now = Timestamp::now();
         let mut inserted = Vec::with_capacity(rules.len());
         for rule in rules {
@@ -11439,19 +11392,8 @@ impl PostgresStore {
             inserted.push(saved);
         }
 
-        // 6. Bump revision exactly once
-        sqlx::query(
-            r#"
-            UPDATE command_policy_revisions
-            SET revision = command_policy_revisions.revision + 1, updated_at = NOW()
-            WHERE guild_id = $1
-            "#,
-        )
-        .bind(guild_id)
-        .execute(&mut *tx)
-        .await?;
+        Self::advance_policy_revision(&mut *tx, guild_id).await?;
 
-        // 7. Insert audit event
         let actor = actor_id.unwrap_or("system");
         sqlx::query(
             r#"
@@ -11473,31 +11415,60 @@ impl PostgresStore {
 
     pub async fn get_policy_revision(&self, guild_id: &str) -> anyhow::Result<i64> {
         validate_snowflake("guild_id", guild_id)?;
-        let row: Option<(i64,)> =
-            sqlx::query_as("SELECT revision FROM command_policy_revisions WHERE guild_id = $1")
+        let revision =
+            sqlx::query_scalar("SELECT revision FROM command_policy_revisions WHERE guild_id = $1")
                 .bind(guild_id)
                 .fetch_optional(&self.pool)
                 .await?;
 
-        Ok(row.map(|(r,)| r).unwrap_or(1))
+        Ok(revision.unwrap_or(super::INITIAL_POLICY_REVISION))
     }
 
     pub async fn bump_policy_revision(&self, guild_id: &str) -> anyhow::Result<i64> {
         validate_snowflake("guild_id", guild_id)?;
-        let row: (i64,) = sqlx::query_as(
+        Self::advance_policy_revision(&self.pool, guild_id).await
+    }
+
+    async fn lock_policy_revision(
+        tx: &mut Transaction<'_, Postgres>,
+        guild_id: &str,
+    ) -> anyhow::Result<i64> {
+        // Take the revision lock before touching rules, including when a guild
+        // has no revision row yet. Unconditional writers lock it by advancing it.
+        sqlx::query(
+            "INSERT INTO command_policy_revisions (guild_id, revision)
+             VALUES ($1, $2) ON CONFLICT (guild_id) DO NOTHING",
+        )
+        .bind(guild_id)
+        .bind(super::INITIAL_POLICY_REVISION)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(sqlx::query_scalar(
+            "SELECT revision FROM command_policy_revisions WHERE guild_id = $1 FOR UPDATE",
+        )
+        .bind(guild_id)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    async fn advance_policy_revision<'e>(
+        executor: impl PgExecutor<'e>,
+        guild_id: &str,
+    ) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
             r#"
             INSERT INTO command_policy_revisions (guild_id, revision, updated_at)
-            VALUES ($1, 2, NOW())
+            VALUES ($1, $2, NOW())
             ON CONFLICT (guild_id)
             DO UPDATE SET revision = command_policy_revisions.revision + 1, updated_at = NOW()
             RETURNING revision
             "#,
         )
         .bind(guild_id)
-        .fetch_one(&self.pool)
-        .await?;
-
-        Ok(row.0)
+        .bind(super::INITIAL_POLICY_REVISION + 1)
+        .fetch_one(executor)
+        .await?)
     }
 
     pub async fn get_duty_settings(
