@@ -325,7 +325,11 @@ async function loadEditorList(success) {
         const description = `${entry.game_name} · ${entry.name}`;
         item.append(action(description, () => fillSeason(entry)), element("span", formatDate(entry.starts_at)));
       } else {
-        item.append(action(entry.title, () => editEntry(entry)), element("span", entry.status));
+        item.append(action(entry.title, () => editEntry(entry)));
+        if (entry.source_game_slug && entry.source_key) {
+          item.append(element("span", `${entry.source_game_slug} · ${entry.source_key}`));
+        }
+        item.append(element("span", entry.status));
       }
       results.append(item);
     }
@@ -562,6 +566,10 @@ function revisionContextIsCurrent(context) {
 
 async function restoreRevision(context, revision) {
   if (!revisionContextIsCurrent(context)) return;
+  if (draftChanged) {
+    editorStatus.textContent = "Zapisz bieżące zmiany przed przywróceniem wersji.";
+    return;
+  }
   editorStatus.textContent = "Przywracanie…";
   try {
     const restored = await requestJson(`${context.path}/${revision}/restore`, {
@@ -577,6 +585,40 @@ async function restoreRevision(context, revision) {
   }
 }
 
+function revisionPreview(context, entry) {
+  const details = document.createElement("details");
+  const labels = [`Wersja ${entry.revision}`, entry.title, formatDate(entry.created_at)];
+  if (entry.is_draft) labels.push("Szkic");
+  if (entry.is_published) labels.push("Publiczna");
+  if (entry.is_source_publication) labels.push("Publikacja w Noctisie");
+  details.append(element("summary", labels.filter(Boolean).join(" · ")));
+
+  const preview = document.createElement("div");
+  details.append(preview);
+  async function loadPreview() {
+    if (!details.open || preview.hasChildNodes() || !revisionContextIsCurrent(context)) return;
+    preview.append(element("p", "Ładowanie podglądu…"));
+    try {
+      const revision = await requestJson(`${context.path}/${entry.revision}`);
+      if (!revisionContextIsCurrent(context) || !details.isConnected) return;
+      preview.replaceChildren(element("pre", revision.body));
+      if (revision.can_restore) {
+        preview.append(action("Przywróć jako szkic", () => restoreRevision(context, entry.revision)));
+      } else {
+        preview.append(element("p", "Ta wersja przekracza limit edytora."));
+      }
+    } catch (error) {
+      if (!revisionContextIsCurrent(context) || !details.isConnected) return;
+      preview.replaceChildren(element("p", error.message), action("Spróbuj ponownie", () => {
+        preview.replaceChildren();
+        loadPreview();
+      }));
+    }
+  }
+  details.addEventListener("toggle", loadPreview);
+  return details;
+}
+
 async function loadRevisions(offset = 0) {
   const context = revisionContext();
   revisionResults.replaceChildren();
@@ -585,8 +627,8 @@ async function loadRevisions(offset = 0) {
     const entries = await requestJson(pagePath(context.path, offset));
     if (!revisionContextIsCurrent(context)) return;
     for (const entry of entries) {
-      const row = element("li", `${entry.title} · ${formatDate(entry.created_at)}`);
-      row.append(action(`Przywróć wersję ${entry.revision} jako szkic`, () => restoreRevision(context, entry.revision)));
+      const row = document.createElement("li");
+      row.append(revisionPreview(context, entry));
       revisionResults.append(row);
     }
     if (offset > 0) revisionResults.append(action("Poprzednie wersje", () => loadRevisions(offset - pageSize)));
