@@ -27,6 +27,10 @@ pub(super) fn router() -> Router<WebState> {
         .route("/api/public/cms/posts/{slug}", get(public_post))
         .route("/api/v1/knowledge/pages", get(public_pages))
         .route("/api/v1/knowledge/pages/{slug}", get(public_page))
+        .route(
+            "/api/v1/knowledge/games/{game}/pages/{source_key}",
+            get(public_page_by_source),
+        )
         .route("/api/guilds/{guild_id}/portal/{kind}", get(admin_list))
         .route(
             "/api/guilds/{guild_id}/portal/{kind}/{slug}",
@@ -35,6 +39,10 @@ pub(super) fn router() -> Router<WebState> {
         .route(
             "/api/guilds/{guild_id}/portal/{kind}/{slug}/revisions",
             get(admin_revisions),
+        )
+        .route(
+            "/api/guilds/{guild_id}/portal/{kind}/{slug}/revisions/{revision}",
+            get(admin_revision),
         )
         .route(
             "/api/guilds/{guild_id}/portal/{kind}/{slug}/revisions/{revision}/restore",
@@ -113,22 +121,55 @@ impl Content {
             .map_err(store_error)
     }
 
-    async fn public_detail(self, state: &WebState, slug: &str) -> Result<Json<Value>, ApiError> {
-        validate_slug(slug)?;
+    async fn public_detail(
+        self,
+        state: &WebState,
+        entry: PublicEntry<'_>,
+    ) -> Result<Json<Value>, ApiError> {
+        let filter = match entry {
+            PublicEntry::Slug(slug) => {
+                validate_slug(slug)?;
+                "p.slug = $2"
+            }
+            PublicEntry::WikiSource { game, key } => {
+                validate_wiki_source_identity(game, key)?;
+                "p.source_game_slug = $2 AND p.source_key = $3"
+            }
+        };
+        let guild = public_guild()?;
+        let mut conn = database(state)?.acquire().await.map_err(store_error)?;
+        if matches!(entry, PublicEntry::WikiSource { .. })
+            && !wiki_source_columns(&mut conn).await?
+        {
+            return Err(entry_not_found());
+        }
         let sql = format!(
             "SELECT jsonb_build_object('slug', p.slug, 'title', LEFT(r.title, 200),
                 'body', LEFT(r.body, 65536), 'status', 'published', 'updated_at', p.published_at,
-                'body_truncated', OCTET_LENGTH(r.body) > 65536) {} AND p.slug = $2",
+                'body_truncated', OCTET_LENGTH(r.body) > 65536) {} AND {filter}",
             self.approved(),
         );
-        sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(public_guild()?)
-            .bind(slug)
-            .fetch_optional(database(state)?)
+        let query = sqlx::query_scalar(AssertSqlSafe(sql)).bind(guild);
+        let query = match entry {
+            PublicEntry::Slug(slug) => query.bind(slug),
+            PublicEntry::WikiSource { game, key } => query.bind(game).bind(key),
+        };
+        query
+            .fetch_optional(&mut *conn)
             .await
             .map_err(store_error)?
             .map(Json)
             .ok_or_else(entry_not_found)
+    }
+
+    fn revision_history(self) -> String {
+        let table = self.table();
+        let (revisions, key) = self.revisions();
+        format!(
+            "FROM {table} AS p JOIN {revisions} AS r
+            ON p.guild_id = r.guild_id AND p.legacy_id = r.{key}
+            WHERE p.guild_id = $1 AND p.slug = $2"
+        )
     }
 
     async fn session(
@@ -184,6 +225,34 @@ impl Content {
     }
 }
 
+enum PublicEntry<'a> {
+    Slug(&'a str),
+    WikiSource { game: &'a str, key: &'a str },
+}
+
+fn validate_wiki_source_identity(game: &str, key: &str) -> Result<(), ApiError> {
+    for (segment, limit) in [(game, 8), (key, 64)] {
+        if segment.trim().is_empty()
+            || segment.chars().count() > limit
+            || segment.chars().any(char::is_control)
+        {
+            return Err(ApiError::bad_request("Invalid Wiki source identity."));
+        }
+    }
+    Ok(())
+}
+
+// The portal also runs against databases that do not yet have the Wiki replay schema.
+async fn wiki_source_columns(conn: &mut PgConnection) -> Result<bool, ApiError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'knowledge_pages'::regclass
+            AND attname = 'source_key' AND NOT attisdropped)",
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(store_error)
+}
+
 // Request values never enter formatted SQL, only fixed table names and fragments.
 const EDITOR_STATUS: &str = "CASE WHEN published_revision = draft_revision THEN 'published'
     WHEN status = 'archived' THEN 'archived' ELSE 'draft' END";
@@ -232,14 +301,33 @@ async fn public_post(
     State(state): State<WebState>,
     Path(slug): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    Content::Posts.public_detail(&state, &slug).await
+    Content::Posts
+        .public_detail(&state, PublicEntry::Slug(&slug))
+        .await
 }
 
 async fn public_page(
     State(state): State<WebState>,
     Path(slug): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    Content::Knowledge.public_detail(&state, &slug).await
+    Content::Knowledge
+        .public_detail(&state, PublicEntry::Slug(&slug))
+        .await
+}
+
+async fn public_page_by_source(
+    State(state): State<WebState>,
+    Path((game, key)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    Content::Knowledge
+        .public_detail(
+            &state,
+            PublicEntry::WikiSource {
+                game: &game,
+                key: &key,
+            },
+        )
+        .await
 }
 
 async fn admin_list(
@@ -252,9 +340,15 @@ async fn admin_list(
     let (limit, offset) = page.bounds()?;
     let mut tx = database(&state)?.begin().await.map_err(store_error)?;
     actor.can_publish(&mut tx, &guild).await?;
+    let source_identity =
+        if matches!(kind, Content::Knowledge) && wiki_source_columns(&mut tx).await? {
+            ", 'source_game_slug', source_game_slug, 'source_key', source_key"
+        } else {
+            ""
+        };
     let rows = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT jsonb_build_object('slug', slug, 'title', LEFT(title, 200),
-            'status', {EDITOR_STATUS}, 'updated_at', updated_at)
+            'status', {EDITOR_STATUS}, 'updated_at', updated_at{source_identity})
          FROM {} WHERE guild_id = $1
          ORDER BY updated_at DESC, legacy_id DESC LIMIT $2 OFFSET $3",
         kind.table(),
@@ -293,18 +387,20 @@ async fn admin_revisions(
     let actor = kind.session(&state, &headers, &guild, false).await?;
     validate_slug(&slug)?;
     let (limit, offset) = page.bounds()?;
-    let table = kind.table();
-    let (revisions, foreign_key) = kind.revisions();
     let mut tx = database(&state)?.begin().await.map_err(store_error)?;
     actor.can_publish(&mut tx, &guild).await?;
+    let source_publication =
+        if matches!(kind, Content::Knowledge) && wiki_source_columns(&mut tx).await? {
+            ", 'is_source_publication', COALESCE(r.revision = p.source_published_revision, false)"
+        } else {
+            ""
+        };
     let rows = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT jsonb_build_object('revision', r.revision, 'title', LEFT(r.title, 200),
             'created_at', r.created_at, 'is_draft', COALESCE(r.revision = p.draft_revision, false),
-            'is_published', COALESCE(r.revision = p.published_revision, false))
-         FROM {table} AS p JOIN {revisions} AS r
-            ON p.guild_id = r.guild_id AND p.legacy_id = r.{foreign_key}
-         WHERE p.guild_id = $1 AND p.slug = $2
-         ORDER BY r.revision DESC LIMIT $3 OFFSET $4"
+            'is_published', COALESCE(r.revision = p.published_revision, false){source_publication})
+         {} ORDER BY r.revision DESC LIMIT $3 OFFSET $4",
+        kind.revision_history(),
     )))
     .bind(&guild)
     .bind(&slug)
@@ -315,6 +411,33 @@ async fn admin_revisions(
     .map_err(store_error)?;
     tx.commit().await.map_err(store_error)?;
     Ok(Json(rows))
+}
+
+async fn admin_revision(
+    State(state): State<WebState>,
+    Path((guild, kind, slug, revision)): Path<(String, Content, String, i32)>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let actor = kind.session(&state, &headers, &guild, false).await?;
+    validate_slug(&slug)?;
+    let mut tx = database(&state)?.begin().await.map_err(store_error)?;
+    actor.can_publish(&mut tx, &guild).await?;
+    let detail = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT jsonb_build_object('revision', r.revision, 'title', LEFT(r.title, 200),
+            'body', LEFT(r.body, 65536), 'created_at', r.created_at,
+            'can_restore', OCTET_LENGTH(r.title) <= 200 AND OCTET_LENGTH(r.body) <= 65536)
+         {} AND r.revision = $3",
+        kind.revision_history(),
+    )))
+    .bind(&guild)
+    .bind(&slug)
+    .bind(revision)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(store_error)?
+    .ok_or_else(|| ApiError::not_found("Portal revision was not found."))?;
+    tx.commit().await.map_err(store_error)?;
+    Ok(Json(detail))
 }
 
 #[derive(Deserialize)]
@@ -400,6 +523,33 @@ impl Entry<'_> {
         .fetch_one(conn)
         .await
         .map_err(store_error)
+    }
+
+    async fn preserve_unversioned_draft(
+        &self,
+        conn: &mut PgConnection,
+        draft: &Draft,
+    ) -> Result<(), ApiError> {
+        if draft.draft_revision.is_some() {
+            return Ok(());
+        }
+        let (revisions, key) = self.kind.revisions();
+        let captured: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM {revisions}
+             WHERE guild_id = $1 AND {key} = $2 AND title = $3 AND body = $4)"
+        )))
+        .bind(self.guild)
+        .bind(draft.legacy_id)
+        .bind(&draft.title)
+        .bind(&draft.body)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(store_error)?;
+        if !captured {
+            self.insert_revision(conn, draft.legacy_id, None, &draft.title, &draft.body)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn read_revision(
@@ -530,18 +680,7 @@ async fn admin_save(
     let user_id = &actor.actor.user.id;
     let id = if let Some(current) = entry.lock(&mut tx).await? {
         check_updated_at(current.updated_at, input.expected_updated_at)?;
-        if current.draft_revision.is_none() {
-            // Preserve the unsnapshotted draft from an earlier deployment or import.
-            entry
-                .insert_revision(
-                    &mut tx,
-                    current.legacy_id,
-                    None,
-                    &current.title,
-                    &current.body,
-                )
-                .await?;
-        }
+        entry.preserve_unversioned_draft(&mut tx, &current).await?;
         current.legacy_id
     } else {
         if input.expected_updated_at.is_some() {
@@ -603,11 +742,7 @@ async fn restore_revision(
     let id = current.legacy_id;
     let (title, body) = entry.read_revision(&mut tx, id, revision).await?;
     validate_content(&title, &body, false)?;
-    if current.draft_revision.is_none() {
-        entry
-            .insert_revision(&mut tx, id, None, &current.title, &current.body)
-            .await?;
-    }
+    entry.preserve_unversioned_draft(&mut tx, &current).await?;
     let restored = entry
         .insert_revision(&mut tx, id, Some(&actor.actor.user.id), &title, &body)
         .await?;

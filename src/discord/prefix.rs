@@ -20,10 +20,11 @@ use super::{
     custom_commands,
     executor::{self, ActionOrigin, CommandDelivery},
     handler::{LuaCommandResult, LuaInvocation, command_denial, invoke_lua_command},
+    operator,
     scheduler::{DeliveryAccessContext, calculate_effective_channel_permissions},
 };
 
-const SETTINGS_ID: &str = "host.command_router";
+pub(super) const SETTINGS_ID: &str = "host.command_router";
 
 pub(super) async fn set_enabled(
     storage: &Storage,
@@ -76,7 +77,12 @@ pub(super) async fn handle(
     }
 
     let tail = input[root_end..].trim_start();
-    let resolved = resolve_route(&state.scripts, &root, tail).await;
+    let reload = operator::RELOAD_NAMES.contains(&root.as_str());
+    let resolved = if reload {
+        None
+    } else {
+        resolve_route(&state.scripts, &root, tail).await
+    };
     if let Some((route, _)) = &resolved {
         let definition = route.definition();
         if !definition
@@ -88,10 +94,11 @@ pub(super) async fn handle(
         {
             return Ok(());
         }
-    } else if custom_pool.is_none()
-        || HOST_COMMAND_NAMES.contains(&root.as_str())
-        || matches!(root.as_str(), "remindme" | "claim" | "close")
-        || state.scripts.is_prefix_reserved(&root).await
+    } else if !reload
+        && (custom_pool.is_none()
+            || HOST_COMMAND_NAMES.contains(&root.as_str())
+            || matches!(root.as_str(), "remindme" | "claim" | "close")
+            || state.scripts.is_prefix_reserved(&root).await)
     {
         return Ok(());
     }
@@ -107,7 +114,7 @@ pub(super) async fn handle(
     }
 
     let custom_response = match (&resolved, custom_pool) {
-        (None, Some(pool)) => {
+        (None, Some(pool)) if !reload => {
             let Some(response) = custom_commands::exact_response(pool, &guild_id, &root).await?
             else {
                 return Ok(());
@@ -143,6 +150,9 @@ pub(super) async fn handle(
     };
     let locale = &access.guild.preferred_locale;
     let delivery = CommandDelivery::Prefix(message);
+    if reload {
+        return operator::reload_scripts(ctx, state, &origin, &delivery, locale, tail).await;
+    }
     let Some((route, arguments)) = resolved else {
         let Some(content) = custom_response else {
             return Ok(());
@@ -231,6 +241,7 @@ enum PrefixArguments<'a> {
     NoctisTrade(&'a str),
     NoctisMarket(&'a str),
     NoctisPlanner(&'a str),
+    PoeWatchlist(&'a str),
     TicketSubject(&'a str),
     TicketBranch(&'static str, &'a str),
     ModmailReply(&'a str),
@@ -280,6 +291,7 @@ impl PrefixArguments<'_> {
                 )?;
                 Ok(options)
             }
+            Self::PoeWatchlist(input) => parse_watchlist(definitions, input),
             Self::NoctisPlanner(input) => {
                 let words = tokenize(input)?;
                 let game = match words.as_slice() {
@@ -345,6 +357,37 @@ impl PrefixArguments<'_> {
     }
 }
 
+fn parse_watchlist(definitions: &[LuaCommandOption], input: &str) -> Result<Value> {
+    let words = tokenize(input)?;
+    let (operation, rest) = match words.split_first() {
+        Some((operation, rest)) => (operation.to_ascii_lowercase(), rest),
+        None => ("list".to_owned(), &[][..]),
+    };
+    let (game, rest) = match rest.split_first() {
+        Some((game, rest)) if is_poe_game(game) => (Some(game.to_ascii_lowercase()), rest),
+        _ => (None, rest),
+    };
+    let mut options = vec![("operation", operation.as_str())];
+    options.extend(game.as_deref().map(|value| ("game", value)));
+    match (operation.as_str(), rest) {
+        ("list", []) => {}
+        ("set", [item, direction, threshold, league @ ..]) if league.len() <= 1 => {
+            options.extend([
+                ("item", item.as_str()),
+                ("direction", direction.as_str()),
+                ("threshold", threshold.as_str()),
+            ]);
+            options.extend(league.first().map(|value| ("league", value.as_str())));
+        }
+        ("remove", [item, league @ ..]) if league.len() <= 1 => {
+            options.push(("item", item));
+            options.extend(league.first().map(|value| ("league", value.as_str())));
+        }
+        _ => anyhow::bail!("invalid price watch arguments"),
+    }
+    named_options(definitions, options)
+}
+
 fn is_poe_game(value: &str) -> bool {
     value.eq_ignore_ascii_case("poe1") || value.eq_ignore_ascii_case("poe2")
 }
@@ -390,6 +433,9 @@ fn prefix_arguments<'a>(
         ("poe_economy", "wts" | "wtb", _) => PrefixArguments::NoctisTrade(input),
         ("poe_economy", "price" | "trend" | "league", _) => PrefixArguments::NoctisMarket(input),
         ("poe_economy", "pob", _) => PrefixArguments::NoctisPlanner(input),
+        ("poe_economy", "watchlist", _) | ("poe_economy", "poe", "watchlist") => {
+            PrefixArguments::PoeWatchlist(input)
+        }
         ("modmail", "modmail", "reply") => PrefixArguments::ModmailReply(input),
         ("tickets", "ticket", leaf)
             if require_branch(&route.definition().options, leaf).is_err() =>
@@ -405,6 +451,13 @@ async fn resolve_route<'a>(
     root: &str,
     tail: &'a str,
 ) -> Option<(LuaCommandRoute, PrefixArguments<'a>)> {
+    // The slash name /links remains registered to server_info.
+    if root == "links"
+        && let Some(route) = scripts.command_route("poe", Some("links"), true).await
+        && route.module_id() == "memberlinks"
+    {
+        return Some((route, PrefixArguments::Manifest(tail)));
+    }
     let leaf_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
     let leaf = tail[..leaf_end].to_ascii_lowercase();
     if let Some(route) = scripts.command_route(root, Some(&leaf), true).await {

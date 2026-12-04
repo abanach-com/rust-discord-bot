@@ -1,7 +1,12 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, ensure};
 use serde::Serialize;
+use serenity::{
+    all::{ChannelId, ChannelType, GuildId, Nonce, UserId},
+    builder::{CreateAllowedMentions, CreateMessage},
+    http::Http,
+};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::{AppState, datetime::Timestamp, storage::Storage};
@@ -12,6 +17,8 @@ use super::{
 };
 
 const WATCH_LIMIT: i64 = 25;
+const DM_BATCH_LIMIT: usize = 50;
+const DM_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn market_key(value: &str, len: usize) -> Result<String> {
     let value = value.trim();
@@ -45,6 +52,8 @@ pub struct Watch {
     pub enabled: bool,
     pub matched: bool,
     pub triggered_at: Option<Timestamp>,
+    #[serde(skip_serializing)]
+    pub(crate) notification_status: Option<String>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -78,7 +87,12 @@ pub(crate) async fn watches(
 ) -> Result<Vec<Watch>> {
     let (guild, user) = member.ids();
     Ok(sqlx::query_as(
-        "SELECT league, item_key, threshold, direction, enabled, matched, triggered_at
+        "SELECT league, item_key, threshold, direction, enabled, matched, triggered_at,
+           CASE WHEN notification_price IS NULL THEN NULL
+                WHEN notification_claimed_for = triggered_at THEN notification_outcome
+                WHEN triggered_at < NOW() - INTERVAL '1 hour' THEN 'expired'
+                ELSE 'pending'
+           END AS notification_status
          FROM poe_price_watchlist WHERE guild_id = $1 AND user_id = $2 AND game = $3
          ORDER BY league, item_key LIMIT 100",
     )
@@ -118,10 +132,12 @@ pub(crate) async fn save_watch(
                        WHERE guild_id = $1 AND user_id = $2 AND game = $3 AND league = $4 AND item_key = $5)
          ON CONFLICT (guild_id, user_id, game, league, item_key) DO UPDATE
          SET direction = EXCLUDED.direction, threshold = EXCLUDED.threshold, enabled = TRUE,
-             matched = FALSE, last_checked_at = statement_timestamp(), triggered_at = NULL
+             matched = FALSE, last_checked_at = statement_timestamp(), triggered_at = NULL,
+             notification_price = NULL, notification_claimed_for = NULL, notification_outcome = NULL
          WHERE (poe_price_watchlist.direction, poe_price_watchlist.threshold, poe_price_watchlist.enabled)
                 IS DISTINCT FROM (EXCLUDED.direction, EXCLUDED.threshold, TRUE)
-         RETURNING league, item_key, threshold, direction, enabled, matched, triggered_at",
+         RETURNING league, item_key, threshold, direction, enabled, matched, triggered_at,
+                   NULL::text AS notification_status",
     )
     .bind(guild).bind(user).bind(game.database_id()).bind(input.league).bind(input.item)
     .bind(match input.direction { WatchDirection::Above => "above", WatchDirection::Below => "below" })
@@ -130,7 +146,8 @@ pub(crate) async fn save_watch(
         Some(record) => Some(record),
         None => {
             sqlx::query_as(
-                "SELECT league, item_key, threshold, direction, enabled, matched, triggered_at
+                "SELECT league, item_key, threshold, direction, enabled, matched, triggered_at,
+                        NULL::text AS notification_status
              FROM poe_price_watchlist
              WHERE guild_id = $1 AND user_id = $2 AND game = $3 AND league = $4 AND item_key = $5",
             )
@@ -187,7 +204,11 @@ async fn lock_watches(
     Ok(())
 }
 
-pub async fn run_worker(state: AppState, mut shutdown: tokio::sync::broadcast::Receiver<()>) {
+pub(crate) async fn run_worker(
+    state: AppState,
+    http: Arc<Http>,
+    mut shutdown: tokio::sync::broadcast::Receiver<()>,
+) {
     let Storage::Postgres(store) = &state.storage else {
         return;
     };
@@ -203,42 +224,43 @@ pub async fn run_worker(state: AppState, mut shutdown: tokio::sync::broadcast::R
         }
         tokio::select! {
             _ = shutdown.recv() => return,
-            result = poll(store.pool()) => {
-                if result.is_err() {
+            () = async {
+                let guild = state.config.discord_dev_guild_id.map(|id| id.to_string());
+                if poll(store.pool(), guild.as_deref()).await.is_err() {
                     tracing::warn!("Failed to refresh Path of Exile price history");
                 }
-            }
+                if deliver_pending_watches(store.pool(), &http, guild.as_deref()).await.is_err() {
+                    tracing::warn!("Failed to process pending Path of Exile price alerts");
+                }
+            } => {}
         }
     }
 }
 
-async fn poll(pool: &PgPool) -> Result<()> {
+async fn poll(pool: &PgPool, guild: Option<&str>) -> Result<()> {
     let economy = global_poe_economy()?;
     for game in [PoeGame::Poe1, PoeGame::Poe2] {
         let Ok(leagues) = economy.leagues(game).await else {
             continue;
         };
-        let names: Vec<_> = leagues
+        let keys = leagues
             .value
             .iter()
-            .map(|league| league.name.to_ascii_lowercase())
-            .collect();
+            .map(|league| league_key(game, &league.id))
+            .collect::<Result<Vec<_>>>()?;
         let markets: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT league FROM poe_price_watchlist WHERE game = $1 AND enabled AND league = ANY($2)",
-        ).bind(game.database_id()).bind(&names).fetch_all(pool).await?;
-        for (index, league) in leagues.value.iter().enumerate() {
-            if index != 0
-                && !markets
-                    .iter()
-                    .any(|key| league.name.eq_ignore_ascii_case(key))
-            {
+            "SELECT DISTINCT league FROM poe_price_watchlist
+             WHERE game = $1 AND enabled AND league = ANY($2) AND ($3::text IS NULL OR guild_id = $3)",
+        ).bind(game.database_id()).bind(&keys).bind(guild).fetch_all(pool).await?;
+        for (index, (league, key)) in leagues.value.iter().zip(&keys).enumerate() {
+            if index != 0 && !markets.contains(key) {
                 continue;
             }
             if let Ok(data) = economy
                 .prices(game, Some(&league.id), EconomyCategory::Currency)
                 .await
             {
-                record(pool, &data).await?;
+                record(pool, &data, guild).await?;
             }
         }
     }
@@ -252,7 +274,11 @@ async fn poll(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn record(pool: &PgPool, data: &EconomyData<PriceSnapshot>) -> Result<()> {
+async fn record(
+    pool: &PgPool,
+    data: &EconomyData<PriceSnapshot>,
+    guild: Option<&str>,
+) -> Result<()> {
     if data.status != CatalogStatus::Fresh || data.value.category != EconomyCategory::Currency {
         return Ok(());
     }
@@ -283,15 +309,165 @@ pub(crate) async fn record(pool: &PgPool, data: &EconomyData<PriceSnapshot>) -> 
              triggered_at = CASE WHEN NOT matched AND
                CASE direction WHEN 'above' THEN q.price >= threshold ELSE q.price <= threshold END
                THEN $3 ELSE triggered_at END,
+             notification_price = CASE WHEN NOT matched AND
+               CASE direction WHEN 'above' THEN q.price >= threshold ELSE q.price <= threshold END
+               THEN CASE WHEN EXISTS (
+                   SELECT 1 FROM guild_module_settings s WHERE s.guild_id = w.guild_id
+                   AND s.module_id = 'poe_economy' AND s.enabled
+                   AND s.config @> '{\"watch_dms_enabled\": true}'::jsonb
+               ) THEN q.price ELSE NULL END ELSE notification_price END,
              matched = CASE direction WHEN 'above' THEN q.price >= threshold ELSE q.price <= threshold END,
              last_checked_at = $3
          FROM unnest($4::text[], $5::float8[]) AS q(item_key, price)
          WHERE w.game = $1 AND w.league = $2 AND w.item_key = q.item_key AND w.enabled
-           AND w.created_at <= $3 AND (w.last_checked_at IS NULL OR w.last_checked_at < $3)",
-    ).bind(game).bind(&league).bind(data.confirmed_at).bind(&keys).bind(&prices)
+           AND w.created_at <= $3 AND (w.last_checked_at IS NULL OR w.last_checked_at < $3)
+           AND ($6::text IS NULL OR w.guild_id = $6)",
+    ).bind(game).bind(&league).bind(data.confirmed_at).bind(&keys).bind(&prices).bind(guild)
     .execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct WatchNotification {
+    guild_id: String,
+    user_id: String,
+    game: i16,
+    league: String,
+    item_key: String,
+    triggered_at: Timestamp,
+    direction: String,
+    threshold: f64,
+    notification_price: f64,
+}
+
+async fn deliver_pending_watches(pool: &PgPool, http: &Http, guild: Option<&str>) -> Result<()> {
+    for _ in 0..DM_BATCH_LIMIT {
+        // Commit the reservation before any Discord HTTP call. An uncertain
+        // response or a restart must never replay the same occurrence.
+        let Some(watch) = claim_notification(pool, guild).await? else {
+            break;
+        };
+        let outcome = send_notification(pool, http, &watch).await?;
+        sqlx::query(
+            "UPDATE poe_price_watchlist SET notification_outcome = $7
+             WHERE guild_id = $1 AND user_id = $2 AND game = $3 AND league = $4 AND item_key = $5
+               AND notification_claimed_for = $6",
+        )
+        .bind(&watch.guild_id)
+        .bind(&watch.user_id)
+        .bind(watch.game)
+        .bind(&watch.league)
+        .bind(&watch.item_key)
+        .bind(watch.triggered_at)
+        .bind(outcome)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn claim_notification(
+    pool: &PgPool,
+    guild: Option<&str>,
+) -> Result<Option<WatchNotification>> {
+    Ok(sqlx::query_as(
+        r#"WITH next_watch AS (
+           SELECT w.guild_id, w.user_id, w.game, w.league, w.item_key
+           FROM poe_price_watchlist w
+           JOIN guild_module_settings s ON s.guild_id = w.guild_id AND s.module_id = 'poe_economy'
+           WHERE s.enabled AND s.config @> '{"watch_dms_enabled": true}'::jsonb
+             AND ($1::text IS NULL OR w.guild_id = $1)
+             AND w.enabled AND w.matched AND w.notification_price IS NOT NULL
+             AND w.triggered_at >= NOW() - INTERVAL '1 hour'
+             AND w.notification_claimed_for IS DISTINCT FROM w.triggered_at
+           ORDER BY w.triggered_at, w.guild_id, w.user_id, w.game, w.league, w.item_key
+           LIMIT 1 FOR UPDATE OF w SKIP LOCKED
+         )
+         UPDATE poe_price_watchlist w SET notification_claimed_for = w.triggered_at,
+                                           notification_outcome = 'reserved'
+         FROM next_watch n
+         WHERE (w.guild_id, w.user_id, w.game, w.league, w.item_key) =
+               (n.guild_id, n.user_id, n.game, n.league, n.item_key)
+         RETURNING w.guild_id, w.user_id, w.game, w.league, w.item_key,
+                   w.triggered_at, w.direction, w.threshold, w.notification_price"#,
+    )
+    .bind(guild)
+    .fetch_optional(pool)
+    .await?)
+}
+
+async fn notification_channel(http: &Http, watch: &WatchNotification) -> Result<Option<ChannelId>> {
+    let guild_id = GuildId::new(crate::storage::validate_snowflake(
+        "guild_id",
+        &watch.guild_id,
+    )?);
+    let user_id = UserId::new(crate::storage::validate_snowflake(
+        "user_id",
+        &watch.user_id,
+    )?);
+    let member = guild_id.member(http, user_id).await?;
+    if member.user.id != user_id || member.user.bot {
+        return Ok(None);
+    }
+    let dm = user_id.create_dm_channel(http).await?;
+    Ok((dm.kind == ChannelType::Private && dm.recipient.id == user_id).then_some(dm.id))
+}
+
+async fn send_notification(
+    pool: &PgPool,
+    http: &Http,
+    watch: &WatchNotification,
+) -> Result<&'static str> {
+    let Ok(Ok(Some(channel))) =
+        tokio::time::timeout(DM_TIMEOUT, notification_channel(http, watch)).await
+    else {
+        return Ok("unavailable");
+    };
+    let current: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (
+            SELECT 1 FROM poe_price_watchlist w
+            JOIN guild_module_settings s ON s.guild_id = w.guild_id AND s.module_id = 'poe_economy'
+            WHERE (w.guild_id, w.user_id, w.game, w.league, w.item_key) = ($1, $2, $3, $4, $5)
+              AND w.enabled AND w.matched AND w.triggered_at = $6 AND w.notification_claimed_for = $6
+              AND s.enabled AND s.config @> '{"watch_dms_enabled": true}'::jsonb
+        )"#,
+    )
+    .bind(&watch.guild_id)
+    .bind(&watch.user_id)
+    .bind(watch.game)
+    .bind(&watch.league)
+    .bind(&watch.item_key)
+    .bind(watch.triggered_at)
+    .fetch_one(pool)
+    .await?;
+    if !current {
+        return Ok("unavailable");
+    }
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let league = crate::lua::host_actions::escape_mentions(&watch.league);
+    let item = crate::lua::host_actions::escape_mentions(&watch.item_key);
+    let message = CreateMessage::new()
+        .content(format!(
+            "PoE {} price alert · server {}\n{league} / {item}: {} Chaos Orbs ({} {}).",
+            watch.game, watch.guild_id, watch.notification_price, watch.direction, watch.threshold,
+        ))
+        .allowed_mentions(CreateAllowedMentions::new())
+        .nonce(Nonce::String(nonce[..24].to_owned()))
+        .enforce_nonce(true);
+    let outcome = match tokio::time::timeout(DM_TIMEOUT, channel.send_message(http, message)).await
+    {
+        Ok(Ok(_)) => "sent",
+        Ok(Err(serenity::Error::Http(error)))
+            if error
+                .status_code()
+                .is_some_and(|status| matches!(status.as_u16(), 400 | 401 | 403 | 404)) =>
+        {
+            "rejected"
+        }
+        _ => "uncertain",
+    };
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -321,8 +497,10 @@ mod tests {
         let fixture = pool.clone();
         let result = tokio::spawn(async move {
             for sql in [
+                include_str!("../../../migrations/0001_initial.sql"),
                 include_str!("../../../migrations/0074_noctis_poe_pob.sql"),
                 include_str!("../../../migrations/0084_poe_watch_evaluation.sql"),
+                include_str!("../../../migrations/0109_poe_watch_dm_delivery.sql"),
             ] {
                 sqlx::raw_sql(sql).execute(&fixture).await.unwrap();
             }
@@ -388,7 +566,7 @@ mod tests {
             (90.0, 3, CatalogStatus::Fresh),
             (110.0, 4, CatalogStatus::Fresh),
         ] {
-            record(pool, &sample(price, at_minute(minute), status))
+            record(pool, &sample(price, at_minute(minute), status), None)
                 .await
                 .unwrap();
         }
@@ -417,3 +595,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "poe_market/discord_tests.rs"]
+mod discord_tests;

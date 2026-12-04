@@ -107,6 +107,16 @@ async fn run(mode: Mode) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("PostgreSQL transaction failed"))?;
     setup_target(&mut tx, mode).await?;
+    if mode == Mode::Apply {
+        // The page and its scoped revision history reference each other.
+        sqlx::query(
+            "SET CONSTRAINTS public.knowledge_pages_draft_revision_fk,
+             public.knowledge_pages_source_draft_fk, public.knowledge_pages_source_publication_fk DEFERRED",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| anyhow::anyhow!("could not defer Wiki revision references"))?;
+    }
 
     let media = archive_media::MediaInput::from_env()?;
     let mut media_results = archive_media::MediaResults::default();
@@ -127,6 +137,12 @@ async fn run(mode: Mode) -> Result<()> {
     }
 
     written += network_replay::sync(&mut tx, mode).await?;
+    if mode == Mode::Apply {
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| anyhow::anyhow!("import contains an invalid deferred reference"))?;
+    }
 
     if mode != Mode::DryRun {
         let roles_match: bool = sqlx::query_scalar(
@@ -348,14 +364,15 @@ async fn setup_target(target: &mut PgConnection, mode: Mode) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("could not set PostgreSQL session timezone"))?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public._sqlx_migrations WHERE (version BETWEEN 70 AND 83 OR version BETWEEN 85 AND 86 OR version = 97) AND success",
+        "SELECT count(*) FROM public._sqlx_migrations
+         WHERE (version BETWEEN 70 AND 83 OR version BETWEEN 85 AND 86 OR version IN (96, 97, 111)) AND success",
     )
     .fetch_one(&mut *target)
     .await
     .map_err(|_| anyhow::anyhow!("could not read PostgreSQL migration history"))?;
     ensure!(
-        count == 17,
-        "apply SQLx migrations 0070 through 0083, 0085 through 0086 and 0097 before running ETL"
+        count == 19,
+        "apply SQLx migrations 0070 through 0083, 0085 through 0086, 0096, 0097 and 0111 before running ETL"
     );
     if mode == Mode::Apply {
         let sealed: bool = sqlx::query_scalar(

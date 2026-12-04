@@ -577,7 +577,8 @@ fn action_rate_limit_scope(action: &LuaAction) -> Option<&'static str> {
         LuaAction::TempVoice { .. } => Some("destructive_admin"),
         LuaAction::LogEmbed { .. } => Some("log_embed"),
         LuaAction::Modmail { .. } => Some("modmail"),
-        LuaAction::Poe { .. } => Some("poe_read"),
+        LuaAction::Poe { operation, .. } => Some(operation.policy_key()),
+        LuaAction::MemberLinks { .. } => Some("member_links"),
         LuaAction::RenderCard { .. } => Some("render_card"),
 
         LuaAction::BanMember { .. }
@@ -733,6 +734,7 @@ pub(super) async fn execute_action(
         | LuaAction::LogEmbed { .. }
         | LuaAction::Modmail { .. }
         | LuaAction::Poe { .. }
+        | LuaAction::MemberLinks { .. }
         | LuaAction::NoctisCatalog { .. }
         | LuaAction::RenderCard { .. } => {
             super::host_actions::execute(ctx, state, module_id, origin, action).await

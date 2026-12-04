@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 #[path = "../tools/noctis-migrator/tests/fixtures/archive_media.rs"]
 mod archive_media;
+#[path = "../tools/noctis-migrator/tests/fixtures/wiki.rs"]
+mod wiki;
 
 const SOURCE_VARIABLE: &str = "NOCTIS_FIXTURE_MYSQL_URL";
 const TARGET_VARIABLE: &str = "NOCTIS_FIXTURE_POSTGRES_URL";
@@ -306,15 +308,17 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     assert!(!run("--verify").status.success());
     archive_fixture.assert_failed_replays(&target, &run).await;
+    wiki::check_rejection(&mut source, &target, &run).await;
     let apply = success(run("--apply"));
     assert!(apply.contains("member_xp_snapshots: 1001 rows imported and verified"));
-    assert!(apply.contains("1104 destination rows written"));
+    assert!(apply.contains("1114 destination rows written"));
     assert!(apply.contains(
         "archive payloads: 2 verified, 1 differ from Discord's declared length, 2 updated"
     ));
     assert!(apply.contains("3 messages with replies or embeds, 1 fully represented, 1 unresolved replies, 1 unverified embeds"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 66);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 69);
     archive_fixture.assert_checksums(&target).await;
+    wiki::check_replay(&target, &run).await;
     assert_log_excludes_values(&apply, &key);
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     assert_eq!(count(&target, "member_xp_details").await, 1);
@@ -538,7 +542,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     let repeat = success(run("--apply"));
     assert!(repeat.contains("0 destination rows written"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 132);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 138);
     assert!(repeat.contains("2 verified, 1 differ from Discord's declared length, 0 updated"));
     archive_fixture.assert_checksums(&target).await;
     success(run("--verify"));
@@ -583,11 +587,12 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     let error = String::from_utf8_lossy(&rejected.stderr);
     assert!(error.contains("invalid field token"));
     assert_log_excludes_values(&error, &key);
-    let found: Option<String> = sqlx::query_scalar("SELECT name FROM guilds")
-        .fetch_one(&target)
-        .await
-        .unwrap();
-    assert_eq!(found, None);
+    let updated_guilds: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM guilds WHERE name IS NOT NULL")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert_eq!(updated_guilds, 0);
 
     let store = Storage::Postgres(PostgresStore::new(target.clone()));
     archive_media::assert_archive_privacy(&store, &target, &guild_id).await;
@@ -719,6 +724,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert_eq!(count(&target, "guild_roster_roles").await, 1);
 
     assert_reference_reads(&store, &target, &guild_id).await;
+    wiki::check_erasure(&store, &target, &guild_id).await;
     assert_global_account_access(&store, &crypto, &target).await;
     // The test operator deactivates the committed schedule so this probe also
     // exercises the independent GDPR seal.

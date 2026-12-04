@@ -4,11 +4,12 @@ use serenity::all::{GuildId, UserId};
 use crate::{
     AppState,
     integrations::providers::gaming_hub::{
-        CatalogStatus, CurrencyQuote, EconomyCategory, PoeGame, global_poe_economy,
+        CatalogStatus, CurrencyQuote, EconomyCategory, PoeGame, global_poe_economy, market,
+        member_profiles,
         pob::{GuildMember, PostgresPlanner},
     },
-    lua::{PoeOperation, host_actions::escape_mentions},
-    storage::Storage,
+    lua::{MemberLinksOperation, PoeOperation, host_actions::escape_mentions},
+    storage::{LinkedAccountConflict, Storage},
 };
 
 pub(super) async fn execute(
@@ -18,6 +19,11 @@ pub(super) async fn execute(
     game: PoeGame,
     operation: &PoeOperation,
 ) -> Result<Option<String>> {
+    if operation.policy_key() == "poe_watch" {
+        return execute_watch(state, guild, actor, game, operation)
+            .await
+            .map(Some);
+    }
     let game_name = game.namespace();
     let result = match operation {
         PoeOperation::PlannerList => {
@@ -92,8 +98,199 @@ pub(super) async fn execute(
                 trend(quote)
             )
         }
+        PoeOperation::WatchList
+        | PoeOperation::WatchSet { .. }
+        | PoeOperation::WatchRemove { .. } => {
+            unreachable!("watch operations are handled before market reads")
+        }
     };
     Ok(Some(result))
+}
+
+async fn execute_watch(
+    state: &AppState,
+    guild: GuildId,
+    actor: UserId,
+    game: PoeGame,
+    operation: &PoeOperation,
+) -> Result<String> {
+    let Storage::Postgres(store) = &state.storage else {
+        return Ok("Price watches require PostgreSQL.".to_owned());
+    };
+    let guild = guild.to_string();
+    let user = actor.to_string();
+    let member = GuildMember::new(&guild, &user)?;
+    let pool = store.pool();
+    let game_label = game.namespace();
+    let text = match operation {
+        PoeOperation::WatchList => {
+            let watches = market::watches(pool, member, game)
+                .await
+                .map_err(watch_storage_error)?;
+            if watches.is_empty() {
+                return Ok(format!(
+                    "You have no {game_label} price watches in this server."
+                ));
+            }
+            let mut rows = vec![format!("Your {game_label} price watches")];
+            for watch in watches {
+                let status = match (watch.enabled, watch.direction.as_deref(), watch.threshold) {
+                    (true, Some(direction), Some(threshold)) => {
+                        let mut text = format!("{direction} {threshold} Chaos Orbs");
+                        if watch.matched {
+                            text.push_str(" · matched");
+                            if let Some(status) = watch.notification_status.as_deref() {
+                                text.push_str(match status {
+                                    "pending" => " · DM pending",
+                                    "sent" => " · DM sent",
+                                    "unavailable" | "rejected" => " · DM unavailable",
+                                    "expired" => " · DM expired",
+                                    _ => " · DM delivery unconfirmed",
+                                });
+                            }
+                        }
+                        text
+                    }
+                    _ => "disabled".to_owned(),
+                };
+                rows.push(format!(
+                    "{} / {} · {status}",
+                    display_text(&watch.league),
+                    display_text(&watch.item_key)
+                ));
+            }
+            rows.join("\n")
+        }
+        PoeOperation::WatchSet {
+            league,
+            item,
+            direction,
+            threshold,
+        } => {
+            let league = market::league_key(game, league)?;
+            let item = market::item_key(item)?;
+            if market::save_watch(
+                pool,
+                member,
+                game,
+                market::WatchInput {
+                    league: &league,
+                    item: &item,
+                    direction: *direction,
+                    threshold: *threshold,
+                },
+            )
+            .await
+            .map_err(watch_storage_error)?
+            .is_none()
+            {
+                return Ok("Price watch limit reached.".to_owned());
+            }
+            let settings = state
+                .storage
+                .get_module_settings(&guild, "poe_economy")
+                .await
+                .map_err(watch_storage_error)?;
+            let delivery =
+                if settings.is_some_and(|settings| settings.config["watch_dms_enabled"] == true) {
+                    "Matching alerts are sent by DM."
+                } else {
+                    "DM alerts are disabled in this server."
+                };
+            format!(
+                "Saved {game_label} price watch for {} / {}. {delivery}",
+                display_text(&league),
+                display_text(&item)
+            )
+        }
+        PoeOperation::WatchRemove { league, item } => {
+            let league = market::league_key(game, league)?;
+            let item = market::item_key(item)?;
+            if market::remove_watch(pool, member, game, &league, &item)
+                .await
+                .map_err(watch_storage_error)?
+            {
+                format!(
+                    "Removed {game_label} price watch for {} / {}.",
+                    display_text(&league),
+                    display_text(&item)
+                )
+            } else {
+                format!("You have no matching {game_label} price watch in this server.")
+            }
+        }
+        _ => unreachable!("only watch operations have the watch policy key"),
+    };
+    Ok(text)
+}
+
+fn watch_storage_error(_: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("Path of Exile watch storage operation failed")
+}
+
+pub(super) async fn member_links(
+    state: &AppState,
+    guild: GuildId,
+    actor: UserId,
+    operation: &MemberLinksOperation,
+) -> Result<Option<String>> {
+    let guild = guild.to_string();
+    let user = actor.to_string();
+    let owner = GuildMember::new(&guild, &user)?;
+    let storage = &state.storage;
+    let text = match operation {
+        MemberLinksOperation::List => {
+            let profiles = member_profiles(storage, owner)
+                .await
+                .map_err(profile_storage_error)?;
+            if profiles.is_empty() {
+                return Ok(Some("You have no PoE profiles in this server.".to_owned()));
+            }
+            let mut lines = vec!["Your PoE profiles".to_owned()];
+            for (profile, verified) in profiles {
+                let status = if verified {
+                    "verified"
+                } else {
+                    "self-reported"
+                };
+                lines.push(format!(
+                    "{} · {status} · <{}>",
+                    profile.provider.provider(),
+                    profile.url
+                ));
+            }
+            lines.join("\n")
+        }
+        MemberLinksOperation::Set { provider, value } => {
+            provider
+                .save(storage, owner, value)
+                .await
+                .map_err(profile_storage_error)?;
+            format!("Saved your {} profile.", provider.provider())
+        }
+        MemberLinksOperation::Remove { provider } => {
+            if provider
+                .remove(storage, owner)
+                .await
+                .map_err(profile_storage_error)?
+            {
+                format!("Removed your {} profile.", provider.provider())
+            } else {
+                format!(
+                    "You have no self-reported {} profile in this server.",
+                    provider.provider()
+                )
+            }
+        }
+    };
+    Ok(Some(text))
+}
+
+fn profile_storage_error(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<LinkedAccountConflict>() {
+        Some(conflict) => anyhow::anyhow!("{conflict}"),
+        None => anyhow::anyhow!("Path of Exile profile storage operation failed"),
+    }
 }
 
 fn freshness(status: CatalogStatus) -> &'static str {

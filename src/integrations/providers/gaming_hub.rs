@@ -997,6 +997,24 @@ impl MemberLinkProvider {
     }
 }
 
+pub(crate) async fn member_profiles(
+    storage: &crate::storage::Storage,
+    actor: pob::GuildMember<'_>,
+) -> anyhow::Result<Vec<(MemberProfile, bool)>> {
+    let (guild, user) = actor.ids();
+    let mut profiles = Vec::new();
+    for link in storage.list_linked_accounts(guild, user).await? {
+        let Some(provider) = MemberLinkProvider::from_provider(&link.provider) else {
+            continue;
+        };
+        if let Ok(profile) = provider.profile(&link.provider_subject) {
+            profiles.push((profile, !link.is_self_reported()));
+        }
+    }
+    profiles.sort_unstable_by_key(|(profile, _)| profile.provider.provider());
+    Ok(profiles)
+}
+
 #[derive(Debug, Serialize)]
 pub struct MemberProfile {
     pub provider: MemberLinkProvider,

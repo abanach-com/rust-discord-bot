@@ -142,6 +142,8 @@ database records outside the static inventory.
 | `ticket`, `claim`, `close` | Legacy spelling and `/ticket open`, `/ticket claim`, `/ticket close` · `tickets/ticket` | Use the native ticket configuration, private channel and support guards. Free-form legacy subjects also supply the required description. Close follows the RustyBot archive policy. Merge legacy policy rows deliberately because the existing ticket policy resource covers all its subcommands. |
 | `wts`, `wtb` | `!wts <item> \| <price>`, `!wtb <item> \| <price>`, `/poe wts or wtb` · `poe_economy/poe_wts`, `poe_economy/poe_wtb` | Both validate text and dispatch the same mention-disabled action. The configured destination must be usable by the actor and the application in the current guild. Empty destination uses the current channel. Existing explicit-game prefix syntax remains supported. |
 | `price`, `trend`, `league` | Legacy spelling with optional leading `poe1` or `poe2`, `/poe price, trend or league` · `poe_economy/poe_price`, `poe_economy/poe_trend`, `poe_economy/poe_league` | The host reads only from the fixed M-04 provider. `default_game` and `league_poe1` or `league_poe2` select the market. An unset league uses the provider catalog. The current snapshot is bounded. The trend labels its counter currency. Durable history, dated league descriptions, countdown and item-level search require M-04. |
+| `watchlist` | `!watchlist`, `/poe watchlist` · `poe_economy/poe_watchlist` | List, set or remove the caller's price thresholds in the chosen game and league. Guild settings control alert delivery. The worker checks current membership before sending a DM and records the attempt. |
+| `links` | `!links`, `/poe links` · `memberlinks/poe_links` | View, replace or remove the caller's self-reported profiles in this guild. Verified and role-synced identities are protected. The slash root `/links` continues to show official guild links. |
 | `poehelp`, `poeinfo` | Legacy spelling and `/poe help` · `poe_economy/poe_help` | Shows the economy routes available in this package. |
 | `pob` | `!pob [list [game]]`, `/poe pob` · `poe_economy/poe_pob` | PostgreSQL returns builds visible to the requesting member in that guild and game. Creation, show metadata, notes and legacy data require the M-04 and M-03 contracts. |
 | `voice name`, `voice limit` | Same prefix syntax and `/voice name or limit` · `tempvoice/voice_name`, `tempvoice/voice_limit` | With M-05 enabled and M-03 tables installed, Rust locks the current guild's room record for the owner, verifies the live voice channel and application permission, updates Discord, and persists room settings after Discord confirms. ACL, privacy, deletion, owner overrides, creator management and panel commands require M-05. |
@@ -197,11 +199,11 @@ precedence when reading the outstanding dependencies below.
 
 | Packages | Integration still required |
 | --- | --- |
-| admin, interactions, policy, privacy, scheduler | `moduleconfig` and `slashsync` require an administrative registration and configuration workflow. Legacy command ACLs and cooldown keys need M-03 translation. Privacy actions require the existing authenticated export/deletion workflow and migrated datasets. `saylater` and `runtasks` were bot-owner operations. `tasks` also had a legacy staff-gated slash entry. Keep these owner or staff boundaries before exposing equivalents. |
+| admin, interactions, policy, privacy, scheduler | `moduleconfig` and `slashsync` require an administrative registration and configuration workflow. Legacy command ACLs and cooldown keys need M-03 translation. Privacy actions require the existing authenticated export/deletion workflow and migrated datasets. The source inventory identifies `saylater` and `runtasks` as bot-owner operations and the `tasks` slash entry as staff-gated. Their argument contracts and exact effects still need the legacy handlers. |
 | ai, roles, reaction_roles, welcome, social, webhooks, threads | Compare actual handlers and scope. Role assignment and configured channels require guild tenancy and role hierarchy. Privileged configuration, webhooks and cross-service integrations require migrated settings and authorized Rust adapters. The same-name `ai` and `role` commands have distinct input contracts. |
 | moderation, logging, tickets, verification | The Rust moderation and ticket actions provide tenant and role checks. Legacy staff role mappings, review of action-specific permission and case semantics, ticket panels, verification, transcript settings and ProBot log lanes need M-03/M-05. Name matches such as `case`, `kick` and `warn` still need a behavior comparison. |
 | community, custom_commands, economy, levels, noctis, modmail, tempvoice | M-05 owns LFG/Carry, member and application workflows, bank transactions, wagers, XP/tier data, reputation history, schedules and the unported voice and Modmail branches. The existing `apply`, `games`, `daily`, `pay`, `balance`, `rank`, `leaderboard` and launcher commands need their domain data and behavior checks. Legacy bank wagering remains separate from the free coin flip. |
-| memberlinks, poe_economy, poe_planner | M-04 owns atomic replacement/unlink, typed price history and watchlist delivery, full content and permissions for PoB, and crafting. M-03 supplies guild/game data and watchlist state. Legacy `links` is an identity-management workflow. The existing `/links` displays server links. |
+| memberlinks, poe_economy, poe_planner | The Discord and dashboard paths support self-service profile management and watchlist thresholds. The remaining work includes moderator identity verification, legacy profile and watch import, channel delivery permissions, durable price history, full PoB content and crafting. See the [PoE coverage table](../scripts/poe_economy/README.md). |
 | M-08 rehearsal | Exercise the wired commands against an isolated Discord guild after module settings, roles and command rules have been imported. The gateway mock covers both trade entries, a command-policy denial and a foreign delivery target. |
 
 #### Host entries
@@ -211,8 +213,16 @@ precedence when reading the outstanding dependencies below.
 | `help` | `!help [page-or-module]` and `/legacy help` list installed guild commands by page or module under `noctis_compat/legacy_help`. The catalog uses the guild settings and manifest permissions. The Rust host still reserves `/help` for help-forum workflows. |
 | `scripts` | `!scripts` and `/legacy scripts` show installed modules and effective guild enablement under `noctis_compat/scripts`. |
 | `status`, `metrics` | The runtime and metrics endpoints expose service diagnostics under their own access policy. A Discord runtime-status view remains open. |
-| `reloadscripts`, `reloadlua` | The legacy bot-owner check needs an equivalent authenticated administration path. Reload in Rust keeps the previous registry when validation fails. |
+| `reloadscripts`, `reloadlua` | `!reloadscripts` and `!reloadlua` take no arguments and atomically reload the local Lua registry. Both use the `host.command_router/reloadscripts` command policy and shared quota. The prefix bridge must be enabled in the invoking guild, and the Discord application owner must pass the usual channel access checks. |
 | `loadscript`, `unloadscript`, `loadlua`, `unloadlua` | Use an authorized install and configuration workflow with confined paths. Legacy owner-only runtime load aliases remain unavailable. |
+
+Reload reads the configured scripts directory for the running process and
+requires live Discord ownership verification, including the owner of a
+team-owned application. The registry serves every guild in that process.
+Changes to command declarations require a restart so Discord registration
+matches the registry. Invalid candidates leave the active scripts in use.
+Replies go to the invoker by DM. The invoking guild's audit log records the
+request and result without script paths, contents or command arguments.
 
 ### Installation and interaction contexts
 
@@ -320,7 +330,8 @@ See [`purge`](lua/actions.md#purge) for count, age and permission constraints.
 | `progression` | `progression` | Guild and actor; staff adjustment also requires interactive authorization |
 | `scheduler` | `scheduler` | Interactive command, guild and actor |
 | `ticket` | `tickets` | Interactive command, guild, channel and actor |
-| `poe` | `poe_economy` | Interactive guild command. The action specifies `game` and an operation `price`, `trend`, `league` or `planner_list`. Market operations accept a configured league and use the fixed Rust provider. The planner uses authenticated guild and actor IDs. |
+| `poe` | `poe_economy` | Interactive guild command. The action specifies `game` and an operation. Watch operations list, set or remove the caller’s price thresholds under the `poe_watch` action policy. Market operations accept a configured league and use the fixed Rust provider. The planner uses authenticated guild and actor IDs. |
+| `member_links` | `memberlinks` | Read or change self-reported profiles for the authenticated actor in the invoking guild. |
 | `noctis_catalog` | `noctis_compat` | Interactive guild command. `operation.op` selects `help` with an optional `selection`, or `scripts`. |
 
 These service actions use nested `operation` tables. Rust renders their results after Lua returns; a callback cannot synchronously query a service result. The [service guide](lua/services.md) explains these boundaries. [#129](https://github.com/abanach-com/rust-discord-bot/issues/129) documents invalid progression operations and module identities in two shipped modules.
