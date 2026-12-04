@@ -6,6 +6,9 @@ use rusty_discord_bot::{datetime::Timestamp, integrations::CredentialCrypto, sto
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+#[path = "noctis_readers/editorial.rs"]
+mod editorial;
+
 const GUILD: &str = "901";
 const OTHER: &str = "902";
 
