@@ -3,7 +3,8 @@ use std::{collections::HashMap, time::Duration};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serenity::all::{
-    ChannelType, CreateAllowedMentions, CreateEmbed, CreateMessage, EditChannel, EditMessage, Nonce,
+    ChannelType, CreateAllowedMentions, CreateEmbed, CreateMessage, EditChannel, EditMessage,
+    Nonce, Permissions,
 };
 use sqlx::PgPool;
 
@@ -97,18 +98,7 @@ pub(crate) async fn tick(
     scope: Option<serenity::all::GuildId>,
 ) -> Result<()> {
     for guild in guilds(ctx, scope) {
-        let rows: Vec<Monitor> = sqlx::query_as(
-            "SELECT m.legacy_id AS id, m.guild_id, g.game_key, g.name, g.steam_app_id, m.channel_id,
-                    m.panel_message_id, m.settings->>'panel_channel_id' AS panel_channel_id,
-                    COALESCE(m.settings->'replace_imported_panel' = 'true'::JSONB, false) AS replace_imported_panel
-             FROM arpg_steam_discord_monitors m
-             JOIN arpg_games g USING (game_key)
-             WHERE m.guild_id = $1 AND m.enabled AND g.steam_app_id IS NOT NULL
-             ORDER BY m.legacy_id LIMIT 25",
-        )
-        .bind(guild.to_string())
-        .fetch_all(pool)
-        .await?;
+        let rows = enabled_monitors(pool, &guild.to_string()).await?;
 
         let mut counts = HashMap::new();
         for row in rows {
@@ -137,6 +127,22 @@ pub(crate) async fn tick(
     Ok(())
 }
 
+async fn enabled_monitors(pool: &PgPool, guild: &str) -> Result<Vec<Monitor>> {
+    Ok(sqlx::query_as(
+            "SELECT m.legacy_id AS id, m.guild_id, g.game_key, COALESCE(NULLIF(m.display_name, ''), g.name) AS name, g.steam_app_id, m.channel_id,
+                    m.panel_message_id, m.settings->>'panel_channel_id' AS panel_channel_id,
+                    COALESCE(m.settings->'replace_imported_panel' = 'true'::JSONB, false) AS replace_imported_panel
+             FROM arpg_steam_discord_monitors m
+             JOIN arpg_games g USING (game_key)
+             WHERE m.guild_id = $1 AND m.enabled AND g.steam_app_id IS NOT NULL
+               AND (m.created_at IS NULL OR m.settings->'activate_imported' = 'true'::JSONB)
+             ORDER BY m.legacy_id LIMIT 25",
+        )
+        .bind(guild)
+        .fetch_all(pool)
+        .await?)
+}
+
 async fn refresh_monitor(
     ctx: &serenity::all::Context,
     pool: &PgPool,
@@ -161,6 +167,12 @@ async fn refresh_monitor(
     let players = display_players(count);
     let name = format!("Steam : {players} online");
     if channel.name != name {
+        super::monitor_permissions(
+            ctx,
+            &channel,
+            Permissions::VIEW_CHANNEL | Permissions::MANAGE_CHANNELS,
+        )
+        .await?;
         channel
             .id
             .edit(&ctx.http, EditChannel::new().name(name))
@@ -170,7 +182,22 @@ async fn refresh_monitor(
     if row.panel_message_id.is_some() || row.replace_imported_panel {
         let panel_id = row.panel_channel_id.as_deref().unwrap_or(&row.channel_id);
         let panel = discord_channel(ctx, &row.guild_id, panel_id).await?;
-        crate::discord::ensure_send_message_channel_type(panel.kind)?;
+        ensure!(
+            matches!(
+                panel.kind,
+                ChannelType::Text | ChannelType::News | ChannelType::Voice | ChannelType::Stage
+            ),
+            "Steam panel requires a text, announcement or voice channel"
+        );
+        super::monitor_permissions(
+            ctx,
+            &panel,
+            Permissions::VIEW_CHANNEL
+                | Permissions::SEND_MESSAGES
+                | Permissions::EMBED_LINKS
+                | Permissions::READ_MESSAGE_HISTORY,
+        )
+        .await?;
         let embed = CreateEmbed::new()
             .title(row.name.chars().take(256).collect::<String>())
             .description(format!("Currently playing on Steam: **{players}**"));
@@ -178,7 +205,7 @@ async fn refresh_monitor(
         if let Some(message) = row.panel_message_id.as_deref() {
             let message = serenity::all::MessageId::new(snowflake(message)?);
             match panel.id.message(&ctx.http, message).await {
-                Ok(existing) if existing.author.id == bot => {
+                Ok(existing) if panel_owned(&existing, bot, panel.id) => {
                     panel
                         .id
                         .edit_message(
@@ -214,23 +241,6 @@ async fn replace_panel(
     channel: serenity::all::ChannelId,
     embed: CreateEmbed,
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    let token: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT panel_message_id FROM arpg_steam_discord_monitors
-         WHERE guild_id = $1 AND legacy_id = $2 AND enabled
-             AND settings->'replace_imported_panel' = 'true'::JSONB
-             AND COALESCE(settings->>'panel_channel_id', channel_id) = $3
-         FOR UPDATE",
-    )
-    .bind(&row.guild_id)
-    .bind(row.id)
-    .bind(channel.to_string())
-    .fetch_optional(&mut *tx)
-    .await?;
-    if token.as_ref() != Some(&row.panel_message_id) {
-        return Ok(());
-    }
-
     let nonce = hex::encode(super::network_item_key(
         "steam_panel",
         &format!(
@@ -241,34 +251,170 @@ async fn replace_panel(
         ),
         "",
     ));
+    let nonce = &nonce[..24];
+    if !reserve_panel(pool, row, channel, nonce).await? {
+        return Ok(());
+    }
     let sent = tokio::time::timeout(
         Duration::from_secs(8),
         channel.send_message(
             &ctx.http,
             CreateMessage::new()
                 .embed(embed)
-                .nonce(Nonce::String(nonce[..24].to_owned()))
+                .nonce(Nonce::String(nonce.to_owned()))
                 .enforce_nonce(true)
                 .allowed_mentions(CreateAllowedMentions::new()),
         ),
     )
     .await??;
-    sqlx::query(
-        "UPDATE arpg_steam_discord_monitors SET panel_message_id = $3
-         WHERE guild_id = $1 AND legacy_id = $2",
+    ensure!(
+        panel_owned(&sent, ctx.cache.current_user().id, channel),
+        "Steam panel receipt does not match the application and channel"
+    );
+    finish_panel(pool, row, nonce, &sent.id.to_string()).await
+}
+
+fn panel_owned(
+    message: &serenity::all::Message,
+    bot: serenity::all::UserId,
+    channel: serenity::all::ChannelId,
+) -> bool {
+    message.author.id == bot && message.channel_id == channel && message.webhook_id.is_none()
+}
+
+async fn reserve_panel(
+    pool: &PgPool,
+    row: &Monitor,
+    channel: serenity::all::ChannelId,
+    nonce: &str,
+) -> Result<bool> {
+    let reserved = sqlx::query(
+        "UPDATE arpg_steam_discord_monitors
+         SET settings = jsonb_set(settings, '{panel_replacement_pending}', to_jsonb($4::TEXT))
+         WHERE guild_id = $1 AND legacy_id = $2 AND enabled
+           AND (created_at IS NULL OR settings->'activate_imported' = 'true'::JSONB)
+           AND settings->'replace_imported_panel' = 'true'::JSONB
+           AND COALESCE(settings->>'panel_channel_id', channel_id) = $3
+           AND panel_message_id IS NOT DISTINCT FROM $5::TEXT
+           AND NOT (settings ? 'panel_replacement_pending')",
     )
     .bind(&row.guild_id)
     .bind(row.id)
-    .bind(sent.id.to_string())
-    .execute(&mut *tx)
+    .bind(channel.to_string())
+    .bind(nonce)
+    .bind(&row.panel_message_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(reserved == 1)
+}
+
+async fn finish_panel(pool: &PgPool, row: &Monitor, nonce: &str, message: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE arpg_steam_discord_monitors SET panel_message_id = $3,
+            settings = settings - 'panel_replacement_pending', last_panel_at = NOW()
+         WHERE guild_id = $1 AND legacy_id = $2 AND settings->>'panel_replacement_pending' = $4
+           AND panel_message_id IS NOT DISTINCT FROM $5::TEXT
+           AND COALESCE(settings->>'panel_channel_id', channel_id) = $6",
+    )
+    .bind(&row.guild_id)
+    .bind(row.id)
+    .bind(message)
+    .bind(nonce)
+    .bind(&row.panel_message_id)
+    .bind(row.panel_channel_id.as_deref().unwrap_or(&row.channel_id))
+    .execute(pool)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreign_or_webhook_panel_cannot_be_edited() {
+        use serenity::all::{ChannelId, UserId};
+        let receipt = |author: &str, channel: &str, webhook: Option<&str>| {
+            serde_json::from_value(serde_json::json!({
+                "id":"76", "channel_id":channel, "author":{"id":author,"username":"Fixture","discriminator":"0","bot":true},
+                "content":"", "timestamp":"2026-03-29T21:00:00Z", "tts":false,"mention_everyone":false,
+                "mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,
+                "type":0,"webhook_id":webhook
+            })).unwrap()
+        };
+        let same_application = |message| panel_owned(&message, UserId::new(72), ChannelId::new(73));
+        assert!(same_application(receipt("72", "73", None)));
+        assert!(!same_application(receipt("71", "73", None)));
+        assert!(!same_application(receipt("72", "74", None)));
+        assert!(!same_application(receipt("72", "73", Some("75"))));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL fixture populated by the synthetic importer"]
+    async fn m05_monitor_imported_panel_requires_activation_and_a_single_scoped_replacement() {
+        use serenity::all::ChannelId;
+        let db = super::super::monitor_fixture().await;
+        let (guild, game): (String, String) = sqlx::query_as(
+            "SELECT guild_id, game_key FROM arpg_steam_discord_monitors WHERE legacy_id = 42",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(enabled_monitors(&db, &guild).await.unwrap().is_empty());
+        sqlx::query(
+            "UPDATE arpg_steam_discord_monitors SET settings = jsonb_build_object(
+                    'activate_imported', true, 'replace_imported_panel', true)
+             WHERE guild_id = $1 AND legacy_id = 42",
+        )
+        .bind(&guild)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO arpg_steam_discord_monitors(guild_id, legacy_id, game_key, channel_id, panel_message_id)
+             VALUES ('1102',42,$1,'2990','2114')",
+        ).bind(game).execute(&db).await.unwrap();
+        let rows = enabled_monitors(&db, &guild).await.unwrap();
+        let row = &rows[0];
+        assert_eq!(row.name, "Fixture panel");
+        assert!(
+            !reserve_panel(&db, row, ChannelId::new(2990), "first-claim")
+                .await
+                .unwrap()
+        );
+        let restarted = super::super::monitor_fixture().await;
+        let (one, two) = tokio::join!(
+            reserve_panel(&db, row, ChannelId::new(2112), "first-claim"),
+            reserve_panel(&restarted, row, ChannelId::new(2112), "second-claim"),
+        );
+        let first = one.unwrap();
+        assert_ne!(first, two.unwrap());
+        db.close().await;
+        assert!(
+            !reserve_panel(&restarted, row, ChannelId::new(2112), "retry")
+                .await
+                .unwrap()
+        );
+        finish_panel(
+            &restarted,
+            row,
+            if first { "first-claim" } else { "second-claim" },
+            "2991",
+        )
+        .await
+        .unwrap();
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT guild_id, panel_message_id FROM arpg_steam_discord_monitors WHERE legacy_id = 42 ORDER BY guild_id",
+        ).fetch_all(&restarted).await.unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("1102".into(), Some("2114".into())),
+                (guild, Some("2991".into()))
+            ]
+        );
+    }
 
     #[test]
     fn validates_steam_success_and_preserves_a_real_zero_count() {

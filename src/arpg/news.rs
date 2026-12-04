@@ -30,10 +30,12 @@ struct AppNews {
 }
 
 #[derive(Deserialize)]
-struct SteamNews {
-    gid: String,
-    title: String,
-    url: String,
+pub(super) struct SteamNews {
+    pub(super) gid: String,
+    pub(super) title: String,
+    pub(super) url: String,
+    #[serde(default)]
+    pub(super) author: String,
     date: i64,
 }
 
@@ -53,10 +55,10 @@ impl SteamNews {
     }
 }
 
-struct Post {
-    item: SteamNews,
-    url: Url,
-    published_at: Timestamp,
+pub(super) struct Post {
+    pub(super) item: SteamNews,
+    pub(super) url: Url,
+    pub(super) published_at: Timestamp,
 }
 
 impl Post {
@@ -81,12 +83,15 @@ pub(crate) async fn tick(
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>();
+    if let Err(error) = super::imported_news::tick(ctx, pool, client, &guilds).await {
+        tracing::warn!(%error, "could not load imported news monitors");
+    }
     let sources: Vec<Source> = sqlx::query_as(
         "SELECT s.legacy_id, g.steam_app_id, s.game_key
          FROM arpg_network_sources s JOIN arpg_games g USING (game_key)
          WHERE s.source_key = 'steam_news' AND g.steam_app_id IS NOT NULL AND EXISTS (
              SELECT 1 FROM arpg_network_monitors m
-             WHERE m.guild_id = ANY($1) AND m.enabled AND m.settings->>'game_key' = g.game_key
+             WHERE m.guild_id = ANY($1) AND m.enabled AND m.legacy_enabled IS NULL AND m.settings->>'game_key' = g.game_key
          )
          ORDER BY s.polled_at NULLS FIRST, s.legacy_id LIMIT 20",
     )
@@ -109,6 +114,34 @@ async fn process_source(
     guilds: &[String],
 ) -> Result<()> {
     let app_id = u32::try_from(source.steam_app_id)?;
+    let now = Timestamp::now();
+    let posts = fetch_posts(client, app_id, now).await?;
+    let monitors: Vec<Monitor> = sqlx::query_as(
+        "SELECT guild_id, legacy_id AS id, channel_id FROM arpg_network_monitors
+         WHERE guild_id = ANY($1) AND enabled AND legacy_enabled IS NULL AND settings->>'game_key' = $2
+         ORDER BY guild_id, legacy_id",
+    )
+    .bind(guilds)
+    .bind(&source.game_key)
+    .fetch_all(pool)
+    .await?;
+    for monitor in monitors {
+        if let Err(error) = process_monitor(ctx, pool, source, &monitor, &posts, now).await {
+            tracing::warn!(monitor_id = monitor.id, %error, "Steam news monitor failed");
+        }
+    }
+    sqlx::query("UPDATE arpg_network_sources SET polled_at = NOW() WHERE legacy_id = $1")
+        .bind(source.legacy_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn fetch_posts(
+    client: &reqwest::Client,
+    app_id: u32,
+    now: Timestamp,
+) -> Result<Vec<Post>> {
     let mut response = client
         .get(format!("{STEAM_NEWS}?appid={app_id}&count=20&maxlength=1"))
         .send()
@@ -126,12 +159,15 @@ async fn process_source(
         );
         body.extend_from_slice(&chunk);
     }
-    let response: SteamNewsResponse = serde_json::from_slice(&body)?;
+    decode_posts(&body, app_id, now)
+}
+
+pub(super) fn decode_posts(body: &[u8], app_id: u32, now: Timestamp) -> Result<Vec<Post>> {
+    let response: SteamNewsResponse = serde_json::from_slice(body)?;
     ensure!(
         response.appnews.appid == app_id,
         "Steam news app ID mismatch"
     );
-    let now = Timestamp::now();
     let mut posts = response
         .appnews
         .newsitems
@@ -140,25 +176,7 @@ async fn process_source(
         .filter(|post| post.published_at <= now)
         .collect::<Vec<_>>();
     posts.sort_unstable_by_key(|post| post.published_at);
-    let monitors: Vec<Monitor> = sqlx::query_as(
-        "SELECT guild_id, legacy_id AS id, channel_id FROM arpg_network_monitors
-         WHERE guild_id = ANY($1) AND enabled AND settings->>'game_key' = $2
-         ORDER BY guild_id, legacy_id",
-    )
-    .bind(guilds)
-    .bind(&source.game_key)
-    .fetch_all(pool)
-    .await?;
-    for monitor in monitors {
-        if let Err(error) = process_monitor(ctx, pool, source, &monitor, &posts, now).await {
-            tracing::warn!(monitor_id = monitor.id, %error, "Steam news monitor failed");
-        }
-    }
-    sqlx::query("UPDATE arpg_network_sources SET polled_at = NOW() WHERE legacy_id = $1")
-        .bind(source.legacy_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+    Ok(posts)
 }
 
 #[derive(sqlx::FromRow)]
@@ -282,6 +300,7 @@ mod tests {
             Post::from_news(SteamNews {
                 gid: gid.into(),
                 title: "Test".into(),
+                author: String::new(),
                 url: "https://steamcommunity.com/news/test".into(),
                 date: i64::try_from(time.as_nanosecond() / 1_000_000_000).unwrap(),
             })
@@ -347,6 +366,7 @@ mod tests {
         let news = |url: &str| SteamNews {
             gid: "synthetic".into(),
             title: "Test".into(),
+            author: String::new(),
             url: url.into(),
             date: 1,
         };
