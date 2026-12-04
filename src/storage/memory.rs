@@ -855,13 +855,21 @@ impl MemoryStore {
             .retain(|(g, _, u), _| !(g == guild_id && u == user_id));
         related_erased += before_leases.saturating_sub(self.companion_leases.len());
 
-        let before_policy = self.policy_rules.len();
-        self.policy_rules.retain(|_, r| {
-            !(r.guild_id == guild_id
-                && r.subject_kind == "user"
-                && r.subject_id.as_deref() == Some(user_id))
-        });
-        related_erased += before_policy.saturating_sub(self.policy_rules.len());
+        {
+            let _guard = self.policy_guard();
+            let mut deleted_policy = 0;
+            self.policy_rules.retain(|_, rule| {
+                let keep = rule.guild_id != guild_id
+                    || rule.subject_kind != "user"
+                    || rule.subject_id.as_deref() != Some(user_id);
+                deleted_policy += usize::from(!keep);
+                keep
+            });
+            if deleted_policy > 0 {
+                self.advance_policy_revision(guild_id);
+                related_erased += deleted_policy;
+            }
+        }
 
         {
             let _duty_guard = self.duty_write_guard();
@@ -4180,6 +4188,7 @@ impl MemoryStore {
 
     pub fn list_policy_rules(&self, guild_id: &str) -> anyhow::Result<Vec<CommandPolicyRule>> {
         validate_snowflake("guild_id", guild_id)?;
+        let _guard = self.policy_guard();
         let mut list: Vec<_> = self
             .policy_rules
             .iter()
@@ -4210,10 +4219,7 @@ impl MemoryStore {
                 validate_snowflake("channel_id", uid)?;
             }
         }
-        let _guard = self
-            .policy_write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.policy_guard();
 
         if let Some(existing) = self.policy_rules.get(&rule.id) {
             if existing.guild_id != rule.guild_id {
@@ -4241,7 +4247,7 @@ impl MemoryStore {
         let now = Timestamp::now();
         rule.updated_at = now;
         self.policy_rules.insert(rule.id, rule.clone());
-        self.bump_policy_revision(&rule.guild_id)?;
+        self.advance_policy_revision(&rule.guild_id);
         Ok(rule)
     }
 
@@ -4252,10 +4258,7 @@ impl MemoryStore {
         actor_id: Option<&str>,
     ) -> anyhow::Result<bool> {
         validate_snowflake("guild_id", guild_id)?;
-        let _guard = self
-            .policy_write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.policy_guard();
 
         let exists = match self.policy_rules.get(&rule_id) {
             Some(r) => r.guild_id == guild_id,
@@ -4275,7 +4278,7 @@ impl MemoryStore {
         )?;
 
         self.policy_rules.remove(&rule_id);
-        self.bump_policy_revision(guild_id)?;
+        self.advance_policy_revision(guild_id);
         Ok(true)
     }
 
@@ -4285,10 +4288,7 @@ impl MemoryStore {
         actor_id: Option<&str>,
     ) -> anyhow::Result<usize> {
         validate_snowflake("guild_id", guild_id)?;
-        let _guard = self
-            .policy_write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.policy_guard();
 
         let count = self
             .policy_rules
@@ -4306,7 +4306,7 @@ impl MemoryStore {
         )?;
 
         self.policy_rules.retain(|_, r| r.guild_id != guild_id);
-        self.bump_policy_revision(guild_id)?;
+        self.advance_policy_revision(guild_id);
         Ok(count)
     }
 
@@ -4326,12 +4326,9 @@ impl MemoryStore {
             crate::policy::validate_policy_rule_fields(rule)?;
         }
 
-        let _guard = self
-            .policy_write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.policy_guard();
 
-        let current_rev = self.get_policy_revision(guild_id).unwrap_or(1);
+        let current_rev = self.current_policy_revision(guild_id);
         if let Some(expected) = expected_revision
             && expected != current_rev
         {
@@ -4340,6 +4337,17 @@ impl MemoryStore {
                 current_rev,
                 expected
             );
+        }
+
+        let mut ids = HashSet::with_capacity(rules.len());
+        for rule in &rules {
+            anyhow::ensure!(ids.insert(rule.id), "duplicate policy rule ID {}", rule.id);
+            if let Some(existing) = self.policy_rules.get(&rule.id) {
+                anyhow::ensure!(
+                    existing.guild_id == guild_id,
+                    "policy rule ID belongs to another guild"
+                );
+            }
         }
 
         let actor = actor_id.unwrap_or("system");
@@ -4359,27 +4367,42 @@ impl MemoryStore {
             self.policy_rules.insert(rule.id, rule.clone());
             inserted.push(rule);
         }
-        self.bump_policy_revision(guild_id)?;
+        self.advance_policy_revision(guild_id);
         Ok(inserted)
     }
 
     pub fn get_policy_revision(&self, guild_id: &str) -> anyhow::Result<i64> {
         validate_snowflake("guild_id", guild_id)?;
-        Ok(self
-            .policy_revisions
-            .get(guild_id)
-            .map(|r| *r.value())
-            .unwrap_or(1))
+        let _guard = self.policy_guard();
+        Ok(self.current_policy_revision(guild_id))
     }
 
     pub fn bump_policy_revision(&self, guild_id: &str) -> anyhow::Result<i64> {
         validate_snowflake("guild_id", guild_id)?;
+        let _guard = self.policy_guard();
+        Ok(self.advance_policy_revision(guild_id))
+    }
+
+    fn policy_guard(&self) -> MutexGuard<'_, ()> {
+        self.policy_write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn current_policy_revision(&self, guild_id: &str) -> i64 {
+        self.policy_revisions
+            .get(guild_id)
+            .map(|r| *r.value())
+            .unwrap_or(super::INITIAL_POLICY_REVISION)
+    }
+
+    fn advance_policy_revision(&self, guild_id: &str) -> i64 {
         let mut entry = self
             .policy_revisions
             .entry(guild_id.to_string())
-            .or_insert(1);
+            .or_insert(super::INITIAL_POLICY_REVISION);
         *entry += 1;
-        Ok(*entry)
+        *entry
     }
 
     pub fn get_duty_settings(
