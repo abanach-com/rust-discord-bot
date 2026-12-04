@@ -4,9 +4,60 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::datetime::Timestamp;
 
+use super::Storage;
+
 pub(crate) enum BankMove {
     Applied { amount: i64, wallet: i64, bank: i64 },
     Insufficient { available: i64 },
+}
+
+pub(super) fn calculate_bank_move(
+    wallet: i64,
+    bank: i64,
+    deposit: bool,
+    requested: Option<i64>,
+) -> Result<BankMove> {
+    let available = if deposit { wallet } else { bank };
+    let amount = requested.unwrap_or(available);
+    if amount == 0 || amount > available {
+        return Ok(BankMove::Insufficient { available });
+    }
+    let wallet_delta = if deposit { -amount } else { amount };
+    Ok(BankMove::Applied {
+        amount,
+        wallet: wallet
+            .checked_add(wallet_delta)
+            .context("wallet balance limit reached")?,
+        bank: bank
+            .checked_sub(wallet_delta)
+            .context("bank balance limit reached")?,
+    })
+}
+
+impl Storage {
+    pub(crate) async fn move_bank(
+        &self,
+        guild: &str,
+        user: &str,
+        deposit: bool,
+        requested: Option<i64>,
+    ) -> Result<BankMove> {
+        ensure!(
+            requested.is_none_or(|amount| (1..=1_000_000_000_000).contains(&amount)),
+            "invalid bank amount"
+        );
+        match self {
+            Self::Memory(store) => store.move_bank(guild, user, deposit, requested),
+            Self::Postgres(store) => move_bank(store.pool(), guild, user, deposit, requested).await,
+        }
+    }
+
+    pub(crate) async fn wallet_and_bank(&self, guild: &str, user: &str) -> Result<(i64, i64)> {
+        match self {
+            Self::Memory(store) => store.wallet_and_bank(guild, user),
+            Self::Postgres(store) => wallet_and_bank(store.pool(), guild, user).await,
+        }
+    }
 }
 
 async fn lock_wallet(tx: &mut Transaction<'_, Postgres>, guild: &str, user: &str) -> Result<i64> {
@@ -26,17 +77,13 @@ async fn lock_wallet(tx: &mut Transaction<'_, Postgres>, guild: &str, user: &str
     .await?)
 }
 
-pub(crate) async fn move_bank(
+async fn move_bank(
     pool: &PgPool,
     guild: &str,
     user: &str,
     deposit: bool,
     requested: Option<i64>,
 ) -> Result<BankMove> {
-    ensure!(
-        requested.is_none_or(|amount| (1..=1_000_000_000_000).contains(&amount)),
-        "invalid bank amount"
-    );
     let mut tx = pool.begin().await?;
     let wallet = lock_wallet(&mut tx, guild, user).await?;
     sqlx::query(
@@ -54,22 +101,20 @@ pub(crate) async fn move_bank(
     .bind(user)
     .fetch_one(&mut *tx)
     .await?;
-    let available = if deposit { wallet } else { bank };
-    let amount = requested.unwrap_or(available);
-    if amount == 0 || amount > available {
-        return Ok(BankMove::Insufficient { available });
-    }
-    let wallet_delta = if deposit { -amount } else { amount };
-    let wallet = wallet
-        .checked_add(wallet_delta)
-        .context("wallet balance limit reached")?;
-    let bank = bank
-        .checked_sub(wallet_delta)
-        .context("bank balance limit reached")?;
+    let outcome = calculate_bank_move(wallet, bank, deposit, requested)?;
+    let BankMove::Applied {
+        wallet: updated_wallet,
+        bank: updated_bank,
+        ..
+    } = outcome
+    else {
+        return Ok(outcome);
+    };
+    let wallet_delta = updated_wallet - wallet;
     sqlx::query("UPDATE member_progress SET coins = $3, updated_at = NOW() WHERE guild_id = $1 AND user_id = $2")
-        .bind(guild).bind(user).bind(wallet).execute(&mut *tx).await?;
+        .bind(guild).bind(user).bind(updated_wallet).execute(&mut *tx).await?;
     sqlx::query("UPDATE economy_bank_balances SET balance = $3, updated_at = NOW() WHERE guild_id = $1 AND user_id = $2")
-        .bind(guild).bind(user).bind(bank).execute(&mut *tx).await?;
+        .bind(guild).bind(user).bind(updated_bank).execute(&mut *tx).await?;
     sqlx::query(
         "INSERT INTO economy_ledger (guild_id, user_id, legacy_id, wallet_delta, bank_delta, kind)
          VALUES ($1, $2, -nextval('noctis_community_runtime_id'), $3, -$3, $4)",
@@ -81,22 +126,19 @@ pub(crate) async fn move_bank(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(BankMove::Applied {
-        amount,
-        wallet,
-        bank,
-    })
+    Ok(outcome)
 }
 
-pub(crate) async fn bank_balance(pool: &PgPool, guild: &str, user: &str) -> Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT balance FROM economy_bank_balances WHERE guild_id = $1 AND user_id = $2",
+async fn wallet_and_bank(pool: &PgPool, guild: &str, user: &str) -> Result<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT
+             COALESCE((SELECT coins FROM member_progress WHERE guild_id = $1 AND user_id = $2), 0),
+             COALESCE((SELECT balance FROM economy_bank_balances WHERE guild_id = $1 AND user_id = $2), 0)",
     )
     .bind(guild)
     .bind(user)
-    .fetch_optional(pool)
-    .await?
-    .unwrap_or(0))
+    .fetch_one(pool)
+    .await?)
 }
 
 pub(crate) enum ReputationGive {
@@ -237,7 +279,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(bank_balance(&pool, "5111", "21").await.unwrap(), 0);
+        assert_eq!(wallet_and_bank(&pool, "5111", "21").await.unwrap(), (20, 0));
         let ledger: Vec<(i64, i64, String)> = sqlx::query_as(
             "SELECT wallet_delta, bank_delta, kind FROM economy_ledger WHERE guild_id = '5110' ORDER BY legacy_id DESC",
         ).fetch_all(&pool).await.unwrap();

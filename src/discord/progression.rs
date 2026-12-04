@@ -405,19 +405,16 @@ pub async fn execute(
         }
         ProgressionOperation::Balance { user_id } => {
             let target = user_id.as_deref().unwrap_or(&actor_key);
+            if target == actor_key
+                && crate::storage::community_progression::enabled_for_guild(&guild_key)
+            {
+                let (wallet, bank) = state.storage.wallet_and_bank(&guild_key, target).await?;
+                return Ok(Some(format!("Wallet **{wallet}** coins, bank **{bank}**.")));
+            }
             let profile = state
                 .storage
                 .get_member_progress(&guild_key, target)
                 .await?;
-            if target == actor_key
-                && let Some(pool) = noctis_economy_pool(state, &guild_key)
-            {
-                let bank = noctis_economy::bank_balance(pool, &guild_key, target).await?;
-                return Ok(Some(format!(
-                    "Wallet **{}** coins, bank **{bank}**.",
-                    profile.coins
-                )));
-            }
 
             Ok(Some(format!(
                 "🪙 **Saldo <@{target}>:** {} monet\nSeria daily: **{}**",
@@ -537,13 +534,17 @@ pub async fn execute(
         }
         ProgressionOperation::BankMove { deposit, amount } => {
             anyhow::ensure!(command_context, "bank moves require an interactive command");
-            let Some(pool) = noctis_economy_pool(state, &guild_key) else {
+            if !crate::storage::community_progression::enabled_for_guild(&guild_key) {
                 return Ok(Some(
                     "Bank storage is unavailable on this server.".to_owned(),
                 ));
-            };
+            }
             let amount = amount.map(i64::try_from).transpose()?;
-            match noctis_economy::move_bank(pool, &guild_key, &actor_key, *deposit, amount).await? {
+            match state
+                .storage
+                .move_bank(&guild_key, &actor_key, *deposit, amount)
+                .await?
+            {
                 BankMove::Applied {
                     amount,
                     wallet,

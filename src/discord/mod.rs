@@ -66,10 +66,7 @@ pub fn ensure_send_message_channel_type(kind: serenity::all::ChannelType) -> Res
 use std::sync::Arc;
 
 use anyhow::Result;
-use serenity::{
-    Client,
-    all::{ApplicationId, GatewayIntents},
-};
+use serenity::all::{ApplicationId, ClientBuilder, GatewayIntents, Http};
 use songbird::SerenityInit;
 
 use crate::AppState;
@@ -94,6 +91,15 @@ pub async fn run_with_shutdown(
         return Ok(());
     }
 
+    let http = Http::new(&state.config.discord_token);
+    run_online(state, shutdown_rx, http).await
+}
+
+async fn run_online(
+    state: AppState,
+    mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+    http: Http,
+) -> Result<()> {
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::DIRECT_MESSAGES
@@ -107,7 +113,7 @@ pub async fn run_with_shutdown(
     let community_enabled = noctis.is_some();
     let (noctis_shutdown, noctis_rx) = tokio::sync::watch::channel(false);
     let handler = handler::Handler::new(state.clone()).with_noctis(noctis, noctis_rx);
-    let mut client = Client::builder(&state.config.discord_token, intents)
+    let mut client = ClientBuilder::new_with_http(http, intents)
         .application_id(ApplicationId::new(state.config.discord_application_id))
         .event_handler(handler)
         .register_songbird()
@@ -169,6 +175,46 @@ pub async fn run_with_shutdown(
 mod tests {
     use super::*;
     use serenity::all::ChannelType;
+
+    #[tokio::test]
+    async fn discord_worker_registers_and_answers_lua_ping_over_loopback() {
+        use std::{path::Path, time::Duration};
+
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+        let state = test_gateway::bootstrap(&scripts, None).await;
+        let (mock, server) = test_gateway::Discord::start(true).await;
+        let (shutdown, receiver) = tokio::sync::broadcast::channel(1);
+        let worker = tokio::spawn(run_online(state.clone(), receiver, mock.http()));
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(reply) = mock.interaction_messages.lock().await.first().cloned() {
+                    break reply;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let _ = shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.abort();
+
+        let reply = result.expect("local gateway delivered no Lua command reply");
+        assert_eq!(
+            reply["content"],
+            "Pong. Rust core and Lua sandbox are operating normally."
+        );
+        assert_eq!(reply["flags"].as_u64().unwrap() & 64, 64);
+        assert!(
+            state
+                .is_gateway_ready
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
 
     #[test]
     fn test_ensure_send_message_channel_type_issue_388() {

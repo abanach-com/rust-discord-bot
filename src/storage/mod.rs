@@ -16,6 +16,8 @@ mod noctis_poe2;
 mod noctis_recurring;
 mod noctis_reference;
 mod noctis_unscoped_archive;
+#[cfg(test)]
+mod policy_tests;
 mod progression;
 
 pub use noctis::{MemberXpSnapshot, NoctisUserData};
@@ -972,6 +974,7 @@ enum DutySettingsWrite {
     Replace(Option<i64>),
 }
 
+const INITIAL_POLICY_REVISION: i64 = 1;
 const DUTY_ROLE_REVOCATION_LEASE_SECONDS: i64 = 300;
 const DUTY_ROLE_GRANT_LEASE_SECONDS: i64 = 60;
 
