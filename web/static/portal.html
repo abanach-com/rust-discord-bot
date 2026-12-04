@@ -83,6 +83,7 @@
             <select id="editor-kind" class="text-input">
               <option value="posts">Wpisy portalu</option>
               <option value="knowledge">Strony wiki</option>
+              <option value="knowledge-editors">Uprawnienia redaktorów wiki</option>
               <option value="timeline/seasons">Sezony aRPG</option>
               <option value="site-settings">Ustawienia portalu</option>
               <option value="daily-blessing/messages">Daily Blessing · wiadomości</option>
@@ -101,6 +102,12 @@
           </label>
           <button id="editor-new" class="case-action-btn" type="button">Nowy wpis</button>
         </div>
+        <form id="wiki-editor-grant-form" class="portal-form" hidden>
+          <label>ID użytkownika Discord
+            <input id="wiki-editor-user-id" class="text-input" inputmode="numeric" pattern="[1-9][0-9]{0,19}" maxlength="20" required>
+          </label>
+          <button type="submit" class="case-action-btn">Nadaj dostęp do edycji wiki</button>
+        </form>
         <ul id="editor-results" class="portal-results"></ul>
         <div class="portal-actions">
           <button id="editor-prev" class="case-action-btn" type="button" disabled>Poprzednia</button>
