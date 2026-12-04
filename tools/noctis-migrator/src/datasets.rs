@@ -10,6 +10,7 @@ mod cms;
 mod global;
 mod knowledge;
 mod logging;
+mod member_links;
 mod network;
 mod poe2;
 mod reference;
@@ -77,6 +78,7 @@ pub(crate) fn mappings() -> impl Iterator<Item = Dataset> {
         .chain(archive::DATASETS)
         .chain(cms::DATASETS)
         .chain(knowledge::DATASETS)
+        .chain([&member_links::DATASET])
         .copied()
 }
 
@@ -496,6 +498,9 @@ impl Dataset {
         logging::project(self.source, &mut record)?;
         reference::validate(self.target, row, &record)?;
         knowledge::validate(self.target, row, &record)?;
+        if self.source == member_links::DATASET.source {
+            member_links::project(row, &mut record)?;
+        }
         Ok(record)
     }
 
@@ -515,6 +520,16 @@ impl Dataset {
             .collect::<Vec<_>>()
             .join(", ");
         let keys = self.keys.join(", ");
+        if self.source == member_links::DATASET.source {
+            // Preserve any existing owner slot. The subsequent comparison
+            // rejects a differing row. The second, guild-scoped subject key
+            // rejects a profile already claimed by another user.
+            return format!(
+                "INSERT INTO public.{table} (id, {columns})
+                 SELECT gen_random_uuid(), {columns} FROM jsonb_populate_recordset(NULL::public.{table}, $1)
+                 ON CONFLICT ({keys}) DO NOTHING"
+            );
+        }
         let mut updates = self
             .fields
             .iter()
@@ -574,6 +589,19 @@ impl Dataset {
                  JOIN jsonb_populate_recordset(NULL::public.{table}, $1) AS k ON {matches}
              ) AS projected"
         )
+    }
+
+    pub fn count_sql(self) -> String {
+        let table = self.target;
+        if self.source == member_links::DATASET.source {
+            // Independently created profiles are outside this source snapshot.
+            return format!(
+                "SELECT count(*) FROM public.{table}
+                 WHERE provider IN ('poe_account', 'poe_ninja')
+                   AND attributes @> '{{\"noctis_member_link\": true}}'::jsonb"
+            );
+        }
+        format!("SELECT count(*) FROM public.{table}")
     }
 
     pub fn key_record(self, row: &Record) -> Record {

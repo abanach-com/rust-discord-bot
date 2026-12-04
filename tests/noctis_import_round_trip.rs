@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 #[path = "../tools/noctis-migrator/tests/fixtures/archive_media.rs"]
 mod archive_media;
+#[path = "../tools/noctis-migrator/tests/fixtures/member_links.rs"]
+mod member_links;
 #[path = "../tools/noctis-migrator/tests/fixtures/wiki.rs"]
 mod wiki;
 
@@ -309,16 +311,18 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
     assert!(!run("--verify").status.success());
     archive_fixture.assert_failed_replays(&target, &run).await;
     wiki::check_rejection(&mut source, &target, &run).await;
+    member_links::check_rejection(&mut source, &target, &run).await;
     let apply = success(run("--apply"));
     assert!(apply.contains("member_xp_snapshots: 1001 rows imported and verified"));
-    assert!(apply.contains("1114 destination rows written"));
+    assert!(apply.contains("1117 destination rows written"));
     assert!(apply.contains(
         "archive payloads: 2 verified, 1 differ from Discord's declared length, 2 updated"
     ));
     assert!(apply.contains("3 messages with replies or embeds, 1 fully represented, 1 unresolved replies, 1 unverified embeds"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 69);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 70);
     archive_fixture.assert_checksums(&target).await;
     wiki::check_replay(&target, &run).await;
+    let imported_link_ids = member_links::imported_ids(&target).await;
     assert_log_excludes_values(&apply, &key);
     assert_eq!(count(&target, "member_xp_snapshots").await, 1001);
     assert_eq!(count(&target, "member_xp_details").await, 1);
@@ -542,7 +546,8 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     let repeat = success(run("--apply"));
     assert!(repeat.contains("0 destination rows written"));
-    assert_eq!(count(&target, "noctis_etl_runs").await, 138);
+    assert_eq!(count(&target, "noctis_etl_runs").await, 140);
+    assert_eq!(member_links::imported_ids(&target).await, imported_link_ids);
     assert!(repeat.contains("2 verified, 1 differ from Discord's declared length, 0 updated"));
     archive_fixture.assert_checksums(&target).await;
     success(run("--verify"));
@@ -725,6 +730,7 @@ async fn synthetic_mariadb_to_postgres_round_trip() {
 
     assert_reference_reads(&store, &target, &guild_id).await;
     wiki::check_erasure(&store, &target, &guild_id).await;
+    member_links::check_reader_and_erasure(&store, &target, &guild_id).await;
     assert_global_account_access(&store, &crypto, &target).await;
     // The test operator deactivates the committed schedule so this probe also
     // exercises the independent GDPR seal.
